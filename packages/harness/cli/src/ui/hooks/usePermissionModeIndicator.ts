@@ -21,6 +21,10 @@ import {
   type PermissionModeChangedPayload,
 } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: 現在の権限モード（PermissionMode: ツール実行時に確認を求めるか、
+// 自動承認するか、計画のみか、など）を React の state として返すフック。
+// - 呼び出し元: packages/harness/cli/src/ui/AppContainer.tsx。フッター等の権限モード表示に使われる。
+// - Shift+Tab などでモードが切り替わるとコアが CoreEvent.PermissionModeChanged を発火し、それを購読して更新する。
 export interface UsePermissionModeIndicatorArgs {
   config: Config;
 }
@@ -33,6 +37,7 @@ export function usePermissionModeIndicator({
   );
 
   useEffect(() => {
+    // 【補足】config が差し替わったときに、イベントを待たず最新値で同期し直す。
     setPermissionMode(config.getPermissionMode());
 
     const onModeChanged = ({ mode }: PermissionModeChangedPayload) => {

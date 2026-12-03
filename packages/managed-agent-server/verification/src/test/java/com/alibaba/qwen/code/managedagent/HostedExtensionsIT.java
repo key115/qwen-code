@@ -49,6 +49,19 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertAll;
 
+// 【補足】このファイルの役割: 「公開済み拡張（MCP サーバーとフック）」が Hosted 環境で正しく動くかを、
+// 本物の構成要素を全部起動して確かめる統合テスト（IT = Integration Test、Maven Failsafe で実行）。
+// 起動するもの:
+//   - Spring Boot の ManagedAgentServerApplication（制御プレーン。DB は使い捨ての MySQL 8.4）
+//   - Hosted Harness（qwen の CLI を `serve --profile hosted-harness` で起動した Node.js プロセス）
+//   - Runtime Broker（Spring 内蔵。ワーカープロセスを起動し、MCP サーバーやフックを実行させる）
+//   - 偽の LLM（JDK の HttpServer で /v1/chat/completions を模倣。modelReply が決め打ちの応答を返す）
+//   - フィクスチャー src/test/resources/hosted-extension-process.mjs（MCP サーバーとフックの両役を担い、
+//     起動・呼び出しのたびに processes.jsonl へ「証拠（evidence）」を 1 行ずつ書く）
+// 検証の主眼: Harness を強制終了・再起動しても、MCP やフックの副作用が二重実行されず、
+// Session が固定した拡張のリビジョン（1 か 2）が守られ、キャンセル・クローズで子プロセスが確実に止まること。
+// プロンプトは "EXT_..." という合言葉で、偽 LLM とフィクスチャーがその値で振る舞いを変える。
+// Linux の cgroup v2 を使ってフックのプロセス群を監視するため、Linux でのみ実行する（@EnabledOnOs）。
 @EnabledOnOs(OS.LINUX)
 class HostedExtensionsIT {
     private static final String PROFILE = "hosted-workspace-mcp/1";
@@ -59,6 +72,9 @@ class HostedExtensionsIT {
     private final String tenant = UUID.randomUUID().toString();
     private final List<JsonNode> modelRequests = new CopyOnWriteArrayList<>();
     private final AtomicReference<Throwable> modelFailure = new AtomicReference<>();
+    // 【補足】偽 LLM はテストとは別スレッドで動くため、そこで起きたアサーション失敗はここに保存し、
+    // waitFor の failFast でテスト側に伝える（別スレッドで投げた例外はテストを失敗させないため）。
+    // 下の @TempDir はテストごとの一時ディレクトリ。成功時だけ削除し、失敗時は調査用に残す。
     @TempDir(cleanup = CleanupMode.ON_SUCCESS)
     private Path temporary;
     private Path cli;
@@ -81,6 +97,16 @@ class HostedExtensionsIT {
     private Process harness;
     private Process canary;
 
+    // 【補足】メインシナリオ。次の順に進む:
+    //   1. EXT_BASE: リビジョン 1 の定義で Session を作り、1 ターン完了。ワーカーと MCP サーバーが起動している
+    //   2. エージェント定義をリビジョン 2 に更新（既存 Session はリビジョン 1 のまま固定されるはず）
+    //   3. Harness を強制終了・再起動（replaceHarness）→ EXT_COLD を実行。ワーカーも MCP も同じプロセスが
+    //      使い続けられ（再起動されない）、DB の agent_revision は "1" のまま
+    //   4. EXT_DENY: フックが deny を返すので MCP の副作用（effect）は増えない
+    //   5. EXT_CANCEL: フックが子プロセスを作って止まる → ターンをキャンセル → フックと子プロセスが終了し、
+    //      cgroup が空になる。関係のない canary プロセスは生き残る（巻き添えで殺さない）
+    //   6. Session をクローズし、新しい Session を作るとリビジョン 2 の MCP・フックが使われる
+    //   7. すべてのフック・MCP がワークスペース（workspace/child）を作業ディレクトリにして動いた
     @Test
     @Timeout(240)
     void publishedExtensionsSurviveHarnessReplacementCancellationAndCloseOnMySql() throws Exception {
@@ -150,6 +176,13 @@ class HostedExtensionsIT {
         assertThat(modelFailure.get()).isNull();
     }
 
+    // 【補足】承認待ち（パーキング）のシナリオ。approval_mode=default にして MCP ツール呼び出しに
+    // ユーザー承認を要求させる。
+    //   1. EXT_PARK を送ると、フックは通過（{}）し、MCP 呼び出しの承認待ちで Turn が「保留（parked）」になる
+    //   2. Harness を再起動してから、API で承認（allow）を返す
+    //   3. 同じワーカー・同じ MCP サーバーで処理が再開され、フックは再実行されず（1 回のまま）、
+    //      tools/call も 1 回だけ。LLM への 2 回目のリクエストは 1 回目と同じツール一覧を持つ
+    // 「承認待ちの間に Harness が入れ替わっても、二重実行や設定のずれなく続きから再開できる」ことの確認。
     @Test
     @Timeout(150)
     void hooksAndMcpApprovalResumesOnTheSameOwnerAfterParkingAndHarnessReplacementOnMySql() throws Exception {
@@ -195,6 +228,13 @@ class HostedExtensionsIT {
         close(session, worker(session), mcpStarts.getFirst());
     }
 
+    // 【補足】結果不明（UNKNOWN）の MCP 実行を安全側に倒すシナリオ。フックなし・MCP のみの定義を使う。
+    //   1. EXT_UNKNOWN では、フィクスチャーの MCP サーバーが副作用（mcp-proof.jsonl への書き込み）を行った後に
+    //      応答せず終了する。実行状態は UNKNOWN（成功したか分からない）になる
+    //   2. Harness を再起動しても、その MCP 呼び出しを再実行してはいけない（副作用が二重になるため）。
+    //      代わりに Turn は error_code=hosted_runtime_recovery_blocked で止まり、RUNNING のまま残る
+    //   3. 新しい入力やクローズは turn_active（409）で拒否され、LLM への追加リクエストも発生しない
+    // 「分からないものは勝手にやり直さず、運用者の判断を待つ」設計を確認している。
     @Test
     @Timeout(300)
     void disconnectedMcpEffectIsNotReplayedAfterHarnessReplacementOnMySql() throws Exception {
@@ -255,6 +295,8 @@ class HostedExtensionsIT {
         assertThat(modelFailure.get()).isNull();
     }
 
+    // 【補足】指定ターンのツール実行レコード（ma_tool_execution）を 1 件取得して JSON にする。
+    // Turn → Runtime バインディング → 実行の 3 テーブルを結合し、ちょうど 1 件であることも確認する。
     private JsonNode execution(String session, String turn) {
         var rows = jdbc.queryForList("SELECT e.execution_call_id, e.tool_call_id, e.runtime_session_id, e.binding_id,"
                 + " e.runtime_generation, e.execution_state, e.execution_status, e.result_json, e.settled_at, e.reference_json"
@@ -267,6 +309,16 @@ class HostedExtensionsIT {
         return json.valueToTree(rows.getFirst());
     }
 
+    // 【補足】テスト環境一式を起動する。主な手順:
+    //   1. 前提確認: -Dmysql.url（使い捨て MySQL）、-Dnode.executable、ビルド済み dist/cli.js があること
+    //   2. 一時ディレクトリにワークスペース（workspace/child）、囮ディレクトリ（decoy）、Broker の状態置き場を作る
+    //      decoy は「Harness の作業ディレクトリ」で、拡張が誤ってここで動いたら assertEffects で検出できる
+    //   3. 委任された cgroup v2 の配下にフック用と canary 用のサブツリーを作り、canary プロセスを入れる
+    //      （キャンセル時に無関係なプロセスまで止めていないかを確かめる目印）
+    //   4. MCP サーバー定義（mcp.json）とフックカタログ（hooks.json）をリビジョン 1・2 の 2 版作る
+    //   5. worker.mjs: 環境変数で上記設定を渡してから CLI を import する、Broker 用ワーカーの入口を書く
+    //   6. 偽 LLM サーバーを起動し、Spring をポート競合時の再試行付きで起動する
+    //   7. DB にワークスペースとアクセス権を直接登録し、最後に Harness を起動する
     private void boot() throws Exception {
         assertThat(System.getProperty("mysql.url")).as("Extension acceptance requires disposable MySQL 8.4")
                 .startsWith("jdbc:mysql:");
@@ -344,6 +396,8 @@ class HostedExtensionsIT {
                         "--qwen.managed-agent.harness.enabled=true",
                         "--qwen.managed-agent.harness.workspace-files-enabled=true",
                         "--qwen.managed-agent.harness.base-url=http://127.0.0.1:" + harnessPort,
+                        // 【補足】Spring→Harness の接続先（上）と、Harness 側の起動引数・環境変数と一致させる必要がある
+                        // 認証トークンと capability ダイジェスト（下）。不一致だと Harness が接続を拒否する。
                         "--qwen.managed-agent.harness.token=" + TOKEN,
                         "--qwen.managed-agent.harness.capability-digest=" + CAPABILITY,
                         "--qwen.managed-agent.runtime-broker.enabled=true",
@@ -371,6 +425,9 @@ class HostedExtensionsIT {
         startHarness();
     }
 
+    // 【補足】エージェント定義（POST /v1/agents の本体）。リビジョン番号に応じて、スキル本文と
+    // 参照する MCP サーバー・フックカタログのリビジョン／ダイジェストを切り替える。
+    // approval_mode=yolo は「ツール実行を承認なしで許可する」設定。
     private Map<String, Object> definition(int revision) {
         return Map.of("model", Map.of(), "instructions", "Use the explicitly published extension proof.",
                 "tools", List.of(Map.of("type", "hosted_profile", "profile", PROFILE)),
@@ -391,6 +448,8 @@ class HostedExtensionsIT {
                 "input", List.of(Map.of("type", "input_text", "text", prompt))), prompt, 202).path("turn_id").asText();
     }
 
+    // 【補足】プロンプトを送り、ターンが COMPLETED になるまで待ち、公開イベントに偽 LLM の最終応答
+    // "EXT_DONE_<プロンプト>" が含まれることを確認する。
     private void completeTurn(String session, String prompt) throws Exception {
         String turn = submit(session, prompt);
         waitFor(() -> assertThat(turnStatus(session, turn)).as("%s, %s", prompt, temporary).isEqualTo("COMPLETED"));
@@ -403,6 +462,9 @@ class HostedExtensionsIT {
                 String.class, tenant, session, turn);
     }
 
+    // 【補足】Harness を SIGKILL（destroyForcibly）で強制終了し、別プロセスとして再起動する。
+    // 終了コード 137 = 128 + 9（SIGKILL）で、正常終了ではなく強制終了されたことを確認している。
+    // クラッシュや Pod の入れ替えを模擬するための操作。
     private void replaceHarness() throws Exception {
         long original = harness.pid();
         harness.destroyForcibly();
@@ -412,10 +474,14 @@ class HostedExtensionsIT {
         assertThat(harness.pid()).isNotEqualTo(original);
     }
 
+    // 【補足】Harness（Node.js の qwen CLI）を子プロセスとして起動する。
+    // 起動ごとに新しい HOME を作り（home-1, home-2…）、前回のプロセスの状態を持ち越さないようにする。
+    // 環境変数は env.clear() で空にしてから必要なものだけ渡し、開発者の環境設定の影響を受けないようにする。
     private void startHarness() throws Exception {
         Path home = Files.createDirectory(temporary.resolve("home-" + ++boots));
         Path config = Files.createDirectory(home.resolve(".qwen"));
         String modelUrl = "http://127.0.0.1:" + model.getAddress().getPort() + "/v1";
+        // 【補足】settings.json で OpenAI 互換プロバイダーを選び、その接続先を上の偽 LLM（modelUrl）に向ける。
         json.writeValue(config.resolve("settings.json").toFile(), Map.of("security", Map.of("auth", Map.of("selectedType", "openai")),
                 "telemetry", Map.of("enabled", false), "model", Map.of("name", "extension-fixture"),
                 "modelProviders", Map.of("openai", List.of(Map.of("id", "extension-fixture", "envKey", "OPENAI_API_KEY", "baseUrl", modelUrl)))));
@@ -423,6 +489,7 @@ class HostedExtensionsIT {
                 "--http-bridge", "--hostname", "127.0.0.1", "--port", Integer.toString(harnessPort), "--require-auth",
                 "--no-web", "--workspace", temporary.resolve("decoy").toString(), "--managed-runtime-broker-url",
                 "http://127.0.0.1:" + brokerPort, "--managed-runtime-broker-token", TOKEN)
+                // 【補足】出力はファイルに保存し、失敗時に saveEvidence で回収する。
                 .directory(temporary.resolve("decoy").toFile()).redirectErrorStream(true)
                 .redirectOutput(temporary.resolve("harness-" + boots + ".log").toFile());
         var env = builder.environment();
@@ -432,6 +499,7 @@ class HostedExtensionsIT {
                 "OPENAI_API_KEY", "fixture-only", "OPENAI_BASE_URL", modelUrl, "QWEN_SERVER_TOKEN", TOKEN,
                 "QWEN_HOSTED_HARNESS_CAPABILITY_DIGEST", CAPABILITY, "QWEN_HOSTED_LIFECYCLE_V2_PROFILES", PROFILE,
                 "QWEN_CODE_MODELS_DEV_REFRESH", "off"));
+        // 【補足】承認待ちのテストでは、アイドル状態の Session を 3 秒で一時停止させ、保留（parking）を早く起こす。
         if (parkApprovals) {
             env.put("QWEN_E2E_IDLE_SUSPEND_MS", "3000");
         }
@@ -442,11 +510,20 @@ class HostedExtensionsIT {
         waitFor(() -> {
             assertThat(harness.isAlive()).as("Harness log: %s", temporary.resolve("harness-" + boots + ".log")).isTrue();
             assertThat(http.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + harnessPort + "/capabilities"))
+                    // 【補足】/capabilities が 200 を返せば Harness の起動完了とみなす。
                     .timeout(Duration.ofSeconds(2)).header("Authorization", "Bearer " + TOKEN).build(),
                     HttpResponse.BodyHandlers.discarding()).statusCode()).isEqualTo(200);
         });
     }
 
+    // 【補足】偽 LLM の応答処理（OpenAI 互換の Chat Completions、ストリーミング形式）。
+    // 1. 最後の user メッセージから "EXT_..." を取り出し、それ以降の tool メッセージ（ツール結果）を集める
+    // 2. リクエストのツール一覧に skill と MCP ツール（mcp_ で始まる名前）がちょうど 1 つあることを確認する
+    // 3. スキルを使うプロンプト（EXT_BASE / EXT_COLD / EXT_NEW）では、1 手目に skill ツール、2 手目に MCP ツールを呼ぶ。
+    //    それ以外は 1 手目から MCP ツールを呼ぶ。スキル結果に正しいリビジョンの本文が入っているかも確認する
+    // 4. ツール呼び出しが済んだら最終回答 "EXT_DONE_<プロンプト>" を返す
+    // 応答は SSE（"data: {...}\n\n" の繰り返し、最後に "data: [DONE]"）で、内容チャンクと終了理由チャンクの 2 つを送る。
+    // 例外やアサーション失敗はここでは投げず modelFailure に保存する（HTTP サーバーのスレッドで起きるため）。
     private void modelReply(HttpExchange exchange) throws IOException {
         try {
             JsonNode request = json.readTree(exchange.getRequestBody());
@@ -514,6 +591,9 @@ class HostedExtensionsIT {
         }
     }
 
+    // 【補足】Session をクローズし、後片付けが完全に行われたことを確認する:
+    // ワーカーと MCP サーバーのプロセスが止まり、フックの cgroup が空で、Runtime バインディングが RELEASED になり
+    // 排出記録（drain receipt）が残り、Runtime Session がすべて終了状態で、canary は生きている。
     private void close(String session, JsonNode worker, JsonNode mcp) throws Exception {
         assertThat(running(worker)).isTrue();
         assertThat(running(mcp)).isTrue();
@@ -541,6 +621,9 @@ class HostedExtensionsIT {
         assertThat(canary.isAlive()).isTrue();
     }
 
+    // 【補足】Session に割り当てられたワーカープロセスの識別情報を作る。DB のバインディングから
+    // Broker の登録ファイル（broker/<resourceId>.json）をたどり、PID・起動時刻（ticks）・OS の起動 ID をまとめる。
+    // PID だけだと再利用される可能性があるため、起動時刻と起動 ID も合わせて「同じプロセスか」を判定する。
     private JsonNode worker(String session) throws Exception {
         String binding = jdbc.queryForObject("SELECT binding_id FROM ma_runtime_binding WHERE tenant_id = ? AND isolation_key = ?",
                 String.class, tenant, session);
@@ -552,6 +635,11 @@ class HostedExtensionsIT {
                 .put("bootId", handle.path("bootId").asText());
     }
 
+    // 【補足】プロセスがまだ動いているかを Linux の /proc から判定する。
+    // 1. OS の boot_id が記録時と違えば（再起動後なら）別物なので false
+    // 2. /proc/<pid>/stat が無ければ終了済みで false
+    // 3. stat の状態が Z（ゾンビ）でなく、22 番目のフィールド（起動時刻）が記録と一致すれば true
+    //    ")" の後ろから分割するのは、プロセス名に空白や括弧が含まれても崩れないようにするため
     private boolean running(JsonNode process) throws Exception {
         if (!Files.readString(Path.of("/proc/sys/kernel/random/boot_id")).strip().equals(process.path("bootId").asText())) {
             return false;
@@ -567,12 +655,15 @@ class HostedExtensionsIT {
         return !"Z".equals(fields[0]) && fields[19].equals(process.path("startTicks").asText());
     }
 
+    // 【補足】/proc/self/cgroup の値（"0::/xxx"）から先頭 3 文字を除き、cgroup のディレクトリを得る。
+    // それがフック用サブツリーの配下にあること（＝隔離されて実行された）も確認する。
     private Path cgroup(JsonNode process) {
         Path path = Path.of("/sys/fs/cgroup" + process.path("cgroup").asText().substring(3));
         assertThat(path).startsWith(hookRoot);
         return path;
     }
 
+    // 【補足】フック用 cgroup の各ユニットの cgroup.events が "populated 0"（中にプロセスが残っていない）であることを確認する。
     private void assertHookUnitsEmpty() throws Exception {
         try (var units = Files.list(hookRoot)) {
             for (Path unit : units.filter(Files::isDirectory).toList()) {
@@ -581,6 +672,8 @@ class HostedExtensionsIT {
         }
     }
 
+    // 【補足】フィクスチャーが書いた証拠ファイル（JSON Lines 形式）から、指定種別のイベントだけを取り出す。
+    // 種別: mcp.start / mcp.request / mcp.effect / hook.call / hook.hold / hook.child など。
     private List<JsonNode> events(String kind) throws Exception {
         if (!Files.exists(evidence)) {
             return List.of();
@@ -595,6 +688,9 @@ class HostedExtensionsIT {
         return result;
     }
 
+    // 【補足】MCP ツールの副作用が、期待どおりの値・順番で、ちょうどその回数だけ起きたことを 2 か所で確認する:
+    // フィクスチャーの記録（mcp.effect）と、ワークスペースに書かれた mcp-proof.jsonl。
+    // decoy 側に mcp-proof.jsonl が無いことで、MCP サーバーが正しい作業ディレクトリで動いたことも確かめる。
     private void assertEffects(String... expected) throws Exception {
         assertThat(events("mcp.effect").stream().map(event -> event.path("value").asText()).toList()).containsExactly(expected);
         List<String> effects = new ArrayList<>();
@@ -608,8 +704,11 @@ class HostedExtensionsIT {
         assertThat(temporary.resolve("decoy/mcp-proof.jsonl")).doesNotExist();
     }
 
+    // 【補足】Spring の公開 API を呼ぶヘルパー。key があれば Idempotency-Key ヘッダーを付ける
+    // （同じキーでの再送を 1 回の操作として扱わせるため）。int... expected は可変長引数で、許容するステータスコードの一覧。
     private JsonNode api(String method, String path, Object body, String key, int... expected) throws Exception {
         var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
+                // 【補足】trusted-actor-header 設定により、下のテナント／アクターのヘッダーがそのまま呼び出し元として扱われる。
                 .timeout(Duration.ofSeconds(10)).header("X-Qwen-Tenant-Id", tenant).header("X-Qwen-Actor-Id", "actor")
                 .header("Content-Type", "application/json").method(method, body == null ? HttpRequest.BodyPublishers.noBody()
                         : HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body)));
@@ -621,6 +720,8 @@ class HostedExtensionsIT {
         return json.readTree(response.body());
     }
 
+    // 【補足】非同期に進む処理を待つため、Awaitility でアサーションが通るまで繰り返し試す（既定 40 秒）。
+    // 接続拒否や DB のロック競合は一時的なものとして無視し、偽 LLM で失敗が記録されたら即座に打ち切る（failFast）。
     private void waitFor(org.junit.jupiter.api.function.Executable assertion) {
         waitFor(Duration.ofSeconds(40), assertion);
     }
@@ -638,6 +739,9 @@ class HostedExtensionsIT {
                 .untilAsserted(assertion::execute);
     }
 
+    // 【補足】テストごとの後片付け。assertAll を使うので、途中の 1 つが失敗しても残りの片付けはすべて実行され、
+    // 失敗はまとめて報告される。証拠の保存 → 偽 LLM・Harness・canary の停止 → 残った拡張プロセスの強制終了 →
+    // Spring の停止 → Broker のワーカー停止 → cgroup ディレクトリの削除（深い順）の順に行う。
     @AfterEach
     void stop() {
         assertAll(this::saveEvidence,
@@ -683,6 +787,8 @@ class HostedExtensionsIT {
                 }, http::close);
     }
 
+    // 【補足】調査用に、証拠ファイル・Harness のログ・偽 LLM へのリクエスト・DB の主要テーブルを
+    // target/failsafe-reports/hosted-extension-evidence/<テナント>/ に保存する。CI で失敗したときの手掛かりになる。
     private void saveEvidence() throws Exception {
         Path destination = Files.createDirectories(Path.of("target/failsafe-reports/hosted-extension-evidence", tenant));
         System.out.println("HOSTED_EXTENSIONS_EVIDENCE " + destination.toAbsolutePath());
@@ -714,6 +820,7 @@ class HostedExtensionsIT {
     private void probePorts() {
         port = reservePort();
         harnessPort = reservePort();
+        // 【補足】Runtime Broker は Spring に内蔵されているため、Spring と同じポートを使う。
         brokerPort = port;
     }
 }

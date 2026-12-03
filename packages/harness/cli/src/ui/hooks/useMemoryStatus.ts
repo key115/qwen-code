@@ -17,6 +17,11 @@ import {
   WarningPriority,
 } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: AGENTS.md（QWEN.md 等のプロジェクト指示＝「メモリ」ファイル）の
+// 読み込み件数と、巨大ファイル・読み込み失敗の警告を UI 用 state として保持するフック。
+// - packages/harness/cli/src/ui/AppContainer.tsx から呼ばれ、件数はステータス表示に、
+//   警告（StartupWarning）は起動時警告の一覧表示に使われる。
+// - 値はコア側でメモリ再読み込み（/memory refresh など）時に発火する CoreEvent.MemoryChanged で更新される。
 export interface UseMemoryStatusReturn {
   memoryMdFileCount: number;
   memoryWarnings: StartupWarning[];
@@ -36,11 +41,15 @@ export function useMemoryStatus(config: Config): UseMemoryStatusReturn {
   const [memoryWarnings, setMemoryWarnings] = useState<StartupWarning[]>([]);
 
   useEffect(() => {
+    // 【補足】表示パスを cwd からの相対パスに短くするため、作業ディレクトリを最初に一度だけ取得する。
+    // 依存配列が [] なので、この effect はマウント時に 1 回だけ登録され、アンマウント時に解除される。
     const cwd = process.cwd();
     const handleMemoryChanged = (result: MemoryChangedPayload) => {
       setMemoryMdFileCount(result.fileCount);
       const warnings: StartupWarning[] = [];
 
+      // 【補足】文字数上限（MAX_MEMORY_CHARACTER_COUNT）を超えたファイルは、毎回プロンプトに載って
+      // コンテキストウィンドウを圧迫するため高優先度で警告する。id にパスを含めて警告を一意にしている。
       if (result.largeFiles && result.largeFiles.length > 0) {
         for (const file of result.largeFiles) {
           const displayPath = file.path.startsWith(cwd)
@@ -67,6 +76,7 @@ export function useMemoryStatus(config: Config): UseMemoryStatusReturn {
         }
       }
 
+      // 【補足】警告は追記ではなく毎回作り直して置き換える。直したファイルの警告が次のイベントで消えるようにするため。
       setMemoryWarnings(warnings);
     };
     coreEvents.on(CoreEvent.MemoryChanged, handleMemoryChanged);

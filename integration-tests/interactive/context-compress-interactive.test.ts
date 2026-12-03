@@ -16,8 +16,21 @@ import {
   fakeServerHostOptions,
 } from '../test-helper.js';
 
+// 【補足】このファイルの役割:
+// 対話モードで `/compress` コマンドを実行したとき、会話履歴の圧縮（chat compression: 古い履歴を
+// LLM に要約させ、コンテキストウィンドウのトークン数を減らす機能）が実際に動くことを確認する E2E テスト。
+// 1. 偽の OpenAI 互換サーバー（../fake-openai-server.ts）を立て、1 回目のリクエストには長い応答を、
+//    2 回目（圧縮用の side-query）には <state_snapshot> 形式の短い要約を返させる。
+// 2. CLI を TestRig.runInteractive()（../test-helper.ts）で起動し、長い応答で履歴を作ってから /compress を送る。
+// 3. テレメトリーログの chat_compression イベントで「圧縮前より後のトークン数が少ない」ことを確かめる。
+
 // Keep fake-server request indexes structural: seed request 0 is followed by
 // the /compress side-query at request 1, without a memory extractor in between.
+//
+// 日本語
+// 偽サーバーが受け取るリクエストの番号（requestIndex）を構造的に固定しておくための設定。
+// 0 番目が履歴の種（seed）となる通常の応答、1 番目が /compress の side-query（本会話とは別に投げる
+// 補助的な問い合わせ）となるようにし、間に自動メモリ抽出のリクエストが割り込まないよう無効化している。
 const SUITE_SETTINGS = {
   memory: {
     enableManagedAutoMemory: false,
@@ -46,10 +59,16 @@ describe('Interactive Mode', () => {
     await rig.cleanup();
   });
 
+  // 【補足】偽モデルを起動し、CLI をその偽サーバーに向けて対話モードで起動するヘルパー。
   async function runInteractiveWithFakeModel() {
     // The seed must fit the 80x30 pty viewport: under the OpenTUI renderer
     // off-screen rows never reach the pty stream waitForText polls, so a
     // seed longer than the viewport hides its own end marker (#11191).
+    //
+    // 日本語
+    // 種となる応答は 80x30 の pty 画面に収まる長さでなければならない。OpenTUI レンダラーでは
+    // 画面外の行が pty の出力ストリームに流れてこない（waitForText はこのストリームを見ている）ため、
+    // 画面より長い応答だと末尾の目印 "Einstein" が見えなくなってしまう（#11191）。
     fakeServer = await startFakeOpenAIServer(
       ({ requestIndex }) => ({
         content:
@@ -71,6 +90,9 @@ describe('Interactive Mode', () => {
     );
   }
 
+  // 【補足】テレメトリーの chat_compression イベントを読み、tokens_before > tokens_after
+  // （圧縮で実際にトークンが減った）ことを検証する。失敗時に原因を追えるよう、出力トークン数や
+  // キャッシュ共有の有無もメッセージに含めている。
   function expectSuccessfulCompression() {
     const compressionEvent = rig.readTelemetryEvent('chat_compression');
     const tokensBefore = compressionEvent?.attributes?.['tokens_before'];
@@ -91,6 +113,8 @@ describe('Interactive Mode', () => {
     ).toBe(true);
   }
 
+  // 【補足】基本ケース: 履歴を作ってから /compress を送り、圧縮イベントが記録されトークンが減ることを確認する。
+  // `it.skipIf(条件)` は条件が真のときだけスキップする vitest の書き方（ここでは Windows を除外）。
   it.skipIf(process.platform === 'win32')(
     'should trigger chat compression with /compress command',
     async () => {
@@ -104,6 +128,7 @@ describe('Interactive Mode', () => {
       ptyProcess.onData((data: string) => (fullOutput += data));
 
       // Wait for the app to be ready
+      // アプリの準備完了を待つ。
       const isReady = await rig.waitForText(
         'Type your message',
         rig.getDefaultTimeout(),

@@ -5,6 +5,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: useLocalTuiSessionOrchestrator.ts（ローカル TUI のセッション司令塔 Hook）の単体テスト。
+// この Hook は packages/harness/cli/src/ui/AppContainer.tsx から呼ばれ、ユーザー入力の受付 → 入力加工
+// （スラッシュコマンド / Bash / 画像貼り付け）→ LLM への query() → 結果の履歴表示・トランスクリプト（会話ログ JSONL）保存、
+// さらにセッション再開（resume）・分岐（fork）・巻き戻し（rewind）・worktree 切替・タイトル生成・プロンプト候補提示までを束ねる。
+// テストの構成:
+//   1. 冒頭の vi.hoisted / vi.mock で @qwen-code/core の大半を差し替える（一部は実物を import して挙動を揃える）。
+//   2. 小さな純粋関数（buildBashCommandProcessResult など）を個別の describe で検証する。
+//   3. 巨大な describe 内で createConfig()（偽 Config）と renderOrchestrator()（Hook を描画して戻り値を取り出す）を使い、
+//      Hook の公開メソッド（submitQuery, replaceMessages, rewind 系など）を呼んで副作用を検証する。
+// Java で言えば「巨大なサービスクラスを Mockito で依存を全部モックして結合テストする」イメージに近い。
+
 import { mkdtempSync, mkdirSync, realpathSync, symlinkSync } from 'node:fs';
 import { realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -98,15 +109,25 @@ import {
   useLocalTuiSessionOrchestrator,
 } from './useLocalTuiSessionOrchestrator.js';
 
+// 【補足】ファイル変更監視（FileChanged フック用）の実物インスタンス。各テスト後に dispose して監視を残さない。
 const fixtureFileWatcher = createFileChangedWatcher();
 
+// 【補足】エラーメッセージ等が i18n（多言語化）カタログを使うため、テストごとに初期化・リセットする。
 beforeEach(() => initializeI18nService());
 afterEach(() => resetI18nService());
 
+// 【補足】vi.hoisted() は vi.mock() のファクトリより先に評価される（ファイル先頭へ巻き上げられる）。
+// vi.mock() のファクトリ内から参照するモック関数は、こうして hoisted で作っておかないと未初期化エラーになる。
+// 外部 import（AGENTS.md 等の @import）の永続承認を保存する関数のモック。false を返すと「保存失敗」を表す。
 const mockApproveExternalImportsForProject = vi.hoisted(() =>
   vi.fn(() => true),
 );
 
+// 【補足】@qwen-code/core モック群が共有する可変状態とスパイの置き場。
+// - *Instances 配列: モッククラス（FileHistoryManager / SessionStateStore / トランスクリプト書き込み器など）が
+//   new されるたびに自分を push し、テスト側から「何回・どの引数で生成されたか」を検査できるようにする。
+// - cwd / originalCwd: setCwd / setOriginalCwd のモックが書き換える疑似的な作業ディレクトリ。
+// - vi.resetModules(): 他テストで読み込まれたモジュールキャッシュを捨て、モック適用済みの状態で読み直させる。
 const coreMocks = vi.hoisted(() => {
   vi.resetModules();
   return {
@@ -173,12 +194,14 @@ const coreMocks = vi.hoisted(() => {
   };
 });
 
+// 【補足】ルート（メインエージェント専用）ツールレジストリのモック。Remote Control の成果物配信ツールなどの登録を記録する。
 const rootToolRegistryMocks = vi.hoisted(() => ({
   registerTool: vi.fn(),
   unregisterTool: vi.fn(),
   mainRegistryProviders: [] as unknown[],
 }));
 
+// 【補足】組み込みアプリプラグインが提供する「プロンプト候補（次に入力しそうな文の提案）」用の追加指示のモック。
 const builtinPluginMocks = vi.hoisted(() => ({
   promptSuggestionContributions: vi.fn(
     (): Array<{
@@ -195,6 +218,7 @@ vi.mock('../../app-plugins/registry.js', () => ({
   }),
 }));
 
+// 【補足】chokidar（ファイル監視ライブラリ）を無効化し、テスト中に実ファイル監視を起動しない。
 vi.mock('chokidar', () => ({
   watch: vi.fn(() => ({
     on: vi.fn().mockReturnThis(),
@@ -202,6 +226,12 @@ vi.mock('chokidar', () => ({
   })),
 }));
 
+// 【補足】@qwen-code/core 全体のモック。方針は次の 3 種類の混在:
+//   (a) `(await import('../../../../core/src/...')).X` … 実装をそのまま使う（挙動をテストで再現する必要があるもの）
+//   (b) vi.fn(...) … 呼び出し記録・戻り値差し替え用のスパイ（query, executeUserInput など主要な境界）
+//   (c) 定数やクラスの簡易版 … ブランド名・列挙値・コンストラクタ記録用クラスなど
+// 特に query() はエージェントループ本体（LLM 呼び出し + ツール実行）で、各テストが async generator で
+// イベント列を yield するよう差し替えて「LLM がこう応答した」状況を作る。
 vi.mock('@qwen-code/core', async () => ({
   ...(await import('../../../../core/src/i18n/index.js')),
   backgroundContinuationRegistry: (
@@ -338,6 +368,9 @@ vi.mock('@qwen-code/core', async () => ({
   DefaultI18nCatalog: (
     await import('../../../../core/src/i18n/default-i18n-catalog.js')
   ).DefaultI18nCatalog,
+  // 【補足】ファイル履歴（ツールが編集したファイルのバックアップ。rewind 時の復元に使う）の管理クラス。
+  // 実クラスを継承しつつ主要メソッドをスパイに置き換え、生成引数（cwd / sessionId / レガシースナップショット受け入れ可否）を
+  // coreMocks.fileHistoryManagerInstances に記録する。
   FileHistoryManager: class extends (
     await import('../../../../core/src/file-history/file-history.js')
   ).FileHistoryManager {
@@ -376,6 +409,8 @@ vi.mock('@qwen-code/core', async () => ({
   REMOVED_MODEL_GENERATION_FIELDS: [],
   REMOVED_PROVIDER_MODEL_FIELDS: [],
   SHELL_TOOL_NAME: 'Bash',
+  // 【補足】セッションごとの状態ファイル（<sessionId>.state.json、ワークスペースのディレクトリ一覧など）を保存するクラスの簡易版。
+  // setWorkspaceDirectories は coreMocks.setWorkspaceDirectoriesImpl に委譲するので、テストで失敗・保留を注入できる。
   SessionStateStore: class {
     args: { projectRoot: string; sessionId: string };
     setWorkspaceDirectories = vi.fn((directories: readonly string[]) =>
@@ -467,6 +502,9 @@ vi.mock('@qwen-code/core', async () => ({
     seenSessionStartHookOutputs: new Set(),
     sentSkillNames: new Map(),
   })),
+  // 【補足】resume 時に、トランスクリプト中の添付（attachment）メッセージから添付コンテキストの状態を復元する処理の簡易版。
+  // 1. 既に通知済みのスキル名（skill_listing）を sentSkillNames に戻す → 同じスキル一覧を LLM に二重送信しない。
+  // 2. SessionStart フックの出力を指紋（JSON 文字列）として記録 → 再開後に同じ SessionStart 文脈を重複注入しない。
   restoreAttachmentTranscriptState: vi.fn(
     (
       ctx: AttachmentToolUseContext,
@@ -584,6 +622,8 @@ vi.mock('@qwen-code/core', async () => ({
     nodePath.join(projectRoot, `${sessionId}.jsonl`),
   ),
   getSystemContext: vi.fn(() => undefined),
+  // 【補足】パス比較ヘルパーの再実装。realpath でシンボリックリンクを解決し、Unicode 正規化（NFC）してから
+  // 「child が parent と同じか配下か」を判定する。worktree 配下判定のテストでシンボリックリンク経由のパスを使うため実物相当が必要。
   isSameOrChildPath: (child: string, parent: string) => {
     const normalize = (p: string) => {
       let resolved: string;
@@ -618,6 +658,8 @@ vi.mock('@qwen-code/core', async () => ({
   isAbortError: vi.fn(
     (error: unknown) => error instanceof Error && error.name === 'AbortError',
   ),
+  // 【補足】「ユーザーによるキャンセルか」の判定。中断シグナル（AbortSignal）が aborted か、
+  // AbortError / "operation cancelled" 等のメッセージならキャンセル扱い（エラー表示せず静かに終える経路の検証に使う）。
   isCancellationError: vi.fn(
     (error: unknown, signal?: AbortSignal) =>
       signal?.aborted === true ||
@@ -700,6 +742,8 @@ vi.mock('@qwen-code/core', async () => ({
   flushSessionUsage: coreMocks.flushSessionUsage,
   recordSessionUsage: vi.fn(),
   recordSessionUsageInMemory: vi.fn(),
+  // 【補足】新しいトランスクリプトの先頭に「現在の worktree 状態（無ければ null）」を記録する処理の簡易版。
+  // resume 時はこの記録を読んで、どの worktree で作業していたセッションかを判断する。
   recordInitialWorktreeTranscriptState: vi.fn(async (config, writer) => {
     const settings = config.getWorktreeSettings?.();
     await writer.recordWorktreeState(
@@ -720,6 +764,8 @@ vi.mock('@qwen-code/core', async () => ({
     await request.relocate(request.originalCwd);
   }),
   resolveEffectiveAuthType: vi.fn((authType) => authType),
+  // 【補足】システムプロンプトの出どころを決める優先順位の再現:
+  // override（明示上書き）> agent（メインスレッドのエージェント定義）> custom（ユーザー設定）> default（既定）。
   resolveEffectivePromptSource: vi.fn((options) => {
     if (options.overrideSystemPrompt !== undefined) {
       return { source: 'override', fixedBody: options.overrideSystemPrompt };
@@ -778,6 +824,8 @@ vi.mock('@qwen-code/core', async () => ({
   },
 }));
 
+// 【補足】以下は cli パッケージ内の依存のモック。resume 時の worktree 適用、ルートツールレジストリ、
+// 成果物提示ツール、外部 import 承認、各種メッセージ描画部品など、Hook 単体の検証に不要な UI/副作用を切り離す。
 vi.mock('../../utils/applyResumeWorktreeState.js', () => ({
   applyResumeWorktreeState: coreMocks.applyResumeWorktreeState,
 }));
@@ -829,7 +877,12 @@ vi.mock('./useRuntimeProjection.js', () => ({
   formatSupplementarySystemContent: vi.fn((content: string) => content),
 }));
 
+// 【補足】`!` で始まる Bash 入力（TUI から直接シェルを実行する機能）の結果を、会話履歴用メッセージへ変換する関数のテスト。
+// 戻り値の shouldQuery が true なら、その出力を踏まえて LLM に続けて応答させる。
+// 既定（respondToBashCommands=false）では LLM を呼ばず、「これはユーザーが手動実行したもの」という注意書き
+// （synthetic caveat メッセージ）を先頭に付けて記録だけする。
 describe('buildBashCommandProcessResult', () => {
+  // 【補足】既定設定では、フォアグラウンド実行が完了しても LLM を呼ばないこと。
   it('does not query the model after a foreground command by default', () => {
     const result = buildBashCommandProcessResult({
       kind: 'completed',
@@ -843,6 +896,8 @@ describe('buildBashCommandProcessResult', () => {
     expect(result.shouldQuery).toBe(false);
   });
 
+  // 【補足】respondToBashCommands=true なら LLM に続行させ、入力を <bash-input>、出力を <bash-stdout>/<bash-stderr> タグで
+  // 包んだ 2 メッセージだけを渡す（注意書きは付けない）。終了コードが 1 でも完了扱いになることも確認している。
   it('continues the model query after a foreground command completes', () => {
     const result = buildBashCommandProcessResult(
       {
@@ -872,6 +927,7 @@ describe('buildBashCommandProcessResult', () => {
     });
   });
 
+  // 【補足】応答を明示的に無効化した場合は、注意書き + 入力 + 出力の 3 メッセージを記録し、LLM は呼ばない。
   it('records a completed command without querying when responses are disabled', () => {
     const result = buildBashCommandProcessResult(
       {
@@ -902,6 +958,8 @@ describe('buildBashCommandProcessResult', () => {
     });
   });
 
+  // 【補足】it.each は JUnit の @ParameterizedTest 相当。バックグラウンド化・キャンセルされたコマンドは
+  // 「完了」していないため、設定に関係なく LLM を呼ばずに記録だけすることを確認する。
   it.each([
     {
       kind: 'backgrounded' as const,
@@ -928,6 +986,9 @@ describe('buildBashCommandProcessResult', () => {
   });
 });
 
+// 【補足】query() が流すイベントが「サブエージェント（子）由来か」を判定する関数のテスト。
+// parent_tool_use_id（親のツール呼び出し ID）が付いていれば子のイベント。子の出力をメイン会話の表示・履歴に
+// 混ぜないための振り分けに使われる。
 describe('isChildScopedQueryEvent', () => {
   it('returns false for top-level stream events', () => {
     expect(
@@ -981,7 +1042,11 @@ describe('isChildScopedQueryEvent', () => {
   });
 });
 
+// 【補足】実行時に届くメッセージを UUID で重複排除する関数のテスト。同じメッセージが複数経路（ストリームと履歴同期など）
+// から届いても二重表示・二重保存しないために使う。
 describe('createRuntimeMessageUuidDeduplicator', () => {
+  // 【補足】手順: (1) 既存履歴の UUID は重複扱い (2) 初見の UUID は初回 false・2 回目 true（内部索引に登録される）
+  // (3) 履歴配列に外部から push されたものも検出 (4) 履歴配列自体が差し替わったら索引を作り直す（古い 'new-event' は忘れる）。
   it('indexes appended messages and rebuilds after history replacement', () => {
     let messages = [{ uuid: 'existing' }] as Message[];
     const isDuplicate = createRuntimeMessageUuidDeduplicator(() => messages);
@@ -998,6 +1063,7 @@ describe('createRuntimeMessageUuidDeduplicator', () => {
     expect(isDuplicate({ uuid: 'replacement' })).toBe(true);
   });
 
+  // 【補足】UUID の無いメッセージは識別できないので、常に重複ではない（捨てない）扱いにする。
   it('does not deduplicate messages without a UUID', () => {
     const isDuplicate = createRuntimeMessageUuidDeduplicator(() => []);
 
@@ -1006,9 +1072,16 @@ describe('createRuntimeMessageUuidDeduplicator', () => {
   });
 });
 
+// 【補足】Hook 本体の統合的なテスト群。名前は「worktree resume rebinding」だが、実際には次の領域をすべて含む:
+//   - セッション再開（resume）/ 分岐（fork）時の cwd・Config・トランスクリプト書き込み器の付け替え
+//   - 会話の巻き戻し（rewind）とファイル復元、トランスクリプト永続化の失敗・回復
+//   - 入力処理（スラッシュコマンド、Bash、画像貼り付け、起動待ち、ポリシー待ち）とターン（1 往復）の排他制御
+//   - タイトル自動生成（ai-title）、プロンプト候補、API エラー表示、圧縮（compact）、モデル選択
 describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
   const originalCwd = process.cwd();
 
+  // 【補足】各テスト前に全モックの記録・実装を初期状態へ戻す。モックはファイル全体で共有されるため、
+  // これが無いと前のテストで差し替えた実装（mockImplementation）や生成記録が次のテストへ漏れて結果が不安定になる。
   beforeEach(async () => {
     const { initializeI18nService } = await import(
       '../../../../core/src/i18n/index.js'
@@ -1031,6 +1104,12 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     coreMocks.flushSessionUsage.mockReset();
     coreMocks.flushSessionUsage.mockResolvedValue(undefined);
     coreMocks.executeConversationRewind.mockReset();
+    // 【補足】会話巻き戻し（rewind）のコア実装を再現する既定モック。流れ:
+    // 1. 書き込み器が無ければ not-ready で拒否
+    // 2. adapter.readState() で現在の状態を取り、対象メッセージの位置を探す（無ければ target-not-found）
+    // 3. 対象より前を残す計画（plan）を作り、まずトランスクリプトに「新しい末尾（leaf）」を永続化
+    // 4. その間に状態が変わっていないか再確認し、変わっていなければ adapter.commit(plan) で画面へ反映
+    // 5. 変わっていた・失敗した場合は adapter.restore() と元の leaf の再記録で補償（ロールバック）して再送出
     coreMocks.executeConversationRewind.mockImplementation(
       async ({ targetUuid, writer, adapter }) => {
         // Mirrors the core contract: a missing transcript writer is rejected
@@ -1124,6 +1203,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
       undefined,
     );
     coreMocks.applyResumeWorktreeState.mockReset();
+    // 【補足】resume 時の worktree 状態適用の既定モック。トランスクリプトに worktree 情報が無ければ
+    // 通常セッション（ordinary、レガシーのファイル履歴スナップショットも受け入れる）、あれば worktree を復元（restored）。
     coreMocks.applyResumeWorktreeState.mockImplementation(
       async (_config, state, record) => {
         if (!state) {
@@ -1169,11 +1250,14 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     vi.mocked(seedStartupStaticMemoryFileReadState).mockReturnValue(0);
   });
 
+  // 【補足】テスト中に process.chdir() で worktree 内へ移動するケースがあるため、必ず元の cwd に戻す。
   afterEach(() => {
     fixtureFileWatcher.disposeFileChangedWatcher();
     process.chdir(originalCwd);
   });
 
+  // 【補足】一時ディレクトリにメインプロジェクト・旧 worktree・移動先 worktree・追加ワークスペース、
+  // および旧 worktree 配下へのシンボリックリンクを作るテスト用ヘルパー。worktree 間の resume を実ファイルシステムで再現する。
   function createDirs() {
     const root = mkdtempSync(nodePath.join(tmpdir(), 'qwen-resume-'));
     const mainRoot = nodePath.join(root, 'main');
@@ -1201,6 +1285,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     };
   }
 
+  // 【補足】query() を「毎ターン 'Done' と答えて正常終了する LLM」に差し替えるヘルパー。
+  // isTitleEligibleAssistantMessage を true にして、タイトル自動生成の対象になる応答として扱わせる。
   function mockSuccessfulAssistantTurns(config: Config) {
     let turnIndex = 0;
     vi.mocked(isTitleEligibleAssistantMessage).mockReturnValue(true);
@@ -1229,6 +1315,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     } as never);
   }
 
+  // 【補足】fork（分岐）で開いたセッションでは、以降のすべての query() に分岐元セッション ID（sourceSessionId）を渡し、
+  // 通常の resume に切り替えたらそれを消すこと。分岐元の追跡（使用量やキャッシュの紐付け）が誤ったセッションに残らないため。
   it('passes a branch source to every TUI query in the current process', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -1272,6 +1360,9 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
   });
 
   // createDirs() 在 Windows 上需要创建 worktree symlink，受限环境会 EPERM。
+  // createDirs() は Windows ではシンボリックリンク作成が必要で、権限の制限された環境では EPERM になるためスキップする。
+  // 【補足】fork 用に事前に書き出されたトランスクリプトでは、ファイル履歴を再度トランスクリプトへ書き込まない
+  // （persistToTranscript: false）ことを確認する。二重記録を防ぐため。
   it.skipIf(process.platform === 'win32')(
     'does not persist file history for a prewritten fork transcript',
     async () => {
@@ -1300,6 +1391,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     },
   );
 
+  // 【補足】worktree 内で作業中に外部 import を「常に承認」した場合、承認は worktree ではなく元プロジェクト（mainRoot）に
+  // 保存されること。worktree は一時的なので、そこに保存すると次回から承認が効かなくなる。
   it('persists external import approval for the original project while running in a worktree', async () => {
     const { mainRoot, targetWorktreeChild, targetWorktreeRoot } = createDirs();
     const { config } = createConfig({
@@ -1322,6 +1415,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     );
   });
 
+  // 【補足】永続承認の保存に失敗したら外部 import を読み込まない（ユーザーの意図と保存状態を食い違わせない、安全側に倒す）。
   it('does not resolve external imports when permanent approval cannot be saved', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -1342,6 +1436,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(resolveImports).not.toHaveBeenCalled();
   });
 
+  // 【補足】ワークスペース（ツールがアクセスを許されるディレクトリ集合）の偽物。failSetDirectoriesOnce=true なら
+  // 最初の setDirectories だけ例外を投げ、resume 失敗時のロールバック検証に使う。
   function createWorkspaceContext(
     directories: string[],
     options: { failSetDirectoriesOnce?: boolean } = {},
@@ -1368,6 +1464,12 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     return workspaceContext;
   }
 
+  // 【補足】Hook が参照する Config（全体設定・ランタイム状態のハブ）の偽物を作るヘルパー。
+  // - targetDir / sessionId / worktreeSettings などは let 変数で保持し、setter モックが書き換える（状態を持つ偽物）。
+  // - getTranscriptStore().acquireSessionWriter は呼ばれるたびに新しい書き込み器モックを作り、
+  //   coreMocks.transcriptWriterInstances に記録する（どの書き込み器に何が書かれたかを後で検査するため）。
+  // - 最後に `as unknown as Config` で型を合わせている（Java のように全メソッド実装を強制されない、TS の型アサーション）。
+  // 戻り値で config 以外のサブ偽物（modelManager など）も返し、テスト側で個別に挙動を変えられる。
   function createConfig(options: {
     directories: string[];
     targetDir: string;
@@ -1544,6 +1646,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     };
   }
 
+  // 【補足】worktree 設定の固定値を作る。`satisfies WorktreeSettings` は「型に適合するか検査しつつ、
+  // 推論された具体的な型（リテラル型）は保つ」TS の構文（Java の型キャストとは違い、値の型を広げない）。
   function createWorktreeSettings(path: string, originalCwd: string) {
     return {
       baseSha: 'base-sha',
@@ -1557,6 +1661,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     } satisfies WorktreeSettings;
   }
 
+  // 【補足】ファイル巻き戻しが一部失敗しても例外にせず、成功分と失敗分の詳細を返すこと。
+  // 呼び出し側はそれを見て会話の巻き戻しを続行・ユーザーに警告できる。
   it('returns partial file rewind so the caller can complete conversation rewind', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -1580,6 +1686,10 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     }
   });
 
+  // 【補足】Hook をテストで動かすためのヘルパー。React の Hook はコンポーネント内でしか呼べないので、
+  // Hook を呼ぶだけの TestComponent を renderToString（サーバー描画を 1 回だけ実行）し、戻り値を外側の変数に取り出す。
+  // そのため再描画は起きず、result.current は初回描画時のオブジェクトのまま（Hook 内部は ref で状態を持つ前提）。
+  // overrides で UI 側コールバック（addItem = 履歴表示への追加 など）や設定値を差し替えられる。
   async function renderOrchestrator(
     config: Config,
     overrides: {
@@ -1658,6 +1768,11 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     };
   }
 
+  // 【補足】getSession() が返すセッションハンドル（UI 以外からも会話を操作できる窓口）の寿命の検証。
+  // 1. 遅延生成され、何度呼んでも同じインスタンス
+  // 2. UI バインディングを dispose しても接続は切れない（UI の付け外しとセッション寿命は別）
+  // 3. ハンドル経由の submitMessage で query が 1 回走り、実行イベント・ターン完了・入力準備完了が通知される
+  // 4. Hook の dispose()（ネイティブ終了）で初めて disconnected になり、以後 resume は拒否される
   it('owns one lazy session handle and releases it on native shutdown, not UI unbinding', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -1733,6 +1848,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(end).not.toHaveBeenCalled();
   });
 
+  // 【補足】空の履歴で replaceMessages（＝セッション切替 / resume の入口）を呼ぶ省略形ヘルパー。
   async function replaceMessages(
     result: { current: LocalTuiSessionOrchestratorResult },
     sessionId: string,
@@ -1749,6 +1865,9 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     await result.current.replaceMessages([] as Message[], sessionId, options);
   }
 
+  // 【補足】外から resolve / reject できる Promise を作るヘルパー（Java の CompletableFuture に近い）。
+  // 非同期処理を任意の時点で止めて「途中状態」を検査するのに使う。`let resolve!:` の `!` は
+  // 「コンストラクタ内で必ず代入される」ことをコンパイラに伝える明確代入アサーション。
   function deferred<T>() {
     let resolve!: (value: T | PromiseLike<T>) => void;
     let reject!: (reason?: unknown) => void;
@@ -1759,6 +1878,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     return { promise, resolve, reject };
   }
 
+  // 【補足】巻き戻しテスト用の 3 件の会話（user-a → assistant-a → user-b）。user-b を対象に巻き戻すと前 2 件が残る。
   function rewindMessages(): Message[] {
     return [
       {
@@ -1782,6 +1902,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     ] as Message[];
   }
 
+  // 【補足】dispose() は何度呼んでも同じ Promise を返し（終了処理は 1 回だけ）、トランスクリプト書き込み器の close 完了まで
+  // 解決しないこと。close 前に終了扱いになると、最後の会話ログがファイルに書かれないまま終わる恐れがある。
   it('waits for the active writer to close and shares one shutdown across project replacement and unmount', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -1810,6 +1932,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(writer.close).toHaveBeenCalledOnce();
   });
 
+  // 【補足】worktree への resume 中（ファイル履歴の復元を gate で止めている間）に dispose() が呼ばれても、
+  // resume が成功・失敗いずれかで決着するまで新旧の書き込み器を閉じないこと。途中で閉じると復元処理が閉じた書き込み器に書こうとして壊れる。
   it.each([false, true])(
     'waits for worktree resume to settle before closing its writers (failure=%s)',
     async (failResume) => {
@@ -1883,6 +2007,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
       });
       try {
         // 允许关闭流程推进，但保留 Resume 的异步边界，验证资源不能提前关闭。
+        // 終了処理は進められるようにしつつ Resume の非同期処理は止めたままにし、リソースが早まって閉じられないことを確かめる。
         await new Promise((resolve) => setImmediate(resolve));
         expect(disposed).toBe(false);
         expect(nextWriter.close).not.toHaveBeenCalled();
@@ -1909,6 +2034,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     },
   );
 
+  // 【補足】起動時に resume 対象が決まっている場合（deferInitialTranscriptWriter: true）、既定の保存先に空のトランスクリプトを
+  // 先に作らず、選択されたレガシーパスの書き込み器だけを開くこと。無駄な空セッションファイルが一覧に残るのを防ぐ。
   it('does not create a default-bucket transcript before initial resume opens the selected legacy path', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -1932,6 +2059,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     unmount();
   });
 
+  // 【補足】実物の TranscriptStore を使い、セッション名（タイトル）が resume 先のトランスクリプトに書かれること、
+  // および空セッションではメッセージが記録されるまでメタデータを保留することを検証する。
   it.each([false, true])(
     'persists the initial title to the target transcript (deferred resume: %s)',
     async (deferInitialTranscriptWriter) => {
@@ -2022,6 +2151,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     },
   );
 
+  // 【補足】トランスクリプト書き込み器がまだ無い状態での巻き戻しは not-ready で拒否し、メッセージも変更しないこと。
+  // 巻き戻しは「ファイルへ記録 → 画面反映」の順で行うため、記録先が無いと安全に実行できない。
   it('rejects local rewind without a current transcript writer', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -2041,6 +2172,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(result.current.getMessages()).toEqual([]);
   });
 
+  // 【補足】omitFromTranscript: true（表示専用）の補助履歴項目はトランスクリプトに書かないこと。
   it('does not persist supplementary history items marked as display-only', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -2064,6 +2196,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(writer.recordMessages).not.toHaveBeenCalled();
   });
 
+  // 【補足】ローカルのスラッシュコマンド（/model 等）を履歴に残すときは「注意書き」と「<command-name> で包んだコマンド」の
+  // 2 メッセージを 1 回の recordMessages でまとめて書くこと。別々に書くと途中で失敗した場合に片方だけ残り、resume 時に壊れた履歴になる。
   it('persists command caveat and wrapper as one writer-owned batch', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -2098,6 +2232,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(result.current.getMessages()).toEqual(batch);
   });
 
+  // 【補足】"/" だけの入力から中身の無い（null content）ユーザーメッセージを作って保存しないこと。
+  // 空メッセージが履歴に入ると、次回 LLM に送る際に API エラーの原因になる。
   it('does not persist a null-content user message for a bare slash input', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -2126,6 +2262,9 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(result.current.getMessages()).toEqual([]);
   });
 
+  // 【補足】巻き戻し時は「新しい末尾（active leaf）の記録」が完了するまで画面（commitView）とメッセージを変えないこと。
+  // 記録を deferred で止めて途中状態を確認し、解放後に user-b が消えることを検証する。
+  // 順序が逆だと、記録に失敗したとき画面だけ巻き戻ってファイルと食い違う。
   it('persists the local rewind marker before committing the view', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -2164,6 +2303,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     );
   });
 
+  // 【補足】ディスク容量不足（ENOSPC）で 1 件目の保存に失敗しても、そのメッセージを捨てずにキューへ残し、
+  // 次の保存時に「1 件目 → 2 件目」の順でまとめて書き直すこと（書き込み器は作り直さない）。
   it('saves queued history in order before the next message after storage recovers', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -2197,6 +2338,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     );
   });
 
+  // 【補足】書き込み権限エラーから回復する間も、worktree 状態・選択中のトランスクリプト・ファイル巻き戻しのチェックポイントが
+  // 失われず、回復後の会話チェーン（uuid と parentUuid の親子関係）が途切れずにつながることを実物の TranscriptStore で確認する。
   it('preserves the worktree, selected transcript and file rewind checkpoints across permission recovery', async () => {
     const { mainRoot, oldWorktreeRoot } = createDirs();
     const worktreeSettings = createWorktreeSettings(oldWorktreeRoot, mainRoot);
@@ -2290,6 +2433,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     }
   });
 
+  // 【補足】書き込みが塞がれたままなら LLM を呼ばず、トランスクリプトのパスと権限確認の案内を含むエラーを表示すること。
+  // 保存できない状態で会話を続けると、その後のやり取りが全部失われるため。
   it('reports the transcript path and retry guidance without querying while writes remain blocked', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -2339,6 +2484,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(transcriptError?.text).toContain('permissions');
   });
 
+  // 【補足】query 前のファイルスナップショット作成に失敗したら、エラーを表示してターンをきちんと終わらせ（finishTurn）、
+  // 再起動しなくても次の送信を受け付けること。ターンが終わらないと TUI が「処理中」のまま固まる。
   it('finishes a failed pre-query snapshot and accepts the next submission without restart', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -2379,6 +2526,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(finishTurn).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】永続化失敗でターンが中断されたとき、既に完了していたツール結果は保存キューから吐き出し（drain）、
+  // 回復後の再開ではそのツールを再実行しないこと。ファイル編集などの副作用が二重に起きるのを防ぐ。
   it('drains completed tool results and resumes without executing the tools again', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -2468,6 +2617,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     ]);
   });
 
+  // 【補足】巻き戻し計画を立てる前に、未保存のトランスクリプト記録を先に書き出す（flush）こと。
+  // 書き出し前の記録が巻き戻し後に遅れて書かれると、消したはずのメッセージがファイルに復活する。
   it('flushes pending transcript records before planning a local rewind', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -2526,6 +2677,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     );
   });
 
+  // 【補足】巻き戻しマーカー（新しい leaf）の保存に失敗したら、メッセージも画面も一切変えないこと（全か無か）。
   it('leaves local messages and view unchanged when marker persistence fails', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -2557,6 +2709,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(restoreView).not.toHaveBeenCalled();
   });
 
+  // 【補足】マーカー保存中に外部の状態（getExternalRevision が返すリビジョン）が変わったら巻き戻しを中止し、
+  // 元の leaf を再記録して補償（ロールバック）すること。並行して届いた更新を巻き戻しで上書きしないため。
   it('compensates the old leaf when the external revision changes', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -2600,6 +2754,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(result.current.getMessages()).toEqual(messages);
   });
 
+  // 【補足】巻き戻し後に記録する次のメッセージの親（parentUuid）は、残した末尾メッセージになること。
+  // トランスクリプトは親子リンクで会話の枝を表すため、親を誤ると巻き戻した枝に続けて書かれてしまう。
   it('uses the retained local leaf as the parent of the next recorded message', async () => {
     const { mainRoot } = createDirs();
     const { config } = createConfig({
@@ -7857,6 +8013,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
 
     expect(queryOptions?.preallocatedRequestSetId).toEqual(expect.any(String));
     // 计量与请求集锚在同一次 turn 上：businessInfo.id 就是预分配的 requestSetId。
+    // 課金計測とリクエストセットは同じターンに紐づく。つまり businessInfo.id は事前に割り当てた requestSetId と同じ値になる。
     expect(queryOptions?.businessInfo?.id).toBe(
       queryOptions?.preallocatedRequestSetId,
     );

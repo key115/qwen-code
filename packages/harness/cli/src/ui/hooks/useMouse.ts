@@ -12,6 +12,11 @@ import {
   type MouseEvent,
 } from '../contexts/MouseContext.js';
 
+// 【補足】このファイルの役割: 端末（TTY）のマウス入力イベントを購読する小さなフック。
+// 実体のイベント配信は ../contexts/MouseContext.tsx（stdin のマウスエスケープシーケンスを解析して配る）にあり、
+// このフックは「isActive のときだけ購読し、外れたら解除する」ことだけを担う。
+// 主な呼び出し元: packages/harness/cli/src/ui/contexts/ScrollProvider.tsx（ホイール／ドラッグでのスクロール）。
+// 【補足】`export type { ... }` は型だけを再エクスポートする ESM 構文。実行時コードには残らない。
 export type { MouseEvent };
 
 /**
@@ -30,6 +35,8 @@ export function useMouse(
 ) {
   const { subscribe, unsubscribe } = useMouseContext();
 
+  // 【補足】依存配列に onMouseEvent が入っているため、呼び出し側が毎回新しい関数を渡すと
+  // 購読・解除が毎レンダー起きる。呼び出し側は useCallback で関数を安定させる前提。
   useEffect(() => {
     if (!isActive) {
       return;

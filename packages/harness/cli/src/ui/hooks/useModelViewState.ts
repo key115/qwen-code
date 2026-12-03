@@ -18,6 +18,11 @@ import {
 } from '../../utils/modelPreference.js';
 import { useModel } from '../contexts/ConfigContext.js';
 
+// 【補足】このファイルの役割: 現在のモデル名・推論強度（reasoning effort）・コンテキストウィンドウ長を
+// UI 用の state として持ち、コアのイベントで常に最新に保つフック。
+// - packages/harness/cli/src/ui/AppContainer.tsx から呼ばれ、フッターのモデル表示や /model の現在値に使われる。
+// - setter も返すのは、リモートセッション接続時などに外側から値を上書きする必要があるため。
+// - 推論強度・ウィンドウ長の「好み」は ../../utils/modelPreference.js の get*() で設定とモデル定義から決める。
 export interface UseModelViewStateReturn {
   currentModel: string;
   setCurrentModel: (model: string) => void;
@@ -49,9 +54,16 @@ export function useModelViewState(config: Config): UseModelViewStateReturn {
     getPreferredContextWindow(config, listed),
   );
 
+  // 【補足】購読するイベントは 4 種類:
+  //   1. ModelChanged: モデル切り替え。自セッション宛て（sessionId 一致）のときだけ再取得する。
+  //   2. ModelInfoChanged: モデル一覧やメタデータの更新。同じく再取得する。
+  //   3. ReasoningEffortChanged / 4. ContextWindowChanged: 値がペイロードに入っているのでそのまま反映。
+  // listed（一覧上の現在モデル定義）が変わると effect が登録し直され、クロージャ内の listed も新しくなる。
   useEffect(() => {
     const refreshModelSnapshot = () => {
       setCurrentModel(config.getModel());
+      // 【補足】一覧上の定義が現在のモデルと一致する場合だけモデル固有の既定値を参照する。
+      // モデル切り替え直後で listed がまだ古いとき、別モデルの既定値を誤って使わないため。
       const model = listed?.key === config.getModel() ? listed : undefined;
       setCurrentReasoningEffort(getPreferredReasoningEffort(config, model));
       setCurrentContextWindow(getPreferredContextWindow(config, model));
@@ -91,6 +103,7 @@ export function useModelViewState(config: Config): UseModelViewStateReturn {
     };
   }, [config, listed]);
 
+  // 【補足】config や listed が差し替わったとき（例: 一覧の読み込み完了）に、イベントを待たず即座に同期し直す。
   useEffect(() => {
     const model = listed;
     setCurrentModel(config.getModel());

@@ -12,6 +12,17 @@
 // 設定を追加・更新した後は、`npm run schema:settings` で
 // 設定の JSON スキーマを再生成すること。
 
+// 【補足】このファイルの役割: settings.json に書けるすべての設定項目の「定義（スキーマ）」を集約する。
+// 各項目について型・ラベル・カテゴリ・既定値・説明・再起動要否・マージ方法などを宣言し、
+// そこから TypeScript の Settings / MergedSettings 型を自動的に導出する（ファイル末尾の InferSettings）。
+// このスキーマは次の用途に使い回される（1 か所を直せば全部に反映される）:
+//   - SettingsService（settingsService.ts）での既定値適用・マージ規則（mergeSettings.ts）
+//   - CLI の検証器（zod）生成: packages/harness/cli/src/config/settings-validation.ts
+//   - 設定ダイアログ UI の表示: packages/harness/cli/src/ui/components/SettingsDialog.tsx
+//   - JSON スキーマファイル生成: scripts/generate-settings-schema.ts（npm run schema:settings）
+// resource パッケージは core に依存できないため、既定値の定数（最大ターン数など）は
+// CLI 側（packages/harness/cli/src/config/settingsSchema.ts の SETTINGS_DEFAULTS）から引数で受け取る。
+
 import type { AuthType } from './settingsEnums.js';
 import type { MCPServerConfig } from './mcpServerConfig.js';
 import type {
@@ -23,6 +34,9 @@ import type {
 import type { JudgmentSettings } from './judgmentSettings.js';
 import { normalizePermissionModeValue } from './permissionMode.js';
 
+// 【補足】設定項目の種類。TypeScript の文字列リテラルのユニオン型で、Java の enum に近いが
+// 実体は単なる文字列（この 6 つ以外の文字列を代入するとコンパイルエラーになる）。
+// SettingsValue は設定値として取りうる実行時の値の型。
 export type SettingsType =
   | 'boolean'
   | 'string'
@@ -52,11 +66,16 @@ export const TOGGLE_TYPES: ReadonlySet<SettingsType | undefined> = new Set([
   'enum',
 ]);
 
+// 【補足】列挙型設定の選択肢 1 件。value は設定ファイルに保存する値、label はダイアログに表示する名前。
 export interface SettingEnumOption {
   value: string | number;
   label: string;
 }
 
+// 【補足】タグ付きテンプレートリテラル（tagged template）用の関数。
+// oneLine`...` と書くと、複数行に分けて書いた説明文を、改行・連続空白を 1 つの空白にまとめた
+// 1 行の文字列にする。ソース上は読みやすく折り返しつつ、description は 1 行で扱いたいときに使う。
+// 引数 strings はテンプレートの固定部分、values は ${...} に埋め込んだ値。交互に連結している。
 function oneLine(strings: TemplateStringsArray, ...values: unknown[]): string {
   let result = '';
   for (let i = 0; i < strings.length; i++) {
@@ -68,6 +87,8 @@ function oneLine(strings: TemplateStringsArray, ...values: unknown[]): string {
   return result.replace(/\s+/g, ' ').trim();
 }
 
+// 【補足】配列の各要素（items）や、マップ形式オブジェクトの各値（additionalProperties）の形を表す定義。
+// SettingDefinition より簡易で、label/category など UI 用の情報を持たない。
 export interface SettingCollectionDefinition {
   type: SettingsType;
   description?: string;
@@ -106,6 +127,10 @@ export interface SettingCollectionDefinition {
   forbiddenProperties?: readonly string[];
 }
 
+// 【補足】user/project/local/flag の各層に同じ設定があったとき、どう重ねるかの規則。
+// mergeSettings.ts が設定項目ごとの mergeStrategy を見て使い分ける。
+// 例: hooks の各イベントは CONCAT（全層のフックを全部実行）、mcpServers は SHALLOW_MERGE
+// （サーバー名単位で上書き・追加）、指定なしは REPLACE（後の層の値で丸ごと置き換え）。
 export enum MergeStrategy {
   // Replace the old value with the new value. This is the default.
   // 古い値を新しい値で置き換える。既定の動作。
@@ -121,6 +146,17 @@ export enum MergeStrategy {
   SHALLOW_MERGE = 'shallow_merge',
 }
 
+// 【補足】設定項目 1 つ分の定義。主なフィールド:
+// - type: 値の種類 / label: ダイアログでの表示名 / category: ダイアログでの分類（'General' など）
+// - requiresRestart: 変更を反映するのに CLI の再起動が必要か
+// - default: 既定値。ここに書いた値の「型」から Settings 型が推論される（ファイル末尾の InferSettings）
+// - description: 説明文（ダイアログ・JSON スキーマ・ドキュメントに出る）
+// - properties: ネストした子設定（type: 'object' のとき）
+// - showInDialog: /settings ダイアログに表示するか / ignoreInDocs: ドキュメント生成から除外するか
+// - deprecated: 廃止予定 / mergeStrategy: 層を重ねるときの規則
+// - parentKey/childKey/key: 【推測】親子関係を表すキー情報。harness 配下では読み取り箇所が見当たらない
+// - runtimeDefaultSource: packages/harness/cli/src/utils/runtimeSettingsUtils.ts の
+//   getRuntimeDefaultValue() が参照し、Config から実行時の既定値を求める
 export interface SettingDefinition {
   type: SettingsType;
   label: string;
@@ -196,6 +232,8 @@ export interface SettingDefinition {
   ref?: string;
 }
 
+// 【補足】インデックスシグネチャ `[key: string]: ...` は Java の Map<String, SettingDefinition> に相当する。
+// 設定キー名 → その定義、の対応表。ネストした設定も properties に同じ形で入る。
 export interface SettingsSchema {
   [key: string]: SettingDefinition;
 }
@@ -216,6 +254,10 @@ export type SpellcheckCheckerSetting =
   | 'hunspell'
   | 'ispell';
 
+// 【補足】settings.json の providers.<名前>.models[] に書く、カスタムプロバイダーの 1 モデル分の情報。
+// contextWindow（扱える最大トークン数）、maxOutputTokens（出力上限）、capabilities（ツール呼び出し・
+// 画像入力・プロンプトキャッシュ・思考（thinking）モードへの対応可否）などを宣言する。
+// 省略したモデルは控えめな既定値で扱われる（下の providers 定義の description より）。
 export interface CustomProviderModelSetting {
   model: string;
   displayName?: string;
@@ -239,6 +281,10 @@ export interface CustomProviderModelSetting {
   };
 }
 
+// 【補足】settings.json の providers.<名前> に書く、独自の LLM プロバイダー接続設定。
+// baseUrl/apiKey で接続先を、protocol で通信形式（OpenAI 互換・Anthropic・Gemini など）を指定する。
+// firstPayloadTimeoutMs / streamIdleTimeoutMs はストリーミング応答の最初のデータ待ち・無通信のタイムアウト。
+// routing は用途（要約・タイトル生成・サブエージェントなど）ごとに使うモデルの振り分け。
 export interface CustomProviderSetting {
   baseUrl: string;
   apiKey: string;
@@ -275,6 +321,13 @@ export interface CustomProviderSetting {
 // すべての設定の正式なスキーマ。
 // このオブジェクトの構造から `Settings` 型が決まる。TypeScript が
 // 可能な限り具体的な型を推論できるようにするには、`as const` が必須。
+// 【注意: 実装との差異】上の JSDoc は「スキーマ本体」の説明だが、直後にあるのは既定値を受け取る
+// SettingsSchemaDefaults インターフェース。説明が当てはまるのは下の createSettingsSchema() の戻り値
+// （末尾の `as const satisfies SettingsSchema`）である。
+// 【補足】SettingsSchemaDefaults は、スキーマ生成に必要だが resource パッケージでは定義できない値
+// （core/CLI 側の定数）をまとめたもの。CLI の SETTINGS_DEFAULTS（packages/harness/cli/src/config/settingsSchema.ts）
+// が渡す。getCliName を関数にしているのは、ブランド名（qwen など）を説明文の表示時に評価するため。
+// REMOVED_* は廃止済みフィールド名の一覧で、検証時に「使われていたらエラー」にするのに使う。
 export interface SettingsSchemaDefaults {
   DEFAULT_MAX_TURNS: number;
   DEFAULT_CHAT_MODEL_MAX_ATTEMPTS: number;
@@ -288,6 +341,17 @@ export interface SettingsSchemaDefaults {
   REMOVED_MODEL_GENERATION_FIELDS: readonly string[];
 }
 
+// 【補足】全設定のスキーマを生成する関数。引数は分割代入（destructuring）で受け取っている。
+// 呼び出し元は SettingsService.getDefaultSchema()（settingsService.ts。既定値ごとにキャッシュ）。
+// 書き方のポイント（Java には無い TypeScript の型テクニック）:
+//   - 戻り値の末尾 `as const satisfies SettingsSchema`:
+//       as const で各値をリテラル型（'boolean' や true など）として固定し、
+//       satisfies で SettingsSchema の形に合っているかをチェックだけする（型を広げない）。
+//       これにより、ファイル末尾の InferSettings が設定ごとの正確な型を導出できる。
+//   - `default: undefined as boolean | undefined` のようなキャスト:
+//       既定値が undefined でも、設定値の型は boolean | undefined だと型推論に伝えるための記法。
+//   - `get description() { ... }`: getter。getCliName() を参照時に評価して説明文を組み立てる。
+// 新しい設定を追加するときは、ここにエントリを足して `npm run schema:settings` を実行する。
 export function createSettingsSchema({
   DEFAULT_MAX_TURNS,
   DEFAULT_CHAT_MODEL_MAX_ATTEMPTS,
@@ -337,6 +401,10 @@ export function createSettingsSchema({
 
     // Maintained for compatibility/criticality
     // 互換性と重要性を考慮して維持する。
+    // 【補足】MCP（Model Context Protocol）サーバーの接続設定。キーはサーバー名、値の形は
+    // 下の createSettingsSchemaDefinitions() の MCPServerConfig を `ref` で参照する。
+    // SHALLOW_MERGE なので、user と project で別名のサーバーを定義すると両方が有効になり、
+    // 同名なら後の層（project など）の定義で丸ごと置き換わる。
     mcpServers: {
       type: 'object',
       label: 'MCP Servers',
@@ -352,6 +420,9 @@ export function createSettingsSchema({
       },
     },
 
+    // 【補足】default を undefined にして runtimeDefaultSource を指定した設定は、
+    // 「未設定ならサーバー側の段階的リリース（QCS rollout）の既定値に従う」ことを表す。
+    // 静的な既定値を持たないので、ダイアログは runtimeSettingsUtils.ts 経由で実行時の値を表示する。
     autoMemoryEnabled: {
       type: 'boolean',
       label: 'Project Auto Memory',
@@ -698,6 +769,9 @@ export function createSettingsSchema({
           Case-insensitive. The legacy value plan remains supported for configuration compatibility.
         `,
           showInDialog: true,
+          // 【補足】type は 'string' のままなので、設定ファイルには別名（yolo、acceptEdits など）も書ける。
+          // ダイアログでは normalizePermissionModeValue で正式名に変換してから options と照合し、
+          // どの選択肢が選ばれているかを正しく表示する。
           normalizeOptionValue: (value: SettingsValue) =>
             typeof value === 'string'
               ? normalizePermissionModeValue(value)
@@ -1695,6 +1769,10 @@ export function createSettingsSchema({
         'Local custom provider configurations loaded for supported runtime modes.',
       showInDialog: false,
       mergeStrategy: MergeStrategy.SHALLOW_MERGE,
+      // 【補足】プロバイダー名ごとに CustomProviderSetting の形の値を持つ。
+      // 内側も SHALLOW_MERGE なので、user で apiKey、project で model のように項目単位で重ねられる。
+      // forbiddenProperties に挙げた廃止済みフィールドが書かれていると検証エラーになる
+      // （未知のキーは許容するが、古い書き方は気付かせるため）。
       additionalProperties: {
         type: 'object',
         mergeStrategy: MergeStrategy.SHALLOW_MERGE,
@@ -3131,6 +3209,10 @@ export function createSettingsSchema({
       },
     },
 
+    // 【補足】フック（ツール実行前後やセッション開始時などに、ユーザー定義のコマンド等を実行する仕組み）。
+    // 各イベント名（PreToolUse など）の値は HookDefinitionArray（下の定義）を参照する。
+    // すべて CONCAT なので、user と project の両方に書いたフックはどちらも実行される。
+    // additionalProperties で、ここに列挙していない独自イベント名の配列も受け付ける。
     hooks: {
       type: 'object',
       label: 'Hook Events',
@@ -3712,10 +3794,16 @@ export function createSettingsSchema({
   } as const satisfies SettingsSchema;
 }
 
+// 【補足】createSettingsSchema() の戻り値の型をそのまま型として取り出したもの。
+// ReturnType<typeof f> は「関数 f の戻り値型」を得る組み込みの型。as const により各設定の
+// リテラル型が残っているため、ここから Settings 型を導出できる。
 export type SettingsSchemaType = ReturnType<typeof createSettingsSchema>;
 
+// 【補足】JSON スキーマの 1 定義（任意のキーを持つオブジェクト）。
 export type SettingsJsonSchemaDefinition = Record<string, unknown>;
 
+// 【補足】`$ref` で参照される共有定義の集合（definitions）と、フィールド単位の追加検証関数。
+// fieldValidators は「定義名 → フィールド名 → 値を検査して不正なら例外を投げる関数」の 2 段の対応表。
 export interface SettingsSchemaReferences {
   definitions: Record<string, SettingsJsonSchemaDefinition>;
   fieldValidators?: Readonly<
@@ -3723,6 +3811,9 @@ export interface SettingsSchemaReferences {
   >;
 }
 
+// 【補足】モデルごとの生成パラメーター（temperature、topP、最大出力トークン、推論（reasoning）設定）の
+// JSON スキーマ断片。下の ModelPreferenceEntry で、トップレベルと旧形式の generation の中の
+// 2 か所で使い回すために定数に切り出している。
 const MODEL_GENERATION_PREFERENCE_PROPERTIES = {
   temperature: {
     type: 'number',
@@ -3782,10 +3873,17 @@ const MODEL_GENERATION_PREFERENCE_PROPERTIES = {
   },
 } as const;
 
+// 【補足】設定スキーマから `ref: '...'` で参照される共有定義を、標準の JSON Schema 形式で返す。
+// createSettingsSchema() の独自形式（label/category 付き）とは違い、こちらは anyOf・required・
+// additionalProperties など JSON Schema のキーワードをそのまま使う。
+// 呼び出し元: SettingsService.getDefaultSchemaReferences()（settingsService.ts）。
+// 生成される JSON スキーマファイルの definitions や、CLI の zod 検証器の生成に使われる。
 export function createSettingsSchemaDefinitions(
   getCliName: () => string,
 ): Record<string, SettingsJsonSchemaDefinition> {
   return {
+    // 【補足】anyOf は「いずれかの形に一致すればよい」。backend の値（'bailian' か 'typesafe'）で
+    // 必須フィールドが変わる、判別可能なユニオン（discriminated union）を表現している。
     JudgmentSettings: {
       anyOf: [
         {

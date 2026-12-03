@@ -56,6 +56,19 @@ import java.util.function.IntSupplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+// 【補足】このファイルの役割: managed-agent-server の検証用テスト（*IT.java の統合テストや *Probe/*Gate の
+// 障害注入ゲート）が共通で使う static ヘルパー集。インスタンスは作らない（private コンストラクター）。
+// 主な機能:
+//   1. reservePort / bootWithFreshPorts: Spring と Hosted Harness（Node.js 側プロセス）に渡すポートを
+//      起動前に予約し、ポート衝突時は起動をやり直す（約 30 ファイルの IT から利用）
+//   2. extensionRecords / extensionRecord: MySQL の ma_session_record / ma_resource から拡張レコードを読む
+//      （HostedHook*IT などがフックの実行結果を DB で確認するのに使う）
+//   3. authentication: テナントを固定した認証フィルター（本物の認証を通さずに API を呼ぶため）
+//   4. openRelayStream / projectEvent / appendProjected: Harness のイベントを Spring と同じ手順で中継・保存する
+//   5. stubPublicationOss: Aliyun OSS（オブジェクトストレージ）を Mockito でメモリ上に置き換える
+//   6. connectorOwning / attachment: リフレクションで HarnessConnector の非公開状態を覗く
+// 単体テストは同じディレクトリの HostedGateTestSupportTest.java。
+
 // #14147: the helpers the hosted gate probes and ITs used to carry as
 // per-class private copies (the FG6e/FG8/FG10a rounds; see
 // docs/design/2026-10-17-hosted-gate-shared-helpers.md). Per-letter
@@ -68,6 +81,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 public final class HostedGateTestSupport {
     private static final ObjectMapper JSON = new ObjectMapper();
 
+    // 【補足】公開イベント（クライアントに見せるイベント）の一覧を、実行ごとに変わる値を除いて比較可能な形にする。
+    // 1. sequence / created_at / event_id / data.sourceSequence を削除する（時刻や連番は毎回変わるため）
+    // 2. session_id や turn_id などの ID を、出現順に 1, 2, 3… の番号へ置き換える
+    //    （同じ ID は同じ番号になるので、「どのイベントが同じターンに属するか」という構造だけは比較できる）
+    // HostedPublicWorkspaceIT が、2 回の実行で同じイベント列が得られるかを比べるのに使う。
     static List<JsonNode> comparablePublicEvents(List<JsonNode> events) {
         var ids = new HashMap<String, Integer>();
         return events.stream().map(event -> {
@@ -82,6 +100,8 @@ public final class HostedGateTestSupport {
         }).toList();
     }
 
+    // 【補足】computeIfAbsent は「キーが未登録なら値を計算して登録し、その値を返す」Map のメソッド。
+    // ids.size() + 1 により、初めて見た ID ほど大きい番号が振られる。
     private static void normalizeEventIds(ObjectNode event, List<String> keys, Map<String, Integer> ids) {
         for (String key : keys) {
             if (event.path(key).isTextual()) {
@@ -158,6 +178,9 @@ public final class HostedGateTestSupport {
         return kernelPort(KERNEL_PORTS, HostedGateTestSupport::kernelChosenPort);
     }
 
+    // 【補足】予約範囲 [PORT_FLOOR, PORT_CEILING) を順番に試し、127.0.0.1 にバインドできた最初の番号を返す。
+    // 確認用 ServerSocket は try-with-resources で即座に閉じるため、実際の利用側は後からそのポートにバインドする。
+    // 引数 next を受け取る形にしているのは、単体テスト（HostedGateTestSupportTest）から独自のカウンターを渡すため。
     static int reservePort(AtomicInteger next) {
         BindException last = null;
         for (int attempt = 0; attempt < PORT_CEILING - PORT_FLOOR; attempt++) {
@@ -177,6 +200,7 @@ public final class HostedGateTestSupport {
                 + PORT_FLOOR + ", " + PORT_CEILING + ")", last);
     }
 
+    // 【補足】次に試すポート番号。上限に達したら下限に戻る（循環する）。
     static int followingPort(int port) {
         return port + 1 >= PORT_CEILING ? PORT_FLOOR : port + 1;
     }
@@ -204,6 +228,7 @@ public final class HostedGateTestSupport {
         }
     }
 
+    // 【補足】ホストの動的ポート範囲の下限が予約範囲の上限以上なら、予約範囲は安全に使える（true）。
     static boolean windowBelow(int ephemeralFloor) {
         return ephemeralFloor >= PORT_CEILING;
     }
@@ -233,6 +258,9 @@ public final class HostedGateTestSupport {
     // フォーク外のプロセスや、カーネルが番号を選ぶホストではポート 0 のバインドや外向き接続が該当
     // する。この場合だけ、新しいポートを選んで回数を制限して起動を再試行する。バインド競合以外の失敗は
     // 再試行しない。
+    // 【補足】probe はポートを予約し直す処理、boot は Spring アプリケーションを起動する処理。
+    // 例外の原因チェーン（getCause() をたどる）のどこかに BindException があればポート競合とみなし、
+    // 最大 3 回まで「ポート再予約 → 再起動」を繰り返す。for (;;) 相当の無限ループだが、3 回目で必ず抜ける。
     static ConfigurableApplicationContext bootWithFreshPorts(Runnable probe,
             java.util.function.Supplier<ConfigurableApplicationContext> boot) {
         for (int attempt = 1; ; attempt++) {
@@ -256,10 +284,14 @@ public final class HostedGateTestSupport {
         return false;
     }
 
+    // 【補足】文字列をシェル（/bin/sh）用にシングルクォートで囲む。中の ' は '"'"' に置き換えて安全にエスケープする。
+    // 例: it's → 'it'"'"'s'。テストがフック用のシェルコマンドを組み立てるとき（HostedHookFaultGatesIT など）に使う。
     static String quote(String text) {
         return "'" + text.replace("'", "'\"'\"'") + "'";
     }
 
+    // 【補足】snake_case を camelCase に変換する（例: session_id → sessionId）。
+    // 公開 API の JSON キーと Harness 側の JSON キーの命名差を吸収するために使う。
     static String camel(String key) {
         StringBuilder out = new StringBuilder();
         for (int i = 0; i < key.length(); i++) {
@@ -275,6 +307,9 @@ public final class HostedGateTestSupport {
 
     // Keep a newly admitted close invisible until the fixture owns its claim.
     // 新しく受け入れたクローズは、フィクスチャーがその処理権を取得するまで見えないようにする。
+    // 【補足】1 つの DB トランザクション内で「Session クローズ操作の受け入れ（beginWorkspaceLifecycle）」と
+    // 「その操作の処理権の取得（claimOperation、10 分間のリース）」を行う。別トランザクションに分けると、
+    // その間にサーバー本体のワーカーが同じクローズ操作を拾ってしまい、テストが意図した状態を作れない。
     static OperationRecord admitAndClaimClose(TransactionTemplate transactions,
             ManagedAgentStore store, String tenant, String sessionId,
             String key, String owner) {
@@ -297,6 +332,9 @@ public final class HostedGateTestSupport {
     // そちらに残す。
     static FilterRegistrationBean<Filter> authentication(String tenant,
             String fixtureName) {
+        // 【補足】どのリクエストも、固定のテナント・アクター ID "actor" を持つユーザーとして扱う。
+        // HttpServletRequestWrapper で getUserPrincipal() だけを差し替え、Ordered.HIGHEST_PRECEDENCE で
+        // 最優先に実行する。ASYNC も対象にしているのは、SSE などの非同期応答の処理中にも同じユーザーに見せるため。
         AuthenticatedTenantActor actor = new AuthenticatedTenantActor() {
             public String tenantId() {
                 return tenant;
@@ -355,6 +393,12 @@ public final class HostedGateTestSupport {
         }
     }
 
+    // 【補足】Harness に直接つながるクライアントを作り、Session のイベントストリームを開く。
+    // 1. request（フィクスチャーが渡す JSON）の baseUrl と固定トークンで HostedHarnessClient を作る
+    // 2. 起動 ID（bootId）が一致するかを確認し、別プロセスにつないでいないことを保証する
+    // 3. 非公開メソッド parseSession をリフレクションで呼び、Session 参照（HarnessSessionRef）を得る
+    // 4. その参照が持つ最後のイベント ID とエポックから、続きのイベントを購読する
+    // 途中で失敗したらクライアントを閉じてから例外を再送出する（クローズ時の例外は addSuppressed で添付）。
     static RelayStream openRelayStream(JsonNode request, String sessionId,
             String parseDescription) {
         var client = HostedHarnessClient.builder()
@@ -381,6 +425,7 @@ public final class HostedGateTestSupport {
         }
     }
 
+    // 【補足】Harness の生イベント（DaemonEvent）を、本番と同じ HarnessEventProjector で公開イベントへ変換する。
     static ProjectedEvent projectEvent(HarnessEventProjector projector,
             DaemonEvent event, String turnId) {
         return projector.project(
@@ -395,6 +440,8 @@ public final class HostedGateTestSupport {
     static String appendProjected(ManagedAgentStore store, String tenant,
             String sessionId, RelayStream relay, DaemonEvent event,
             ProjectedEvent projected, String turnId) {
+        // 【補足】キーは「起動 ID:イベントエポック:イベント ID」。同じイベントを再送しても
+        // appendPublicEventIfAbsent が重複追記しないので、再接続時の二重保存を防げる。
         String key = relay.ref().getHarnessBootId() + ":"
                 + relay.stream().getEventEpoch() + ":" + event.getId();
         store.appendPublicEventIfAbsent(tenant, sessionId, turnId,
@@ -405,6 +452,8 @@ public final class HostedGateTestSupport {
 
     // The 16 tool-publication property lines the publication fixtures tune.
     // 公開用フィクスチャーが調整する、ツール公開のプロパティ 16 行。
+    // 【補足】Spring Boot はコマンドライン引数 --key=value で設定プロパティを上書きできる。
+    // フィクスチャーはこの一覧を起動引数に渡し、ツール公開機能を有効化・小さな上限値で動かす。
     static List<String> toolPublicationArgs(int servicePort, String bucket,
             long executionBytes) {
         return List.of(
@@ -465,6 +514,11 @@ public final class HostedGateTestSupport {
             PublicationFaults faults, Map<String, Integer> putCounts) {
         var acl = new com.aliyun.oss.model.AccessControlList();
         acl.setCannedACL(com.aliyun.oss.model.CannedAccessControlList.Private);
+        // 【補足】Mockito.mock の第 2 引数は「既定の応答（Answer）」で、どのメソッド呼び出しもこのラムダに来る。
+        // メソッド名で switch し、putObject / getObject / deleteObject は objects（Map）を OSS の代わりに使う。
+        // putObject は putIfAbsent で既存キーなら FileAlreadyExists を投げ、本物の上書き禁止書き込みを模倣する。
+        // 想定外のメソッドは AssertionError にして、テストが知らない OSS 呼び出しを見逃さないようにする。
+        // 最後に Bean 名 "toolPublicationOss" で登録し、本番の OSS クライアント Bean を置き換える。
         var oss = org.mockito.Mockito.mock(com.aliyun.oss.OSS.class,
                 invocation -> switch (invocation.getMethod().getName()) {
                     case "getBucketVersioning" ->

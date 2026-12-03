@@ -4,6 +4,26 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: hosted-runtime-recovery.ts（ホスト型ハーネスの「駐車（park）された
+// ターン」の回復・決着処理）のユニットテスト。所有者（デーモンのワーカー）が死んだ後に、別ワーカーが
+// ジャーナル（永続化されたイベント列とチェックポイント）と Runtime Broker の証拠だけを根拠に、
+// ターンを「回復（recovered）/ 拒否（declined）/ 対象外（inapplicable）/ 再試行可能な throw」の
+// どれで扱うかを検証する。
+// 構成: 前半は recoverHostedRuntimeTurn（引き継ぎ＝takeover 時の読み込み）、中盤は
+// settleInterruptedTurnRuntime（中断ターンの後始末、wake-scheduler.ts から呼ばれる）と
+// stopParkedRuntimeExecutions / settleParkedTurnCancelled（取り消し）、後半は passive 読み込み時の
+// ランタイムセッション取得（acquire）/返却（release）の責任分担を検証する。
+// テストの基本形:
+//   1. open('boot-1', true) で一時ディレクトリにローカル実装のジャーナル/リソースストアを作る。
+//   2. parkAt*() ヘルパーで「ツール実行待ちのまま所有者が死んだ」状態を作り、session.close() する。
+//   3. open('boot-2', false) で別ワーカーとして同じセッションを開き直し、回復関数を呼ぶ。
+//   4. HostedWorkspaceBroker.prototype のメソッドを vi.spyOn でモックし、ランタイム側の応答を差し替える。
+// 「passive」は取り消し（cancel）側の読み込み＝読むだけで何も実行・ジャーナル記録しないモード、
+// passive: false は継続（continuation）側の読み込み＝必要なら再ディスパッチする駆動モードを指す。
+// 【補足】Java との違い: vi.spyOn(Class.prototype, 'method') はそのクラスの全インスタンスの
+// メソッドを差し替える（Mockito の spy をクラス単位で掛けるイメージ）。afterEach の
+// vi.restoreAllMocks() で元に戻す。
+
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -57,6 +77,10 @@ const PROMPT_ID = '33333333-3333-4333-8333-333333333333';
 const EXECUTION_ID = 'exec-1';
 const DIGEST = 'a'.repeat(64);
 
+// 【補足】回復結果（kind で判別するユニオン型）が 'recovered' であることを表明し、中身の turn を取り出す
+// テスト用ヘルパー。declined なら理由をメッセージに含めて throw し、失敗原因を読みやすくする。
+// TypeScript では if で kind を判定した後の outcome は自動的に 'recovered' 型へ絞り込まれる
+// （型の絞り込み＝narrowing）ので、outcome.turn に安全にアクセスできる。
 function mustRecover(
   outcome: HostedRuntimeRecoveryOutcome,
 ): HostedRecoveryTurn {
@@ -70,6 +94,8 @@ function mustRecover(
 describe('recoverHostedRuntimeTurn', () => {
   let root: string;
 
+  // 【補足】各テストの前にプロセス内の実行ゲート（同一セッションの二重実行を防ぐグローバル状態）を
+  // リセットし、テストごとに独立した一時ディレクトリを作る。後始末でモックを戻しディレクトリを消す。
   beforeEach(async () => {
     resetManagedRuntimeDispatchGatesForTest();
     root = await mkdtemp(path.join(tmpdir(), 'hosted-recovery-test-'));
@@ -79,6 +105,11 @@ describe('recoverHostedRuntimeTurn', () => {
     await rm(root, { recursive: true, force: true });
   });
 
+  // 【補足】テスト用のセッションを開くヘルパー。workerId はセッションを開くワーカー（所有者）の識別子で、
+  // 'boot-1' が死んだ元の所有者、'boot-2' が引き継ぐ側を模す。create=true のときは定義・ルートの
+  // スナップショットを発行して新規作成（requireNew）し、false のときは既存セッションを開き直す。
+  // toolProfile はセッション定義のツールプロファイル（例: glob は 'hosted-workspace-files/2' でのみ使える）。
+  // ストアはすべてローカルファイル実装（JSONL ジャーナル等）なので外部サービスは不要。
   async function open(
     workerId: string,
     create: boolean,
@@ -138,6 +169,13 @@ describe('recoverHostedRuntimeTurn', () => {
     'context_search',
   ])(
     'preserves an unconfirmed personal memory outcome during generic recovery: %s',
+    // 【補足】個人メモリー系ツール（context_*）の functionCall に結果が無いまま再開した場合、
+    // answerResumedTurnCalls が「結果不明」の functionResponse を 1 回だけ補うことを検証する。
+    // - 1 回目は 1 件補い、2 回目は 0 件（冪等＝同じ呼び出しに二重に答えない）。
+    // - 書き込み系（remember/forget）は status 'unknown'（実行されたかもしれない）、
+    //   読み取り系（get/search）は 'unavailable'。
+    // - エラー文に「自動で再試行するな」を含み、「実行されなかった（never ran）」とは断言しない。
+    //   実行済みかもしれないメモリー書き込みをモデルが重ねて実行するのを防ぐため。
     async (name) => {
       const session = await open('boot-1', true);
       try {
@@ -186,7 +224,16 @@ describe('recoverHostedRuntimeTurn', () => {
     },
   );
 
-  /** Drives a fresh session to a parked await_runtime checkpoint. */
+  /** Drives a fresh session to a parked await_runtime checkpoint. （新しいセッションを、await_runtime チェックポイントで駐車した状態まで進める） */
+  // 【補足】回復テストの前提状態を作る中心的なヘルパー。手順:
+  //   1. submitInput でユーザー入力（ターン PROMPT_ID）をジャーナルに登録し、ハーネスを実行可能にする。
+  //   2. 実行ごとに tool.intent イベント（ツール名・引数の永続参照 argsRef）を記録する
+  //      （withIntent=false なら記録しない＝引数が復元できない状態を作る）。
+  //   3. commitAwaitRuntimeBatch で「ランタイム実行の結果待ち（await_runtime）」チェックポイントを確定する。
+  //   4. オプションで、結果を先にジャーナルへ書く（preJournalResult）・閉じる前に決着させる（settleBeforeClose）。
+  //   5. session.close() で所有者が死んだことを模す。
+  // 引数: toolName は駐車中のツール名、extraExecutionId は 2 件目の実行 ID（複数実行のバッチ用）、
+  // runtimeSessionId は実行が属するランタイムセッション ID、readFileInput は read_file 用の入力。
   async function parkAtAwaitRuntime(
     toolName = 'write_file',
     preJournalResult = false,
@@ -342,6 +389,7 @@ describe('recoverHostedRuntimeTurn', () => {
     }
     if (settleBeforeClose) {
       // The parked turn's executions all settled before the owner died.
+      // 駐車中ターンの実行は、所有者が死ぬ前にすべて決着していた。
       const outcomeRef = await session.resources.publish(
         'managed-tool-outcome',
         Buffer.from(
@@ -362,7 +410,10 @@ describe('recoverHostedRuntimeTurn', () => {
     return session;
   }
 
-  /** Drives a fresh session to a parked await_agent checkpoint (#13708). */
+  /** Drives a fresh session to a parked await_agent checkpoint (#13708). （新しいセッションを、await_agent＝子エージェント待ちのチェックポイントで駐車させる） */
+  // 【補足】HostedChildAgentSession.admit で子エージェントの実行（childRunId 'prompt:call-1'）を登録し、
+  // commitAwaitAgent で親ターンがその完了を待つチェックポイントを確定する。consume=true なら
+  // resolveAwaitAgent で子の結果を消費済み（＝待ちは実質完了）にしてから閉じる。
   async function parkAtAwaitAgent(consume = false): Promise<ManagedSession> {
     const session = await open('boot-1', true, 'hosted-workspace-files/1');
     const harness = createManagedHarnessHandle(session);
@@ -432,8 +483,12 @@ describe('recoverHostedRuntimeTurn', () => {
     return session;
   }
 
+  // 【補足】Runtime Broker への接続設定。ポート 1 には何も無いので、実通信は必ず失敗する。
+  // 各テストは HostedWorkspaceBroker.prototype をモックしてから使い、モックし忘れれば失敗で気付ける。
   const brokerOptions = { baseUrl: 'http://127.0.0.1:1', token: 'test' };
 
+  // 【補足】子エージェント待ちで駐車したターンを引き継いだとき、回復は「分類（レポート作成）」だけを行い、
+  // ジャーナルへの新規コミット（fold＝結果の畳み込み）もランタイムセッション取得（acquire）もしないことを確認。
   it('classifies the parked agent wait without folding or acquiring', async () => {
     const parked = await parkAtAwaitAgent();
     const replacement = await open('boot-2', false);
@@ -451,10 +506,13 @@ describe('recoverHostedRuntimeTurn', () => {
       );
       // Classification only: the fold belongs to the continue route's
       // resume arm, so the wait sees no new commit here.
+      // 分類のみ。畳み込みは continue ルートの再開分岐の仕事なので、ここでは待ちに新しいコミットは入らない。
       expect(replacement.authority.committedSequence).toBe(before);
       expect(turn.acquiredRuntime).toBe(false);
       // Every run reads known and the fold always belongs to the
       // continue/cancel route, so the coordinator can drive the report.
+      // すべての実行が known と読め、畳み込みは常に continue/cancel ルートの担当なので、
+      // コーディネーターはこのレポートを駆動できる（drivable=true）。
       expect(turn.drivable).toBe(true);
       expect(turn.report).toMatchObject({
         phase: 'await_agent',
@@ -472,6 +530,8 @@ describe('recoverHostedRuntimeTurn', () => {
       // The wire field is required on every entry; this phase has no
       // Runtime session to name, so the hosted runtime-session identity
       // of the parked Turn rides it (R1-32).
+      // 通信形式（wire）上この項目は全エントリーで必須。このフェーズには名指すべきランタイムセッションが
+      // 無いので、駐車中ターンのホスト型ランタイムセッション ID を代わりに載せる（R1-32）。
       expect(turn.report.executions[0]?.runtimeSessionId).toBe(
         hostedRuntimeSessionId(PROMPT_ID),
       );
@@ -480,6 +540,8 @@ describe('recoverHostedRuntimeTurn', () => {
     }
   });
 
+  // 【補足】子の結果を消費済みの待ちは、モデル開始フェーズ（model_start＝拒否理由）と誤判定せず、
+  // await_agent のまま実行状態 settled として報告することを確認。誤判定するとターンが失敗扱いになる。
   it('reports the fully-consumed agent wait as settled, never model_start', async () => {
     await parkAtAwaitAgent(true);
     const replacement = await open('boot-2', false);
@@ -510,6 +572,7 @@ describe('recoverHostedRuntimeTurn', () => {
     }
   });
 
+  // 【補足】passive（取り消し側）読み込みでも、駆動読み込みと同じ分類結果になることを確認。
   it('classifies the agent wait identically on a passive load', async () => {
     await parkAtAwaitAgent();
     const replacement = await open('boot-2', false);
@@ -542,6 +605,11 @@ describe('recoverHostedRuntimeTurn', () => {
   /**
    * Drives a fresh session to a parked await_command checkpoint (H4e-b3):
    * a member's board call parked mid-wait when its owner died.
+   *
+   * 日本語
+   * 新しいセッションを、await_command チェックポイントで駐車させる（H4e-b3）。
+   * チームメンバーのボード操作呼び出し（ここでは task_create）が、所有者の死亡時に待ちの途中で止まった状態。
+   * 【補足】commandId は sessionCommandId() で送信元セッション・プロンプト・呼び出し ID から決定的に作られる。
    */
   async function parkAtAwaitCommand(): Promise<ManagedSession> {
     const session = await open('boot-1', true, 'hosted-workspace-files/1');
@@ -602,6 +670,7 @@ describe('recoverHostedRuntimeTurn', () => {
     return session;
   }
 
+  // 【補足】コマンド待ちも子エージェント待ちと同様に、acquire せず drivable=true で分類されることを確認。
   it('classifies the parked command wait as drivable, like the agent wait', async () => {
     const parked = await parkAtAwaitCommand();
     const replacement = await open('boot-2', false);
@@ -619,6 +688,8 @@ describe('recoverHostedRuntimeTurn', () => {
       expect(turn.acquiredRuntime).toBe(false);
       // Every run reads known by construction and the fold belongs to the
       // continue/cancel route's resume arm, exactly like the agent wait.
+      // 構造上すべての実行が known と読め、畳み込みは continue/cancel ルートの再開分岐の担当。
+      // 子エージェント待ちとまったく同じ。
       expect(turn.drivable).toBe(true);
       expect(turn.report).toMatchObject({
         phase: 'await_command',
@@ -640,9 +711,20 @@ describe('recoverHostedRuntimeTurn', () => {
    * Drives a fresh session to a parked await_action checkpoint: the model
    * answered with call-1, the approval is requested, and the owner died
    * asking. The durable Action decides through endAction below.
+   *
+   * 日本語
+   * 新しいセッションを、await_action（ユーザー承認待ち）チェックポイントで駐車させる。モデルは call-1 で
+   * 応答し、承認が要求され、所有者は問い合わせ中に死んだ。永続化された Action（承認要求）は下の
+   * endAction で決着させる。
+   * 【注意: 実装との差異】この JSDoc は直後の ACTION_ID 定数に付いているが、説明しているのは
+   * 699 行付近の parkAtAwaitAction() である（間に別のテストが挟まっている）。
    */
   const ACTION_ID = '77777777-7777-4777-8777-777777777777';
 
+  // 【補足】チームのプラン承認ツール（team_plan_approval）の functionCall が未回答のとき、
+  // answerCommittedTurnCalls は汎用の committedBy ではなく、呼び出し ID をキーにした
+  // planDecisionEvidence（「決定はコミット済み・継続は未配信」の証拠文）で回答することを確認。
+  // プラン機能のゲートがオフでも同じ経路を通ること＝ゲート状態に依存せず証拠から答えることが要点。
   it('recovers a plan decision from call-keyed evidence even with the plan gate off', async () => {
     const session = await open('plan-recovery', true);
     try {
@@ -696,6 +778,8 @@ describe('recoverHostedRuntimeTurn', () => {
     }
   });
 
+  // 【補足】expiresAt は承認要求の有効期限（ミリ秒のエポック時刻）。既定は 1 時間後で、
+  // 期限切れのテストでは過去の時刻を渡す。
   async function parkAtAwaitAction(
     expiresAt = Date.now() + 3_600_000,
   ): Promise<ManagedSession> {
@@ -767,6 +851,8 @@ describe('recoverHostedRuntimeTurn', () => {
     return session;
   }
 
+  // 【補足】永続化された承認要求（Action）を decided（ここでは deny を選択）/ expired / cancelled の
+  // いずれかで終わらせるヘルパー。resolveAction は authority（ジャーナルの書き込み権限者）経由で記録される。
   async function endAction(
     session: ManagedSession,
     state: 'decided' | 'expired' | 'cancelled',
@@ -791,6 +877,9 @@ describe('recoverHostedRuntimeTurn', () => {
     );
   }
 
+  // 【補足】駆動読み込み（passive: false）の基本ケース。駐車中の実行を元の実行 ID のまま再ディスパッチして
+  // 結果を得て、チェックポイントを results_ready に進め、tool_result をジャーナルに書くことを確認。
+  // 元の ID で実行することで、Broker 側の冪等性（同じ実行を二重に走らせない）が効く。
   it('settles parked executions under their original ids and reports ready', async () => {
     await parkAtAwaitRuntime();
     const acquire = vi
@@ -819,6 +908,8 @@ describe('recoverHostedRuntimeTurn', () => {
       expect(execute.mock.calls[0]?.[0]).toBe(EXECUTION_ID);
       // The continuation asks for one evidence read when the record is still
       // UNKNOWN (the sixth argument is the reconcile-once flag).
+      // レコードがまだ UNKNOWN のとき、継続側は証拠の読み取りを 1 回だけ要求する
+      // （execute の 6 番目の引数が「1 回だけ照合する」フラグ）。
       expect(execute.mock.calls[0]?.[5]).toBe(true);
       expect(recovered!.report).toMatchObject({
         phase: 'results_ready',
@@ -855,6 +946,8 @@ describe('recoverHostedRuntimeTurn', () => {
     expect(acquire).toHaveBeenCalled();
   });
 
+  // 【補足】2 件の実行を含むバッチで、それぞれが自分の実行 ID と自分の引数（tool.intent に記録された
+  // 0.txt / 1.txt）で再ディスパッチされることを確認。取り違えると別の呼び出しの引数でツールが走ってしまう。
   it('drives each parked execution under its own id and arguments', async () => {
     const EXECUTION_2 = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
     await parkAtAwaitRuntime('write_file', false, false, true, EXECUTION_2);
@@ -879,6 +972,7 @@ describe('recoverHostedRuntimeTurn', () => {
       );
       expect(recovered).toBeDefined();
       // Each execution re-dispatches under its own id with its own arguments.
+      // 各実行は自分の ID と自分の引数で再ディスパッチされる。
       expect(execute.mock.calls.map((call) => call[0])).toEqual([
         EXECUTION_ID,
         EXECUTION_2,
@@ -904,6 +998,8 @@ describe('recoverHostedRuntimeTurn', () => {
     }
   });
 
+  // 【補足】すべての実行が決着済み（settleBeforeClose=true）で再ディスパッチ不要でも、ランタイムセッションは
+  // acquire し直す（acquiredRuntime=true）ことを確認。後で終端ルートが返却（release）できるようにするため。
   it('re-attaches the Runtime Session when nothing is left to drive', async () => {
     await parkAtAwaitRuntime('write_file', false, true);
     const acquire = vi
@@ -925,6 +1021,8 @@ describe('recoverHostedRuntimeTurn', () => {
       // Nothing to re-dispatch, but the dead owner's Runtime Session still
       // pins the Workspace — the takeover must hold it so the terminal route
       // can hand it back.
+      // 再ディスパッチするものは無いが、死んだ所有者のランタイムセッションがまだワークスペースを
+      // 押さえている。終端ルートが返却できるよう、引き継ぎ側がそれを保持しなければならない。
       expect(recovered).toBeDefined();
       expect(recovered!.acquiredRuntime).toBe(true);
       expect(acquire).toHaveBeenCalledOnce();
@@ -934,6 +1032,9 @@ describe('recoverHostedRuntimeTurn', () => {
     }
   });
 
+  // 【補足】passive 読み込みは「読むだけ」: acquire はする（取り消しルートが後で release するため保持）が、
+  // execute（実行）も release もせず、tool_result も書かず、チェックポイントは await_runtime のまま。
+  // 実行状態は Broker の status() の結果（prepared）がそのままレポートに載る。
   it('reports parked executions without dispatching on a passive load', async () => {
     await parkAtAwaitRuntime();
     vi.spyOn(HostedWorkspaceBroker.prototype, 'acquire').mockResolvedValue();
@@ -962,8 +1063,10 @@ describe('recoverHostedRuntimeTurn', () => {
       expect(recovered).toBeDefined();
       expect(execute).not.toHaveBeenCalled();
       // The adoption is held for the cancel route: loading never releases it.
+      // 引き取った（adopt した）セッションは取り消しルートのために保持する。読み込みでは決して解放しない。
       expect(release).not.toHaveBeenCalled();
       // A passive load only reads: nothing may be journaled for the prompt.
+      // passive 読み込みは読むだけ。このプロンプトについて何もジャーナルに書いてはならない。
       expect(
         (await replacement.sink.project()).filter(
           (entry) =>
@@ -995,6 +1098,8 @@ describe('recoverHostedRuntimeTurn', () => {
 
   it.each([undefined, { state: 'unknown' } as const])(
     'reports an execution the Broker cannot account for as unknown (%s)',
+    // 【補足】Broker が実行を説明できない（status() が undefined＝記録無し、または state 'unknown'）場合、
+    // レポートでは outcome 'unknown' に畳み込まれ（status は付かない）、何もジャーナルに書かないことを確認。
     async (status) => {
       await parkAtAwaitRuntime();
       vi.spyOn(HostedWorkspaceBroker.prototype, 'acquire').mockResolvedValue();
@@ -1025,6 +1130,7 @@ describe('recoverHostedRuntimeTurn', () => {
           }),
         ]);
         // A passive load only reads: nothing may be journaled for the prompt.
+        // passive 読み込みは読むだけ。このプロンプトについて何もジャーナルに書いてはならない。
         expect(
           (await replacement.sink.project()).filter(
             (entry) =>
@@ -1038,6 +1144,8 @@ describe('recoverHostedRuntimeTurn', () => {
     },
   );
 
+  // 【補足】Broker が実行を「abandoned（終端的に放棄＝もう二度と動かないという柵 fence）」と答えた場合、
+  // unknown に潰さず known + abandoned として報告し、drivable=true（取り消しで駆動可能）とすることを確認。
   it('keeps the terminal fence of an abandoned execution in the report', async () => {
     await parkAtAwaitRuntime();
     vi.spyOn(HostedWorkspaceBroker.prototype, 'acquire').mockResolvedValue();
@@ -1061,6 +1169,9 @@ describe('recoverHostedRuntimeTurn', () => {
       // folding away: the outcome reads known, so the coordinator can
       // cancel over it, and the broker line itself stays acceptably
       // cancelled by the stop step's stopComplete predicate.
+      // 終端の柵が立ったレコードは畳み込まれず区別を保つ。outcome は known と読めるので
+      // コーディネーターはその上から取り消しでき、Broker 側の行自体も停止ステップの stopComplete 判定で
+      // 「取り消し済みとして受け入れ可能」なまま残る。
       expect(recovered.report.executions).toEqual([
         expect.objectContaining({
           executionCallId: EXECUTION_ID,
@@ -1082,6 +1193,14 @@ describe('recoverHostedRuntimeTurn', () => {
     // takeover must read them from the durable ledger without a live
     // session and report them known so the coordinator can cancel over
     // them, instead of failing the load into an endless park.
+    //
+    // 日本語
+    // #17542: 帯域外（out-of-band）の強制終了により、バインディングは LOST（喪失の証拠あり、ただし
+    // 書き手が停止した証明は無し）になる。そのため代替ランタイムを用意できず、acquire は
+    // runtime_broker_runtime_lost を返す。その世代の実行はすでに終端的に abandoned なので、引き継ぎ側は
+    // 生きたセッション無しで永続台帳（ledger）から読み取り、known として報告しなければならない。
+    // そうすればコーディネーターはその上から取り消せる。そうしないと読み込みが失敗し続け、永遠に駐車したままになる。
+    // 【補足】モック: acquire は 503 runtime_broker_runtime_lost で拒否、status は abandoned を返す。
     await parkAtAwaitRuntime();
     vi.spyOn(HostedWorkspaceBroker.prototype, 'acquire').mockRejectedValue(
       new HostedWorkspaceBrokerRejection(503, 'runtime_broker_runtime_lost'),
@@ -1114,9 +1233,13 @@ describe('recoverHostedRuntimeTurn', () => {
       // The coordinator drives the cancellation over the abandoned fence;
       // continuation stays blocked by the settled-state requirement, not
       // by this marker.
+      // コーディネーターは abandoned の柵の上から取り消しを駆動する。継続（continuation）が阻まれるのは
+      // 「決着済み状態であること」という要件によってであり、この drivable マーカーによってではない。
       expect(recovered.drivable).toBe(true);
       // The skipped adopt acquired nothing: no lease is owed and the passive
       // path runs no compensation release.
+      // 引き取り（adopt）を飛ばしたので何も取得していない。返すべきリースは無く、passive 経路は
+      // 補償のための release も行わない。
       expect(recovered.acquiredRuntime).toBe(false);
       expect(release).not.toHaveBeenCalled();
     } finally {
@@ -1128,6 +1251,10 @@ describe('recoverHostedRuntimeTurn', () => {
     // Safety counterpart: writer-stop is unproven, so an execution the
     // Broker cannot prove terminally abandoned must keep the load failing
     // retriably — never settle over a writer that may still be live.
+    // 安全側の対になるテスト。書き手の停止は証明されていないので、Broker が終端的な abandoned を証明できない
+    // 実行がある場合、読み込みは再試行可能な失敗のままでなければならない。まだ生きているかもしれない
+    // 書き手（ファイルに書き込み中のツール）の上から決着させてはならない。
+    // 【補足】status が 'unknown' → 元の 503 runtime_broker_runtime_lost がそのまま reject される。
     await parkAtAwaitRuntime();
     vi.spyOn(HostedWorkspaceBroker.prototype, 'acquire').mockRejectedValue(
       new HostedWorkspaceBrokerRejection(503, 'runtime_broker_runtime_lost'),
@@ -1160,6 +1287,10 @@ describe('recoverHostedRuntimeTurn', () => {
     // A mixed park must not settle: the abandoned fence proves nothing about
     // the sibling whose outcome is still unknown, so the whole load keeps the
     // lost refusal rather than cancelling over a possibly-live writer.
+    // 混在した駐車は決着させてはならない。一方の abandoned の柵は、結果がまだ不明な兄弟の実行について
+    // 何も証明しないので、生きているかもしれない書き手の上から取り消すのではなく、読み込み全体が
+    // lost 拒否を保つ。
+    // 【補足】mockImplementation で実行 ID ごとに異なる status を返し、「全件 abandoned」の条件を崩している。
     await parkAtAwaitRuntime('write_file', false, false, true, 'exec-2');
     vi.spyOn(HostedWorkspaceBroker.prototype, 'acquire').mockRejectedValue(
       new HostedWorkspaceBrokerRejection(503, 'runtime_broker_runtime_lost'),
@@ -1194,6 +1325,8 @@ describe('recoverHostedRuntimeTurn', () => {
   it('keeps the lost refusal when a durable status read faults', async () => {
     // A read that cannot answer is not an abandoned proof: the lost branch
     // folds the fault into the captured refusal and parks, fail-closed.
+    // 答えられない読み取りは abandoned の証明にならない。lost 分岐はその障害を捕捉済みの拒否に畳み込み、
+    // 駐車を続ける（フェイルクローズ＝不明なら安全側に倒す）。
     await parkAtAwaitRuntime();
     vi.spyOn(HostedWorkspaceBroker.prototype, 'acquire').mockRejectedValue(
       new HostedWorkspaceBrokerRejection(503, 'runtime_broker_runtime_lost'),
@@ -1226,6 +1359,9 @@ describe('recoverHostedRuntimeTurn', () => {
     // The lost tolerance reads an all-abandoned pending park; an all-settled
     // park has no abandoned fence to prove, so the refusal stands and the load
     // parks as before rather than settling over the lost generation.
+    // lost の許容は「保留中の実行がすべて abandoned」の駐車にだけ適用される。すべて決着済みの駐車には
+    // 証明すべき abandoned の柵が無いので、拒否はそのまま残り、失われた世代の上から決着させずに
+    // 従来どおり駐車する。
     await parkAtAwaitRuntime('write_file', false, true);
     vi.spyOn(HostedWorkspaceBroker.prototype, 'acquire').mockRejectedValue(
       new HostedWorkspaceBrokerRejection(503, 'runtime_broker_runtime_lost'),
@@ -1251,6 +1387,8 @@ describe('recoverHostedRuntimeTurn', () => {
     }
   });
 
+  // 【補足】passive 読み込みでも、各実行について status(id, { reconcile: true })＝元のランタイムへの
+  // 証拠照合付き読み取りを行うことを確認。死んだ所有者が残した UNKNOWN をそのまま返さないため。
   it('reconciles each parked execution once on a passive load', async () => {
     await parkAtAwaitRuntime();
     vi.spyOn(HostedWorkspaceBroker.prototype, 'acquire').mockResolvedValue();
@@ -1272,6 +1410,8 @@ describe('recoverHostedRuntimeTurn', () => {
       );
       // The dead owner left the record UNKNOWN: the read must ask the
       // original Runtime for its evidence, not read the stale state back.
+      // 死んだ所有者はレコードを UNKNOWN のまま残した。読み取りは古い状態を読み返すのではなく、
+      // 元のランタイムに証拠を問い合わせなければならない。
       expect(status).toHaveBeenCalledWith(EXECUTION_ID, { reconcile: true });
       expect(recovered.report.executions).toEqual([
         expect.objectContaining({
@@ -1293,6 +1433,8 @@ describe('recoverHostedRuntimeTurn', () => {
     new HostedWorkspaceBrokerRejection(503, 'runtime_reconciliation_required'),
   ])(
     'reports an execution whose evidence cannot be read as unknown (%s)',
+    // 【補足】証拠を読めない拒否（409 evidence_unavailable / 503 reconciliation_required）は
+    // 読み込み全体の失敗にせず、その実行を outcome 'unknown' として報告することを確認。
     async (refusal) => {
       await parkAtAwaitRuntime();
       vi.spyOn(HostedWorkspaceBroker.prototype, 'acquire').mockResolvedValue();
@@ -1314,6 +1456,8 @@ describe('recoverHostedRuntimeTurn', () => {
         );
         // The Broker proved neither commit nor non-commit: the takeover must
         // report the outcome unknown rather than fail the load as a fault.
+        // Broker は「実行された」とも「実行されていない」とも証明しなかった。引き継ぎ側は読み込みを障害として
+        // 失敗させるのではなく、結果を unknown と報告しなければならない。
         expect(recovered.report.executions).toEqual([
           expect.objectContaining({
             executionCallId: EXECUTION_ID,
@@ -1326,6 +1470,8 @@ describe('recoverHostedRuntimeTurn', () => {
     },
   );
 
+  // 【補足】駆動読み込みで execute が HostedWorkspaceBrokerExecutionUnresolved（照合しても決着できない）を
+  // 投げた場合、outcome 'unknown'・drivable=false とし、tool_result は書かないことを確認。
   it('reports a parked execution reconciliation cannot settle as unknown', async () => {
     await parkAtAwaitRuntime();
     vi.spyOn(HostedWorkspaceBroker.prototype, 'acquire').mockResolvedValue();
@@ -1352,6 +1498,7 @@ describe('recoverHostedRuntimeTurn', () => {
       ]);
       expect(recovered.drivable).toBe(false);
       // Acceptance unknown is never a settled effect: nothing is journaled.
+      // 受理されたかどうか不明な状態は決着した効果ではない。何もジャーナルに書かれない。
       expect(
         (await replacement.sink.project()).filter(
           (entry) =>
@@ -1363,6 +1510,8 @@ describe('recoverHostedRuntimeTurn', () => {
     }
   });
 
+  // 【補足】駆動読み込みで execute が終端（terminal: true）の execution_unknown 拒否を返した場合、
+  // known + abandoned として報告することを確認。結果が得られず results_ready に達しないので drivable=false。
   it('keeps an abandoned execution in a continuation report', async () => {
     await parkAtAwaitRuntime();
     vi.spyOn(HostedWorkspaceBroker.prototype, 'acquire').mockResolvedValue();
@@ -1398,6 +1547,8 @@ describe('recoverHostedRuntimeTurn', () => {
     }
   });
 
+  // 【補足】ランタイム待ちのチェックポイントが無い（まだモデル呼び出し段階の）ターンは、
+  // 回復対象外として declined / model_start になることを確認。
   it('declines a turn without a Runtime checkpoint as model_start', async () => {
     const session = await open('boot-1', true);
     try {
@@ -1421,6 +1572,13 @@ describe('recoverHostedRuntimeTurn', () => {
     // journal is what it is — on both load shapes the kernel answers
     // inapplicable so the plain attach re-attaches and the daemon's own
     // projection writes the terminal record below.
+    // turn_settled と書かれたターンは完了している。ここで拒否（decline）すると、コーディネーターが
+    // failed と刻印する偽の終端として記録されてしまう（R8-2）。ジャーナルはありのままなので、
+    // どちらの読み込み形でもカーネルは inapplicable を返し、通常の attach で再接続させて、
+    // デーモン自身の投影（projection）が後から終端レコードを書く。
+    // 【補足】harnessRunAuthorization（チェックポイントから「実行してよいか」を判定する関数）をモックし、
+    // phase が turn_settled の runnable チェックポイントを返させている。`as never` は型検査を黙らせる
+    // テスト用のキャスト（必要なフィールドだけを持つ不完全なオブジェクトを渡すため）。
     await parkAtAwaitRuntime();
     const replacement = await open('boot-2', false);
     vi.spyOn(
@@ -1464,6 +1622,10 @@ describe('recoverHostedRuntimeTurn', () => {
     // A store blip while reading the timed checkpoint erases into the
     // same `blocked` status as a durable parse verdict; only the durable
     // verdicts may go terminal.
+    // チェックポイント読み取り中のストアの一瞬の不調も、永続的な解析判定と同じ `blocked` 状態に
+    // まとめられてしまう。終端（decline）にしてよいのは永続的な判定だけ。
+    // 【補足】message 付きの missing_state は「ストア呼び出しの一時的失敗」を表す（source の
+    // isDurableBlockedVerdict 参照）。そのため declined ではなく reject（再試行可能な throw）になる。
     await parkAtAwaitRuntime();
     const replacement = await open('boot-2', false);
     const authorization = vi
@@ -1505,6 +1667,11 @@ describe('recoverHostedRuntimeTurn', () => {
     // absence — neither can change on retry, so both decline; only an
     // erased store failure (missing_state WITH the authority's message)
     // may stay retriable.
+    // missing_checkpoint は恒久的なジャーナルの形からしか生じず、メッセージ無しの missing_state
+    // （ストアエラーの message が無いもの）は永続的な欠落である。どちらも再試行で変わらないので両方とも
+    // decline する。再試行可能なままでよいのは、まとめられたストア失敗（authority の message 付きの
+    // missing_state）だけ。
+    // 【補足】it.each にオブジェクト配列を渡すと、テスト名の $name でプロパティを埋め込める。
     await parkAtAwaitRuntime();
     const replacement = await open('boot-2', false);
     vi.spyOn(
@@ -1536,6 +1703,9 @@ describe('recoverHostedRuntimeTurn', () => {
       // would write the Turn failed while the answer is still deliverable
       // (G3), so BOTH loads answer inapplicable and let the plain attach
       // carry the approval flow (bounded by the approval timeout).
+      // 承認の判断はユーザーのものであり、引き継ぎ側のものではない。ここで拒否すると、まだ回答を届けられる
+      // のにターンが failed と書かれてしまう（G3）。だから両方の読み込みが inapplicable を返し、
+      // 承認フローは通常の attach に任せる（承認タイムアウトで上限が付く）。
       await parkAtAwaitRuntime();
       const replacement = await open('boot-2', false);
       vi.spyOn(
@@ -1580,6 +1750,9 @@ describe('recoverHostedRuntimeTurn', () => {
       // The approval branch reads the DURABLE action record, not the
       // stale checkpoint copy (P1-2): while the record stays requested,
       // the wait the user owns is unanswered.
+      // 承認分岐はチェックポイント内の古い写しではなく、永続化された Action レコードを読む（P1-2）。
+      // レコードが requested のままである間は、ユーザーが持つ待ちはまだ未回答である。
+      // 【補足】authority.action() のモックで永続レコードを「無し（undefined）」または requested にしている。
       await parkAtAwaitRuntime();
       const replacement = await open('boot-2', false);
       vi.spyOn(
@@ -1625,6 +1798,10 @@ describe('recoverHostedRuntimeTurn', () => {
 
   it.each(['expired', 'cancelled'])(
     'throws for a durable wait that ended without a decision (state=%s)',
+    // 【補足】チェックポイントは requested のままだが、永続 Action が expired / cancelled（判断無しで終了）の
+    // 場合は inapplicable にも decline にもせず、'ended without a decision' で throw する。
+    // ソース側のコメントによれば、未決定で終わった待ちは「一時的」な扱いで、正直な終端回答は
+    // ルートの（再試行可能な）拒否であり、回復処理が勝手に結果を作るべきではないため。
     async (durableState) => {
       await parkAtAwaitRuntime();
       const replacement = await open('boot-2', false);
@@ -1671,6 +1848,10 @@ describe('recoverHostedRuntimeTurn', () => {
   it('declines a decided wait whose checkpoint the drive cannot resume', async () => {
     // Advance a real decided wait through its gate, then keep a schema-valid
     // stale authorization visible to exercise the typed continuation decline.
+    // 実際に decided になった待ちをゲート経由で進めた後、スキーマ上は正しいが古い（stale）実行許可を
+    // 見せ続けて、型付きの継続拒否（checkpoint_blocked）を発生させる。
+    // 【補足】回復処理は承認待ちを model_output_committed へ進める（チェックポイント ID が変わる）が、
+    // モックされた古い許可は await_action のままなので、駆動側は再開できず decline する。
     await parkAtAwaitAction();
     const replacement = await open('boot-2', false);
     try {
@@ -1717,6 +1898,10 @@ describe('recoverHostedRuntimeTurn', () => {
     // settlement route can pay — no live waiter, no projection. The
     // cancellation side throws into the route's retriable refusal instead
     // of minting it; the drive side keeps its typed model_start decline.
+    // R11 での絞り込み: この形で通常の attach をすると、どの決着ルートも支払えない（片付けられない）
+    // セッションが立ち上がってしまう（生きた待ち手も投影も無い）。取り消し側はそれを作る代わりに throw して
+    // ルートの再試行可能な拒否にする。駆動側は型付きの model_start 拒否を保つ。
+    // 【補足】status 'initial' は「最初のモデル呼び出し前」を表す実行許可。
     await parkAtAwaitRuntime();
     const replacement = await open('boot-2', false);
     vi.spyOn(
@@ -1749,6 +1934,12 @@ describe('recoverHostedRuntimeTurn', () => {
       // side may only keep its retriable refusal, mirroring the pre-settle
       // read — a cause erased into 'unresolved_after_settle' would
       // terminalize what could be a transient store glitch.
+      // このファイルが知らない理由は永続的と証明されていない。駆動側は、決着前の読み取りと同様に
+      // 再試行可能な拒否を保つことしかできない。原因を 'unresolved_after_settle' に潰してしまうと、
+      // 一時的なストアの不具合かもしれないものを終端化してしまう。
+      // 【補足】harnessRunAuthorization を「2 回目の呼び出しだけ」未知の blocked 理由を返すようにモックし、
+      // 最初の判定は本物、決着後の最終再読込だけが失敗する状況を作っている（bind で元の this を保持）。
+      // passive=true では inapplicable、passive=false では throw になることを確認。
       await parkAtAwaitRuntime();
       vi.spyOn(HostedWorkspaceBroker.prototype, 'acquire').mockResolvedValue();
       vi.spyOn(HostedWorkspaceBroker.prototype, 'status').mockResolvedValue({
@@ -1786,6 +1977,8 @@ describe('recoverHostedRuntimeTurn', () => {
           // A throw, never a terminal decline: the exact producer's text
           // may vary (the handle re-checks too), the retriable semantics
           // may not.
+          // 終端の decline ではなく必ず throw。投げる側の正確な文言は変わりうる（ハンドルも再確認する）が、
+          // 再試行可能という意味は変わってはならない。
           await expect(outcome).rejects.toThrow('a_future_blocked_reason');
         else expect((await outcome).kind).toBe('inapplicable');
       } finally {
@@ -1799,6 +1992,9 @@ describe('recoverHostedRuntimeTurn', () => {
     // plain attach settles it — the cancellation side throws into the
     // route's retriable refusal (never terminally), while the drive side
     // declines with the typed checkpoint_blocked reason.
+    // R11 での絞り込み: 永続的に blocked なチェックポイントは駆動できず、通常の attach でも決着しない。
+    // 取り消し側はルートの再試行可能な拒否へ throw し（終端にはしない）、駆動側は型付きの
+    // checkpoint_blocked 理由で decline する（次のテストで確認）。
     await parkAtAwaitRuntime();
     const replacement = await open('boot-2', false);
     vi.spyOn(
@@ -1824,6 +2020,7 @@ describe('recoverHostedRuntimeTurn', () => {
     }
   });
 
+  // 【補足】上のテストの駆動側（passive: false）版。opaque_state は永続的な判定なので declined / checkpoint_blocked。
   it('declines a durable blocked checkpoint verdict deterministically', async () => {
     await parkAtAwaitRuntime();
     const replacement = await open('boot-2', false);
@@ -1856,6 +2053,9 @@ describe('recoverHostedRuntimeTurn', () => {
     // The parked checkpoint is runnable, but its turnId is not the prompt the
     // takeover names — the recovery must decline instead of reporting a
     // snapshot for a turn it never inspected.
+    // 駐車中のチェックポイントは実行可能だが、その turnId は引き継ぎ側が指定したプロンプトではない。
+    // 回復処理は、調べてもいないターンのスナップショットを報告するのではなく decline しなければならない。
+    // 【補足】acquire も execute も呼ばれない（別ターンのランタイムに触れない）ことも確認している。
     await parkAtAwaitRuntime();
     const acquire = vi.spyOn(HostedWorkspaceBroker.prototype, 'acquire');
     const execute = vi.spyOn(HostedWorkspaceBroker.prototype, 'execute');
@@ -1882,6 +2082,11 @@ describe('recoverHostedRuntimeTurn', () => {
 
   it.each([false, true])(
     'keeps quiescing recovery retryable without executing tools (lease already held: %s)',
+    // 【補足】ハーネスが停止処理中（quiescing＝新しい作業を受け付けない状態。canStart が false を返す）
+    // のとき、回復は HostedRecoveryQuiescingError（一時的な待ち。RecoveryDeclined ではない）で失敗し、
+    // ツールを実行せず、ジャーナルもチェックポイントも変えないことを確認。
+    // leaseAlreadyHeld=false なら、この回復自身が acquire したリースを補償として 1 回 release する。
+    // true なら呼び出し側が既にリースを持っているので release しない（持ち主が返すべきもの）。
     async (leaseAlreadyHeld) => {
       await parkAtAwaitRuntime();
       vi.spyOn(HostedWorkspaceBroker.prototype, 'acquire').mockResolvedValue();
@@ -1925,6 +2130,8 @@ describe('recoverHostedRuntimeTurn', () => {
   it('declines to re-dispatch a parked execution whose intent is missing', async () => {
     // No tool.intent: the recovery cannot rebuild the original arguments, so
     // it must decline rather than dispatch a tool with nothing behind it.
+    // tool.intent が無い: 回復処理は元の引数を再構築できないので、裏付けの無いツールをディスパッチする
+    // のではなく decline（batch_not_durable）しなければならない。
     await parkAtAwaitRuntime('write_file', false, false, false);
     vi.spyOn(HostedWorkspaceBroker.prototype, 'acquire').mockResolvedValue();
     const release = vi
@@ -1947,6 +2154,7 @@ describe('recoverHostedRuntimeTurn', () => {
       });
       expect(execute).not.toHaveBeenCalled();
       // Missing ownership evidence is refused before acquiring a Runtime.
+      // 所有の証拠が欠けている場合は、ランタイムを acquire する前に拒否される（だから release も不要）。
       expect(release).not.toHaveBeenCalled();
     } finally {
       await replacement.close();

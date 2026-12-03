@@ -9,6 +9,18 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { checkExhaustive } from '@qwen-code/core';
 import type { TextBuffer } from '../components/shared/text-buffer.js';
 
+// 【補足】このファイルの役割: モデル（LLM）が応答の最後に提案した「次にやること」候補
+// （next action suggestion）を、入力欄が空のときに表示し、キー操作で入力欄へ採用・Esc で取り消しできるようにするフック。
+// - 呼び出し元: packages/harness/cli/src/ui/components/InputPrompt.tsx。
+//   候補データは packages/harness/cli/src/ui/AppContainer.tsx が state（modelNextActionSuggestions）として保持し、
+//   UIStateContext 経由で InputPrompt に渡される。
+// - 主な仕組み:
+//   1. getModelNextActionSuggestions() で候補文字列を整形（番号・箇条書き記号を除去、重複除去、最大 1 件）。
+//   2. classifyNextActionSuggestion() で「セキュリティスキャン系か」を正規表現で分類する。
+//   3. 採用（accept）→ 取り消し（revert）→ 送信（submission）の流れを、AcceptState という
+//      状態機械（state machine）で管理する。状態は useRef に持ち、再レンダーを起こさない。
+// 【補足】TypeScript の文字列リテラル型のユニオン（'L2' | 'L3' | ...）は Java の enum に近いが、
+// 実行時は単なる文字列で、コンパイラが取りうる値を検査する。
 export type NextActionKind = 'model';
 
 export interface NextActionSuggestion {
@@ -76,6 +88,7 @@ export interface UseNextActionSuggestionsReturn {
   recordSubmission: (submittedText: string) => void;
 }
 
+// 【補足】表示する候補の最大数。モデルが複数提案しても先頭 1 件だけを使う。
 const MAX_SUGGESTIONS = 1;
 
 interface TrackedSuggestionSet {
@@ -105,6 +118,9 @@ interface TrackedSuggestionSet {
 // submitting は送信中で、onSubmit 前のプログラムによる消去をユーザー編集とみなさない。
 // 失敗なら armed、成功なら idle に移る。
 // pending はユーザー編集でテキストが変わった場合や、失敗後に別の内容を復元したり下書きを保持した場合で、再び取り消せる状態にはしない。
+// 【補足】AcceptState は「判別可能なユニオン型（discriminated union）」。phase フィールドの値で
+// どの形かを TypeScript が判別し、idle のときは tracked/index が存在しないことを型で保証する。
+// Java の sealed interface + record に近い発想。
 type AcceptState =
   | { phase: 'idle' }
   | {
@@ -115,12 +131,14 @@ type AcceptState =
 
 const IDLE_ACCEPT_STATE: AcceptState = { phase: 'idle' };
 
+// 【補足】採用中の候補（tracked.items[index]）を取り出す。idle なら undefined。
 function getAcceptedItem(state: AcceptState): NextActionSuggestion | undefined {
   return state.phase === 'idle'
     ? undefined
     : state.tracked.items[state.index];
 }
 
+// 【補足】状態機械への入力イベント一覧。type の値で種類を区別する（これも判別可能なユニオン）。
 type AcceptEvent =
   | { type: 'accepted'; tracked: TrackedSuggestionSet; index: number }
   | { type: 'buffer_changed'; text: string }
@@ -185,11 +203,20 @@ function acceptStateReducer(
     }
     case 'submission_recorded':
       return IDLE_ACCEPT_STATE;
+    // 【補足】checkExhaustive(event) は「すべての case を処理したか」をコンパイル時に検査する仕掛け。
+    // 新しいイベント種別を追加して case を書き忘れると、ここで event が never 型にならず型エラーになる。
     default:
       return checkExhaustive(event);
   }
 }
 
+// 【補足】候補の先頭にある「1.」「2)」「-」「•」などの番号・箇条書き記号を取り除くための正規表現。
+// 以下の SECURITY_* はセキュリティスキャン系の候補を英語・中国語のキーワードで判定する正規表現:
+//   - L2: 軽量（lightweight）レビュー／スキャン
+//   - L3: 深い（deep）レビュー／スキャン
+//   - project_file: L4 やリポジトリ全体・ファイル単位のスキャン
+//   - SECURITY_CATEGORY_RE: 上記に当てはまらないが security / vulnerab（脆弱性）などを含むもの
+// 判定結果はテレメトリや UI 上の扱い分けに使われる【推測】。
 const MODEL_SUGGESTION_PREFIX_RE = /^\s*(?:\d+[.)]|[-\u2022])\s*/u;
 
 const SECURITY_L2_RE =
@@ -201,6 +228,8 @@ const SECURITY_PROJECT_FILE_RE =
 const SECURITY_CATEGORY_RE =
   /(?:security|vulnerab|安全|漏洞)/iu;
 
+// 【補足】候補テキストを分類する。上から順に評価し、最初に一致したものを返す（L2 → L3 → project_file → unknown）。
+// 戻り値型 Pick<T, K> は「型 T から K のプロパティだけを抜き出した型」を表すユーティリティ型。
 export function classifyNextActionSuggestion(text: string): Pick<
   NextActionSuggestion,
   'category' | 'securityMode'
@@ -220,6 +249,10 @@ export function classifyNextActionSuggestion(text: string): Pick<
   return { category: 'other' };
 }
 
+// 【補足】モデルの生の提案（ModelNextActionSuggestionSet）を表示用の候補セットに変換する。
+// 処理手順: 1) 先頭の番号・記号を除去して trim、2) 空文字と重複を除外、3) 最大件数で切る、4) 分類を付ける。
+// signature（`model:<id>`）は候補セットの識別子で、「同じ候補セットを Esc で閉じたか」などの判定に使う。
+// 有効な候補が 1 件も無ければ null（＝表示しない）。
 export function getModelNextActionSuggestions(
   modelSuggestions: ModelNextActionSuggestionSet | null | undefined,
 ): NextActionSuggestionSet | null {
@@ -258,6 +291,11 @@ export function getModelNextActionSuggestions(
   };
 }
 
+// 【補足】フック本体。主な state / ref の役割:
+//   - suppressedSignature: ユーザーが閉じた（clear）候補セットの signature。同じセットは再表示しない。
+//   - trackedSetRef: 現在追跡中の候補セット。セットが入れ替わったら古い採用記録を放棄する。
+//   - acceptStateRef: 採用状態機械の現在値。キー操作のたびに同期的に読むため state ではなく ref に置く
+//     （state だと再レンダーまで値が更新されず、連続したキー入力で古い値を読んでしまう）。
 export function useNextActionSuggestions({
   buffer,
   modelSuggestions,
@@ -272,6 +310,7 @@ export function useNextActionSuggestions({
     [modelSuggestions],
   );
 
+  // 【補足】候補を表示する条件: フックが有効、入力欄が空、候補があり、かつユーザーが閉じたセットではない。
   const isVisible =
     active &&
     buffer.text.length === 0 &&
@@ -300,6 +339,9 @@ export function useNextActionSuggestions({
     dispatchAcceptEvent({ type: 'accept_abandoned' });
   }, [dispatchAcceptEvent]);
 
+  // 【補足】候補セットが変わったときの処理:
+  //   1. 追跡中のセットと signature が異なれば、古い採用記録を放棄して追跡を解除する。
+  //   2. 表示中の新しいセットがあり、まだ追跡していなければ追跡を開始する。
   useEffect(() => {
     const nextSignature = modelSuggestionSet?.signature;
     const tracked = trackedSetRef.current;
@@ -336,6 +378,9 @@ export function useNextActionSuggestions({
     if (modelSuggestionSet) {
       // clear() 的调用点都由 isVisible（空 buffer）守卫，与持有已接受文本的
       // 'armed' 互斥，所以此处只需收尾仍开启的 accept 记录。
+      // 【補足】（上の中国語コメントの訳）clear() の呼び出し箇所はすべて isVisible（バッファーが空）で守られており、
+      // 採用したテキストを保持している 'armed' 状態とは同時に起こらない。そのためここでは、まだ開いている採用記録を閉じるだけでよい。
+      // その後 suppressedSignature に記録して、この候補セットを再表示しないようにする。
       abandonAcceptedSuggestion();
       setSuppressedSignature(modelSuggestionSet.signature);
     }
@@ -380,6 +425,8 @@ export function useNextActionSuggestions({
     ],
   );
 
+  // 【補足】Esc による取り消し。armed 状態で、かつ入力欄がまだ採用した文字列そのままのときだけ入力欄を空にする。
+  // 空になれば isVisible が true に戻り、候補が再び表示される。
   const revertAccept = useCallback((): boolean => {
     const state = acceptStateRef.current;
     if (state.phase !== 'armed') {
@@ -394,6 +441,10 @@ export function useNextActionSuggestions({
     return true;
   }, [buffer, dispatchAcceptEvent]);
 
+  // 【補足】以下 3 つは InputPrompt の送信処理から呼ばれ、状態機械に送信の開始・失敗・完了を伝える。
+  //   - beginSubmission: Enter 押下直後（バッファーが消される前）に呼ぶ。
+  //   - resolveFailedSubmission: 送信が失敗して入力欄が復元されたときに呼ぶ。
+  //   - recordSubmission: 送信が成功したときに呼び、採用記録を終える（引数は現状使わない）。
   const beginSubmission = useCallback(() => {
     dispatchAcceptEvent({ type: 'submission_started', text: buffer.text });
   }, [buffer, dispatchAcceptEvent]);

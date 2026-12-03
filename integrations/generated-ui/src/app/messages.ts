@@ -4,8 +4,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: カードの「外枠」（App 自身が描くタイトル・状態表示・ボタン・注意文など）の
+// UI 文言カタログ（英語 EN と簡体字中国語 ZH_CN）と、ロケールに応じた翻訳関数 translator() を提供する。
+// 呼び出し元: main.ts の syncHostContext() がホストのロケールで translator() を作り直し、全描画関数が t(key) で文言を引く。
+// モデルが生成したカードの中身（iframe 内）は翻訳対象外。
+
 // Text for the trusted card frame. The host's locale selects the catalog;
 // generated content and messages sent to the session are not translated.
+//
+// 日本語
+// 信頼できるカード枠（App 自身が描く部分）の文言。ホストのロケールでカタログを選ぶ。
+// 生成されたコンテンツと、セッションへ送るメッセージは翻訳しない（モデルが読むので英語のまま）。
+// 【補足】キーの接頭辞の意味: status.* = ヘッダーの状態表示（ViewState.phase に対応）、notice.* = ビュー下の注意文、
+// continue.* / help.* = 「現在のパラメーターで分析を続ける」ボタンとその説明、continuation.* = 送信結果の表示。
+// `as const` を付けると値がリテラル型として固定され、下の MessageKey（キー名のユニオン型）を導出できる。
 const EN = {
   'title.placeholder': 'Interactive view',
   'view.label': 'Generated interactive content',
@@ -62,8 +74,11 @@ const EN = {
     'Stopped waiting for confirmation. Check the original session; a request already sent may still be accepted. Stopping this card does not withdraw a session request.',
 } as const;
 
+// 【補足】keyof typeof EN は「EN オブジェクトのキー名のどれか」という文字列ユニオン型。
+// 存在しないキーで t('xxx') を呼ぶとコンパイルエラーになる。
 export type MessageKey = keyof typeof EN;
 
+// 【補足】Record<MessageKey, string> と型付けしているので、EN にキーを追加して ZH_CN に訳を足し忘れると型エラーになる。
 const ZH_CN: Record<MessageKey, string> = {
   'title.placeholder': '交互视图',
   'view.label': '生成的交互内容',
@@ -116,6 +131,12 @@ const ZH_CN: Record<MessageKey, string> = {
 
 // Failures the frame itself reports. Errors from the generated document
 // (script errors, rejected markup) are shown as written.
+//
+// 日本語
+// 枠（App）自身が報告する失敗メッセージの中国語訳。生成ドキュメント由来のエラー
+// （スクリプトエラーや拒否されたマークアップ）は書かれたまま表示する。
+// 【補足】キーは controller.ts / main.ts / surface.ts が投げる英語のエラーメッセージ文字列そのもの。
+// 文言を変えるときは両方を揃えないと翻訳されなくなる。
 const ZH_CN_ERRORS: Record<string, string> = {
   'The interactive host is unavailable. Use the summary.':
     '交互宿主不可用，请参考摘要。',
@@ -136,12 +157,16 @@ const ZH_CN_ERRORS: Record<string, string> = {
   'The view exceeded its input limit.': '视图超出了输入限制。',
 };
 
+// 【補足】「関数として呼べて、さらに error() メソッドも持つ」オブジェクトの型。
+// TypeScript ではインターフェースに呼び出しシグネチャ `(key): string` を書くと関数型を表せる（Java には無い表現）。
 export interface Translate {
   (key: MessageKey): string;
-  /** The frame's own failures in the host locale; other errors unchanged. */
+  /** The frame's own failures in the host locale; other errors unchanged. （枠自身の失敗はホストのロケールで返し、それ以外のエラーはそのまま返す） */
   error(message: string): string;
 }
 
+// 【補足】ロケール文字列（例: "zh-CN", "zh", "en-US"）から翻訳関数を作る。"zh" で始まれば中国語、それ以外は英語。
+// 日本語カタログは無いので ja ロケールでも英語表示になる。
 export function translator(locale: string | undefined): Translate {
   const zh = /^zh(-|$)/i.test(locale ?? '');
   const catalog: Record<MessageKey, string> = zh ? ZH_CN : EN;

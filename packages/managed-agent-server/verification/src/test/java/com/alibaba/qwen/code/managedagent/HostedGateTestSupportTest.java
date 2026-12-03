@@ -47,6 +47,17 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: HostedGateTestSupport（同じディレクトリ）の単体テスト。
+// MySQL も Harness（Node.js プロセス）も起動せず、Mockito のモックと一時ディレクトリだけで動く。
+// 検証対象は大きく 4 つ:
+//   1. quote / camel: シェル引用と snake_case→camelCase 変換の文字列ヘルパー
+//   2. attachment / connectorOwning / attachmentsOf: デコレーターで包まれた HarnessConnector の
+//      内側にある非公開フィールドを、リフレクションで正しく見つけられるか
+//   3. bootWithFreshPorts: ポート競合（BindException）のときだけ最大 3 回まで再起動するか
+//   4. reservePort / kernelPort / ephemeralFloor / windowBelow / followingPort: ポート予約の規則
+// 本来これらは遅い MySQL 統合テストからしか使われないため、壊れても気付くのが遅れる。
+// ここで先に検証して、通常のビルド（mvn test）ですぐ失敗するようにしている。
+
 // #14921 R1-2: these two helpers are shared by nine Hosted*IT classes whose
 // only lane needs MySQL and the Harness. Pinning them here keeps a wrong edit
 // red in the default surefire lane instead of the slowest CI job.
@@ -54,6 +65,7 @@ import static org.mockito.Mockito.when;
 // クラスが共有する。ここで検証し、誤った変更を最も遅い CI ジョブまで待たず、既定の Surefire
 // テストで検出する。
 class HostedGateTestSupportTest {
+    // 【補足】シングルクォートを含む文字列は「いったん ' を閉じて "'" を挟み、再び ' を開く」形になることを確認する。
     @Test
     void quoteClosesTheLiteralAndReopensItAroundASingleQuote() {
         assertThat(quote("plain")).isEqualTo("'plain'");
@@ -68,6 +80,7 @@ class HostedGateTestSupportTest {
         assertThat(camel("plain")).isEqualTo("plain");
     }
 
+    // 【補足】末尾の _ は次の文字がないので大文字化できず、そのまま残ることを確認する（範囲外アクセスしない）。
     @Test
     void camelKeepsATrailingUnderscoreLiteral() {
         assertThat(camel("foo_")).isEqualTo("foo_");
@@ -77,6 +90,10 @@ class HostedGateTestSupportTest {
     // field turns this red here rather than in five Hosted gate classes.
     // コネクターの非公開フィールドを名前で検索するため、改名すると 5 個の Hosted 検査クラスではなく
     // ここで先に失敗する。
+    // 【補足】@ParameterizedTest + @ValueSource で、wrapped=false（コネクター直接）と wrapped=true
+    // （SdkHarnessBoundary で包む）の 2 通りを同じ本体で実行する。JUnit 5 のパラメーター化テスト。
+    // モックのコネクターに ReflectionTestUtils.setField で attachments マップを直接差し込み、
+    // Session ID で正しい参照が返る / 存在しない ID なら null を返すことを確認する。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void attachmentReturnsTheSessionsRefFromTheConnector(boolean wrapped) {
@@ -97,6 +114,8 @@ class HostedGateTestSupportTest {
     // fail in the test-support layer before the row under test runs (#15972).
     // Spring の Bean はデコレーターで、マップを所有するコネクターではない。委譲先をたどらないと、
     // 検証したいケースが動く前に Hosted テストがサポート層で失敗する（#15972）。
+    // 【補足】ここではデコレーターを 2 重（SdkHarnessBoundary(SdkHarnessBoundary(connector))）にして、
+    // 何段でも delegate フィールドをたどれることを確認する。
     @Test
     void attachmentUnwrapsTheBoundaryToTheConnectorThatOwnsTheMap() {
         var connector = mock(QwenHostedHarnessConnector.class);
@@ -137,6 +156,8 @@ class HostedGateTestSupportTest {
     // still names the field the caller asked for.
     // 委譲先自体が null の場合は、フィールドを調べる対象がないというエラーにしない。
     // 元のコネクターに戻すことで、呼び出し元が指定したフィールド名をエラーに残す。
+    // 【補足】ReflectionTestUtils.getField はフィールドが無いと IllegalArgumentException を投げ、
+    // メッセージにフィールド名を含む。その名前（attachments）がメッセージに出ることを確認している。
     @Test
     void aNullDelegateStillFailsNamingTheRequestedField() {
         var decorated = new SdkHarnessBoundary(null);
@@ -198,6 +219,9 @@ class HostedGateTestSupportTest {
     // here so a wrong edit goes red in the default surefire lane instead.
     // 起動時の再試行を使うのは本格的な MySQL のテスト経路だけである。誤った変更を既定の Surefire
     // テストで見つけられるよう、ここで契約を検証する。
+    // 【補足】以降 5 つのテストは bootWithFreshPorts の契約を検証する。probe（ポート予約）と boot（起動）の
+    // 呼び出し順を events リストに記録し、期待どおりの順番・回数かを見る。
+    // このテストは成功ケース: probe 1 回 → boot 1 回で、boot の戻り値がそのまま返る。
     @Test
     void successfulBootProbesOnceAndBootsOnce() {
         ConfigurableApplicationContext context = mock(ConfigurableApplicationContext.class);
@@ -215,6 +239,8 @@ class HostedGateTestSupportTest {
         assertThat(events).containsExactly("probe", "boot");
     }
 
+    // 【補足】ポート競合が 2 回続いた後に成功するケース。毎回の起動前に必ずポートを予約し直す
+    // （probe → boot を 3 回繰り返す）ことを確認する。予約し直さないと同じポートで再び失敗するため。
     @Test
     void bindConflictRetriesWithAProbeBeforeEachAttempt() {
         List<String> events = new ArrayList<>();
@@ -234,6 +260,8 @@ class HostedGateTestSupportTest {
                 .containsExactly("probe", "boot", "probe", "boot", "probe", "boot");
     }
 
+    // 【補足】Spring の起動失敗では BindException が何重もの例外に包まれて届く。
+    // 原因チェーンの奥にある BindException も見つけて再試行することを確認する。
     @Test
     void bindExceptionDeepInTheCauseChainStillRetries() {
         List<String> events = new ArrayList<>();
@@ -258,6 +286,7 @@ class HostedGateTestSupportTest {
         assertThat(events).containsExactly("probe", "boot", "probe", "boot");
     }
 
+    // 【補足】3 回連続で競合したら無限ループせず、3 回目の例外（thrown.get(2)）をそのまま投げることを確認する。
     @Test
     void thirdBindConflictIsRethrownInsteadOfLooping() {
         AtomicInteger probes = new AtomicInteger();
@@ -275,6 +304,7 @@ class HostedGateTestSupportTest {
         assertThat(thrown).hasSize(3);
     }
 
+    // 【補足】ポート競合以外の失敗（設定ミスなど）は再試行しても直らないので、1 回目で即座に投げることを確認する。
     @Test
     void nonBindFailureIsRethrownOnTheFirstAttempt() {
         AtomicInteger probes = new AtomicInteger();
@@ -294,6 +324,7 @@ class HostedGateTestSupportTest {
         assertThat(boots).hasValue(1);
     }
 
+    // 【補足】probe（ポート予約）自体の失敗は再試行の対象外で、boot が一度も呼ばれないことを確認する。
     @Test
     void probeFailureIsNotRetried() {
         AtomicInteger probes = new AtomicInteger();
@@ -322,6 +353,9 @@ class HostedGateTestSupportTest {
     // its own, and the counter must not hand a number out twice.
     // すべての Hosted 統合テストがここで公開ポートを予約する。カーネルが自動選択しないよう予約範囲を
     // 動的ポート範囲より下に保ち、カウンターは同じ番号を二重に発行してはいけない。
+    // 【補足】200 個予約して重複がなく、すべて [PORT_FLOOR, PORT_CEILING) に収まることを確認する。
+    // 後半の 2 つのアサーションは定数そのものの検証で、1024 未満（特権ポート）や Linux の動的範囲の
+    // 開始値 32768 以上に誤って変更されたら失敗させる。
     @Test
     void reservePortHandsOutDistinctPortsBelowTheEphemeralRanges() {
         AtomicInteger next = new AtomicInteger(randomStart());
@@ -341,6 +375,7 @@ class HostedGateTestSupportTest {
     // back to back either way.
     // フォーク共通の入口は、予約範囲がこのホストの動的ポート範囲より下の場合だけそこから番号を選ぶ。
     // どちらの方式でも同じ番号を連続して返さない。
+    // 【補足】実行ホストの /proc の設定によって期待値が変わるため、テスト内で floor を読んで分岐している。
     @Test
     void reservePortUsesTheWindowOnlyBelowThisHostsEphemeralRange() throws Exception {
         Path proc = Path.of("/proc/sys/net/ipv4/ip_local_port_range");
@@ -364,6 +399,8 @@ class HostedGateTestSupportTest {
         }
     }
 
+    // 【補足】次に渡すはずの番号（held）を別のソケットで先に待ち受けておき、reservePort がそれを飛ばして
+    // 別の番号を返し、カウンターがその次の番号まで進んでいることを確認する。
     @Test
     void reservePortSkipsANumberSomeoneElseListensOn() throws Exception {
         AtomicInteger next = new AtomicInteger(reservePort(new AtomicInteger(randomStart())));
@@ -381,6 +418,8 @@ class HostedGateTestSupportTest {
     // has closed.
     // フォールバックではカーネルに番号を選ばせる。事前確認用ソケットを閉じた後は、同じ番号が再び返る
     // ことがある。
+    // 【補足】kernel の代わりに決まった番号列を返す Iterator を渡し、発行済み（40_001、2 回目の 40_003）を
+    // 飛ばすことを確認する。IntSupplier を引数にしているので、本物のカーネルなしで検証できる。
     @Test
     void kernelPortSkipsANumberAlreadyHandedOut() {
         Set<Integer> handedOut = new HashSet<>(Set.of(40_001));
@@ -391,6 +430,8 @@ class HostedGateTestSupportTest {
         assertThat(handedOut).containsExactlyInAnyOrder(40_001, 40_003, 40_005);
     }
 
+    // 【補足】タブ区切り・空白区切りの両方を読めること、数値でない内容や存在しないファイルでは
+    // Integer.MAX_VALUE（=「制限なし」扱い）を返すことを確認する。@TempDir は JUnit が用意する一時ディレクトリ。
     @Test
     void ephemeralFloorReadsTheLowBoundAndDefaultsToNone(@TempDir Path directory) throws Exception {
         Path range = directory.resolve("ip_local_port_range");
@@ -404,6 +445,7 @@ class HostedGateTestSupportTest {
         assertThat(ephemeralFloor(directory.resolve("absent"))).isEqualTo(Integer.MAX_VALUE);
     }
 
+    // 【補足】境界値（PORT_CEILING ちょうど / 1 つ下）を含めて windowBelow の判定を確認する。
     @Test
     void theWindowIsUsedOnlyWhenTheEphemeralRangeStartsAtOrAboveItsCeiling() {
         assertThat(windowBelow(32_768)).isTrue();
@@ -413,6 +455,7 @@ class HostedGateTestSupportTest {
         assertThat(windowBelow(Integer.MAX_VALUE)).isTrue();
     }
 
+    // 【補足】上限の 1 つ手前の次は下限に戻る（循環する）ことを確認する。
     @Test
     void followingPortWrapsFromTheCeilingBackToTheFloor() {
         assertThat(followingPort(PORT_FLOOR)).isEqualTo(PORT_FLOOR + 1);
@@ -428,6 +471,7 @@ class HostedGateTestSupportTest {
         return new RuntimeException("boot failed", new BindException("Address already in use"));
     }
 
+    // 【補足】getHarnessSessionId() だけを返す最小限の HarnessSessionRef モックを作る。
     private static HarnessSessionRef ref(String sessionId) {
         HarnessSessionRef ref = mock(HarnessSessionRef.class);
         when(ref.getHarnessSessionId()).thenReturn(sessionId);

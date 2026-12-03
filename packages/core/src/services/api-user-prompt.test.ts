@@ -73,11 +73,18 @@ const compressedPrefix = (): Content[] => [
   modelText('Got it. Thanks for the additional context!'),
 ];
 
+// 【補足】CLEARED_MEDIA はマイクロコンパクション（/compress-fast）が画像などを消した後に残す
+// プレースホルダー文字列。TODO_GUARD / isTodoGuard は ACP 側の「Todo Stop Guard」
+// （todo が残っているのにモデルが止まろうとしたとき自動で送る継続プロンプト）を模したもので、
+// excludeTextPart オプションに渡す判定関数として使う。
 const CLEARED_MEDIA = '[Old inline media cleared: image/png]';
 const TODO_GUARD = '[Todo Stop Guard] continue';
 const isTodoGuard = (text: string) => text.startsWith('[Todo Stop Guard] ');
 
+// 【補足】1 エントリ単位の判定ロジックの検証。オプションなしの基本挙動と、
+// TUI / ACP がそれぞれ使う除外オプションの挙動を分けて確認する。
 describe('isApiUserPrompt', () => {
+  // 【補足】基本: 普通のプロンプトは true、モデル応答・ツール結果・リマインダーのみ・空パーツは false。
   it('accepts a plain user prompt and rejects non-prompt entries', () => {
     expect(isApiUserPrompt(user('hello'))).toBe(true);
     expect(isApiUserPrompt(model('hi'))).toBe(false);
@@ -86,6 +93,8 @@ describe('isApiUserPrompt', () => {
     expect(isApiUserPrompt({ role: 'user', parts: [] })).toBe(false);
   });
 
+  // 【補足】リマインダーが先頭に付いていても、本文テキストがあれば本物のターンとして数える。
+  // 送信時にリマインダーを同じエントリへ前置するため、これを除外すると通常のターンが数えられなくなる。
   it('keeps a genuine turn that merely carries a prepended reminder', () => {
     const content: Content = {
       role: 'user',
@@ -97,6 +106,7 @@ describe('isApiUserPrompt', () => {
     expect(isApiUserPrompt(content)).toBe(true);
   });
 
+  // 【補足】ツール結果（functionResponse）が 1 つでも混ざっていれば、テキストがあってもプロンプトではない。
   it('rejects an entry mixing a tool result with prompt text', () => {
     const content: Content = {
       role: 'user',
@@ -108,7 +118,10 @@ describe('isApiUserPrompt', () => {
     expect(isApiUserPrompt(content)).toBe(false);
   });
 
+  // 【補足】TUI 用のオプション。メディアのみのプロンプトは TUI 上でターンとして表示されないため、
+  // 消去済みプレースホルダーだけのエントリを数えると UI のターン数と API 側の数がずれる。
   describe('excludeClearedMediaPlaceholders (the TUI binding)', () => {
+    // 【補足】オプション未指定（ACP 相当）では数え、指定時（TUI 相当）だけ除外することを確認。
     it('drops a placeholder-only entry only when the option is set', () => {
       expect(isApiUserPrompt(user(CLEARED_MEDIA))).toBe(true);
       expect(
@@ -118,6 +131,7 @@ describe('isApiUserPrompt', () => {
       ).toBe(false);
     });
 
+    // 【補足】判定はプレースホルダーの完全な形で行うので、同じ接頭辞で始まるだけの本物の質問は除外しない。
     it('keeps a prompt that merely begins with the placeholder prefix', () => {
       const prefixed = user('[Old inline media cleared: what does this mean?');
       expect(
@@ -125,6 +139,7 @@ describe('isApiUserPrompt', () => {
       ).toBe(true);
     });
 
+    // 【補足】画像＋質問文のプロンプトから画像だけが消された場合など、本文が残っていれば本物のターン。
     it('keeps an entry that mixes a placeholder with real prompt text', () => {
       const mixed: Content = {
         role: 'user',
@@ -136,6 +151,8 @@ describe('isApiUserPrompt', () => {
     });
   });
 
+  // 【補足】ACP 用のオプション。呼び出し側が渡す判定関数（ここでは isTodoGuard）に一致する
+  // テキストパートを持つエントリを除外する。自動送信の Todo Stop Guard を「ユーザーのターン」と数えないため。
   describe('excludeTextPart (the ACP binding)', () => {
     it('drops an entry carrying a matching text part', () => {
       expect(isApiUserPrompt(user(TODO_GUARD))).toBe(true);
@@ -147,6 +164,8 @@ describe('isApiUserPrompt', () => {
     it('is not applied unless the caller opts in', () => {
       // The two bindings differ here by design: the TUI binding does not
       // exclude guard prompts, the ACP binding does.
+      // 2 つのバインディングはここで意図的に異なる: TUI 側はガードプロンプトを除外せず、ACP 側は除外する。
+      // 【補足】TUI のオプション（excludeClearedMediaPlaceholders）だけを指定しても、ガードは除外されないことを確認。
       expect(
         isApiUserPrompt(user(TODO_GUARD), {
           excludeClearedMediaPlaceholders: true,
@@ -155,6 +174,10 @@ describe('isApiUserPrompt', () => {
     });
   });
 
+  // 【補足】ACP 用のオプション（Issue #9608）。バックグラウンドのサブエージェント等が完了したとき、
+  // <task-notification> エンベロープ（包み）が user エントリとして自動配信される。
+  // これはユーザーの入力ではないので巻き戻しのターン数から除外したい。ただし
+  // 「本物のプロンプトに通知が合流したエントリ」や「通知文を引用しただけのプロンプト」は除外してはいけない。
   describe('excludeTaskNotifications (the ACP binding, #9608)', () => {
     const NOTIFICATION =
       '<task-notification>\n<task-id>agent-1</task-id>\n<status>completed</status>\n</task-notification>';
@@ -162,6 +185,7 @@ describe('isApiUserPrompt', () => {
     const deliveredEntry = (): Content => ({
       // A delivered ACP notification turn: per-turn reminders ride in the
       // same user entry as the envelope parts.
+      // 配信済みの ACP 通知ターン: ターンごとのリマインダーが、エンベロープのパートと同じ user エントリに同乗する。
       role: 'user',
       parts: [
         { text: `${SYSTEM_REMINDER_OPEN}ctx${SYSTEM_REMINDER_CLOSE}` },
@@ -169,6 +193,7 @@ describe('isApiUserPrompt', () => {
       ],
     });
 
+    // 【補足】エンベロープ単体のエントリ: オプション指定時だけ除外される。
     it('drops a bare envelope entry only when the option is set', () => {
       expect(isApiUserPrompt(envelopeEntry())).toBe(true);
       expect(
@@ -176,6 +201,8 @@ describe('isApiUserPrompt', () => {
       ).toBe(false);
     });
 
+    // 【補足】リマインダーが同乗していても、残りが通知だけなら自動通知ターンとして除外される。
+    // プランモード等でリマインダーが付くのが普通なので、これを見逃すと通知がターンとして数えられてしまう。
     it('drops a delivered turn that carries reminder parts', () => {
       expect(isApiUserPrompt(deliveredEntry())).toBe(true);
       expect(
@@ -183,6 +210,7 @@ describe('isApiUserPrompt', () => {
       ).toBe(false);
     });
 
+    // 【補足】オプション指定時でも、リマインダー＋普通の本文のエントリは除外しない（誤除外の防止）。
     it('keeps a genuine turn that merely carries a prepended reminder', () => {
       const content: Content = {
         role: 'user',
@@ -199,6 +227,8 @@ describe('isApiUserPrompt', () => {
     it('keeps a real prompt that a mid-turn drain merged an envelope into', () => {
       // Merged notification parts ride a genuine user message; the entry
       // stays a real user turn and must keep its rewind ordinal.
+      // 合流した通知パートは本物のユーザーメッセージに同乗している。このエントリは本物のユーザーターンのままであり、
+      // 巻き戻しの序数（何番目のターンか）を保持しなければならない。
       const mixed: Content = {
         role: 'user',
         parts: [{ text: 'second' }, { text: NOTIFICATION }],
@@ -208,6 +238,7 @@ describe('isApiUserPrompt', () => {
       );
     });
 
+    // 【補足】通知タグはパート全体を包んでいる場合のみ通知とみなす。文中で引用しているだけなら本物のプロンプト。
     it('keeps a prompt that merely quotes envelope text inline', () => {
       const quoted = user(`what does this mean: ${NOTIFICATION}`);
       expect(isApiUserPrompt(quoted, { excludeTaskNotifications: true })).toBe(
@@ -215,6 +246,9 @@ describe('isApiUserPrompt', () => {
       );
     });
 
+    // 【補足】count / findCutPoint の両方にオプションが効くことの結合確認。
+    // 履歴: [0]起動リマインダー [1]A [2]応答 [3]通知ターン [4]応答 [5]B
+    // オプション無しでは A・通知・B の 3 件、ありでは A・B の 2 件になる。
     it('shifts the rewind count back onto real prompts', () => {
       const history: Content[] = [
         reminder('startup'),
@@ -230,6 +264,7 @@ describe('isApiUserPrompt', () => {
       ).toBe(2);
       // Rewinding to the second real turn cuts at B (index 5), not at the
       // notification entry (index 3).
+      // 2 番目の本物のターンへ巻き戻すと、通知エントリ（index 3）ではなく B（index 5）で切る。
       expect(
         findApiRewindCutPoint(history, 1, { excludeTaskNotifications: true }),
       ).toBe(5);
@@ -237,6 +272,9 @@ describe('isApiUserPrompt', () => {
   });
 });
 
+// 【補足】findApiRewindCutPoint(history, n) は「n 番目（0 始まり）のプロンプトの直前」の配列インデックスを返す。
+// 呼び出し側は history.slice(0, 戻り値) で巻き戻し後の履歴を作る。見つからなければ -1。
+// 下の共通履歴では A=index1, B=index3, C=index5 で、index0 の起動リマインダーは常に残す。
 describe('findApiRewindCutPoint', () => {
   const history: Content[] = [
     reminder('startup'),
@@ -247,6 +285,7 @@ describe('findApiRewindCutPoint', () => {
     user('C'),
   ];
 
+  // 【補足】最初のターン（n=0）や負の値では、起動時プレフィックス（index 0）だけを残す位置 1 を返す。
   it('rewinding to the first turn keeps only the startup prefix', () => {
     expect(findApiRewindCutPoint(history, 0)).toBe(1);
     expect(findApiRewindCutPoint(history, -1)).toBe(1);
@@ -257,10 +296,13 @@ describe('findApiRewindCutPoint', () => {
     expect(findApiRewindCutPoint(history, 2)).toBe(5);
   });
 
+  // 【補足】存在しないターン番号を要求したら -1（呼び出し側は巻き戻し不可として扱う）。
   it('returns -1 when the history holds fewer prompts than requested', () => {
     expect(findApiRewindCutPoint(history, 3)).toBe(-1);
   });
 
+  // 【補足】ツール呼び出しの往復（model の関数呼び出し → user のツール結果）はターンとして数えない。
+  // よって 2 番目のプロンプト B は index 4。
   it('skips tool results rather than counting them as turns', () => {
     const withTools: Content[] = [
       user('A'),
@@ -276,6 +318,8 @@ describe('findApiRewindCutPoint', () => {
     // The compressed prefix ends at index 3, so the only real prompt is the
     // one after it. Dropping `includeCompressed: true` counts the synthetic
     // summary entry too and returns 1 here instead of 3.
+    // 圧縮済みプレフィックスは index 3 で終わるので、本物のプロンプトはその後ろの 1 件だけ。
+    // `includeCompressed: true` を外すと合成された要約エントリも数えてしまい、ここで 3 ではなく 1 が返る。
     const history: Content[] = [...compressedPrefix(), user('real prompt')];
     expect(findApiRewindCutPoint(history, 0)).toBe(3);
     expect(findApiRewindCutPoint(history, 1)).toBe(-1);
@@ -285,6 +329,10 @@ describe('findApiRewindCutPoint', () => {
     // The same history yields different cut points under the TUI and ACP
     // bindings — which is why the divergence is an explicit option instead
     // of a copy that can drift.
+    // 同じ履歴でも TUI と ACP のバインディングでは切り詰め位置が変わる — だからこそ、この違いは
+    // 乖離しうるコピー実装ではなく、明示的なオプションとして持っている。
+    // 【補足】TUI 相当（除外あり）では 2 番目のプロンプトは C（index 4）、
+    // ACP 相当（除外なし）ではプレースホルダーのエントリ（index 2）になる。
     const withPlaceholder: Content[] = [
       user('A'),
       model('ra'),
@@ -301,7 +349,10 @@ describe('findApiRewindCutPoint', () => {
   });
 });
 
+// 【補足】countApiUserPrompts は本物のプロンプト数を返す。巻き戻し候補の一覧や、
+// UI 側のターン数との整合確認に使われる。切り詰め側と同じ判定を使っていることを確認する。
 describe('countApiUserPrompts', () => {
+  // 【補足】起動リマインダーとツール結果を除き、A と B の 2 件。空履歴は 0。
   it('counts prompts after the startup prefix', () => {
     const history: Content[] = [
       reminder('startup'),
@@ -318,11 +369,13 @@ describe('countApiUserPrompts', () => {
   it('does not count a summarizing-compressed prefix as a prompt', () => {
     // Same guard on the counting side: without `includeCompressed: true` the
     // synthetic summary entry counts and this returns 2.
+    // カウント側にも同じガードがある: `includeCompressed: true` が無いと合成要約エントリも数えて 2 が返る。
     expect(
       countApiUserPrompts([...compressedPrefix(), user('real prompt')]),
     ).toBe(1);
   });
 
+  // 【補足】カウントでも excludeTextPart が効く（3 件 → ガードを除いて 2 件）。
   it('honours the binding options', () => {
     const history: Content[] = [user('A'), user(TODO_GUARD), user('B')];
     expect(countApiUserPrompts(history)).toBe(3);
