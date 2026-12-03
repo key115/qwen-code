@@ -43,10 +43,20 @@ import {
   formatRelativeTime,
 } from './sessionUtils.js';
 
+// 【補足】このファイルの役割: sessionUtils.ts の単体テスト。対象は次の 4 つ:
+//   - SessionSelector: 保存済みセッション（トランスクリプト = 会話履歴 JSONL）の一覧取得・検索・再開対象の解決。
+//     セッション一覧画面（ui/hooks/useSessionBrowser.ts）や --resume / --continue（utils/sessions.ts）から使われる。
+//   - extractFirstUserMessage: 一覧に表示する「最初のユーザー発言」を取り出す。
+//   - formatRelativeTime: 「5 minutes ago」のような相対時刻表示。
+//   - convertMessagesToHistoryFormats: トランスクリプトのメッセージを、再開時に画面へ再描画する UI 履歴
+//     （HistoryItem）に変換する。ui/hooks/useSessionResume.ts から使われる。
+// 実ファイルを使うテストでは、HOME と設定ディレクトリを一時ディレクトリに向けて実ユーザーの ~/.qwen を触らない。
 let tempHomeDir: string;
 let projectRoot: string;
 let config: Config;
 
+// 【補足】全テスト共通の準備。i18n（多言語化）サービスを初期化し（相対時刻やエラーメッセージの翻訳に必要）、
+// 一時ホームとプロジェクトディレクトリを作る。config は SessionSelector が使う 3 メソッドだけのフェイク。
 beforeEach(async () => {
   initializeI18nService();
   tempHomeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'session-utils-'));
@@ -69,6 +79,7 @@ afterEach(async () => {
   await fs.rm(tempHomeDir, { recursive: true, force: true });
 });
 
+// 【補足】トランスクリプト形式のユーザー/アシスタントメッセージを作るヘルパー。uuid は毎回ランダム。
 function makeUserMessage(
   sessionId: string,
   content: string,
@@ -113,6 +124,9 @@ function makeAssistantMessage(
   };
 }
 
+// 【補足】本物の TranscriptStore でトランスクリプトファイルを作る。user → assistant の 2 メッセージに加え、
+// 任意でタイトル（customTitle / aiTitle）、要約（summary）、最後のプロンプト（lastPrompt）、作業ディレクトリを記録し、
+// mtime を指定すると更新時刻を変えて一覧の並び順（新しい順）を制御できる。
 async function writeTranscriptSession(
   sessionId: string,
   options: {
@@ -169,7 +183,10 @@ async function writeTranscriptSession(
   }
 }
 
+// 【補足】セッションの一覧・検索・再開対象の解決を検証するグループ。
 describe('SessionSelector', () => {
+  // 【補足】git worktree 内で実行中でも、トランスクリプトは元プロジェクト（getSessionArtifactProjectRoot）側から探すこと。
+  // worktree のパスで探すと、過去のセッションが一覧に出なくなってしまう。
   it('discovers sessions from the stable artifact root while running in a worktree', async () => {
     const worktreeCwd = path.join(tempHomeDir, 'worktree');
     await fs.mkdir(worktreeCwd, { recursive: true });
@@ -192,6 +209,8 @@ describe('SessionSelector', () => {
     ]);
   });
 
+  // 【補足】一覧は更新時刻の新しい順で、index は 1 始まり。表示名は customTitle があればそれ、なければ最初の発言。
+  // includeFullContent: true のときだけメッセージ本文（role と content）も含める。
   it('lists transcript sessions', async () => {
     await writeTranscriptSession('session-1', {
       userText: 'First session',
@@ -233,6 +252,10 @@ describe('SessionSelector', () => {
     ]);
   });
 
+  // 【補足】セッション選択画面向けに「現在のプロジェクト」と「すべて」の 2 つのスコープを返す。
+  // 一覧の段階ではメタデータのみ（isMetadataOnly: true、messageCount: 0）で軽量に読み、
+  // 選択された時点で resolveSelectedSession() が本文を読み込む（遅延読み込み）。2 つのスコープは別オブジェクトであること。
+  // resumeAttempt.finish() は再開用の読み取りハンドルを解放する後片付け。
   it('lists current and all session scopes for the picker', async () => {
     await writeTranscriptSession('session-1', {
       userText: 'Scoped session',
@@ -264,6 +287,8 @@ describe('SessionSelector', () => {
     resolved.resumeAttempt?.finish();
   });
 
+  // 【補足】表示名の優先順位の確認: 最後のプロンプト（lastPrompt）が要約（summary）より優先される。
+  // ユーザーが最近何をしていたかの方が、セッションを見分けやすいため。
   it('surfaces last prompt as display name before summary fallback', async () => {
     await writeTranscriptSession('session-preview', {
       userText: 'Initial session question',
@@ -285,6 +310,8 @@ describe('SessionSelector', () => {
     });
   });
 
+  // 【補足】findSession() はセッション ID でも、一覧の番号（'1' = 最新）でも見つけられる。
+  // `qwen --resume 1` のような指定を支える。
   it('finds transcript sessions by uuid and index', async () => {
     await writeTranscriptSession('session-a', {
       userText: 'Older session',
@@ -310,6 +337,9 @@ describe('SessionSelector', () => {
     expect(byIndex.id).toBe('session-b');
   });
 
+  // 【補足】resolveLatestSession()（--continue 相当）は最新のセッションを返し、その際に全体読み込み
+  // （TranscriptRepository.resolveSession）を使わないこと（範囲を限定した高速な読み込み経路を使うこと）をスパイで確認する。
+  // resolveSession(id) では指定したセッションを解決できる。
   it('resolves the most recent transcript session and a specific transcript session', async () => {
     await writeTranscriptSession('session-1', {
       userText: 'Older session',
@@ -348,6 +378,13 @@ describe('SessionSelector', () => {
     expect(exact.sessionInfo.id).toBe('session-1');
   });
 
+  // 【補足】再開用の読み取りは同時に 1 つしか走らない（beginResumeRead() がロックのように働く）。
+  // 手順:
+  //   1. blocker で読み取り枠を占有し、resolveSelectedSession() を待ち行列（queue）に入れる。
+  //   2. AbortSignal に 'abort' リスナーが登録された＝待ち行列に入った瞬間を、addEventListener のスパイで検出する。
+  //   3. controller.abort() で中断し、'cancelled' で reject されることを確認する。
+  //   4. blocker を解放した後、次の再開が正常に行える（ロックが残っていない）ことを確認する。
+  // `.bind()` は元の addEventListener を this 付きで保存し、スパイ内から本物を呼ぶため。
   it('cancels a queued selected-session read and leaves the next resume usable', async () => {
     await writeTranscriptSession('queued-session', {
       userText: 'Queued history',
@@ -396,6 +433,8 @@ describe('SessionSelector', () => {
     }
   });
 
+  // 【補足】エラーコードの確認: セッションが 1 件もなければ NO_SESSIONS_FOUND、
+  // 存在しない ID や 'latest' のような文字列は INVALID_SESSION_IDENTIFIER。
   it('throws transcript-backed session errors', async () => {
     const selector = new SessionSelector(config);
 
@@ -423,7 +462,9 @@ describe('SessionSelector', () => {
   });
 });
 
+// 【補足】セッション一覧に出す「最初のユーザー発言」の抽出ルールを検証するグループ。
 describe('extractFirstUserMessage', () => {
+  // 【補足】スラッシュコマンド（/resume など）より、普通の発言を優先して表示する。
   it('prefers the first non-command user message', () => {
     const messages = [
       makeUserMessage(
@@ -437,6 +478,9 @@ describe('extractFirstUserMessage', () => {
     expect(extractFirstUserMessage(messages)).toBe('Hello world');
   });
 
+  // 【補足】ユーザーが実際に入力したものではないメッセージは飛ばす:
+  // isMeta（内部用の隠しメッセージ）、isVisibleInTranscriptOnly（トランスクリプト専用）、
+  // isCompactSummary（会話圧縮の要約）、tool_result だけのメッセージ（ツール実行結果をモデルへ返すためのもの）。
   it('skips hidden, transcript-only, compact-summary, and tool-result messages', () => {
     const toolResultMessage: UserMessage = {
       type: 'user',
@@ -492,6 +536,7 @@ describe('extractFirstUserMessage', () => {
     ).toBe('Visible prompt');
   });
 
+  // 【補足】tool_result とテキストが混在する場合は、テキスト部分をユーザーの発言として扱う。
   it('treats mixed tool-result and text messages as meaningful prompts', () => {
     const mixedMessage: UserMessage = {
       type: 'user',
@@ -518,6 +563,7 @@ describe('extractFirstUserMessage', () => {
     expect(extractFirstUserMessage([mixedMessage])).toBe('Visible prompt');
   });
 
+  // 【補足】普通の発言がなければスラッシュコマンドを、何もなければ 'Empty conversation' を返す。
   it('falls back to slash commands or empty conversation', () => {
     expect(
       extractFirstUserMessage([
@@ -529,6 +575,8 @@ describe('extractFirstUserMessage', () => {
   });
 });
 
+// 【補足】相対時刻表示。偽の時計（vi.setSystemTime）で「現在」を固定し、long/short 形式と
+// 中国語ロケール（zh-CN）の表示を確認する。
 describe('formatRelativeTime', () => {
   it('formats long and short relative times', () => {
     vi.useFakeTimers();
@@ -554,7 +602,12 @@ describe('formatRelativeTime', () => {
   });
 });
 
+// 【補足】セッション再開時に、トランスクリプトのメッセージを画面表示用の UI 履歴へ変換する処理を検証するグループ。
+// 主な観点: ツール呼び出しの表示復元、API エラーの安全な表示、内部用メッセージの非表示、コマンドの再表示。
+// UI 履歴の type は 'user' / 'gemini'（アシスタント応答）/ 'tool_group' / 'error' / 'info' / 'compression' など。
 describe('convertMessagesToHistoryFormats', () => {
+  // 【補足】API エラー時に合成（synthetic）されたアシスタントメッセージを作る。model が '<synthetic>' で
+  // isApiErrorMessage: true。本文にはプロバイダーの生のエラー（内部情報を含み得る）が入っている。
   function makeApiErrorAssistant(
     uuid = 'synthetic-api-error',
   ): AssistantMessage {
@@ -590,6 +643,7 @@ describe('convertMessagesToHistoryFormats', () => {
     };
   }
 
+  // 【補足】tool_use ブロック（モデルからのツール呼び出し要求）を並べたアシスタントメッセージを作る。
   function makeToolUseAssistant(
     toolUses: Array<{
       id: string;
@@ -623,6 +677,8 @@ describe('convertMessagesToHistoryFormats', () => {
     };
   }
 
+  // 【補足】UI 項目の renderKey（React の描画キー）が「メッセージ UUID:ブロック番号」で決まり、
+  // メッセージが追加されても既存項目のキーが変わらないこと。キーが変わると画面全体が再描画されてしまう。
   it('derives stable transcript identities from message UUIDs', () => {
     const first = makeToolUseAssistant([
       { id: 'tool-a', name: 'Read', input: { file_path: 'a.ts' } },
@@ -645,6 +701,7 @@ describe('convertMessagesToHistoryFormats', () => {
     ]);
   });
 
+  // 【補足】古い形式の Bash ツール入力（is_background: true）でも、説明文に ' [background]' を付けて復元する。
   it('restores the background marker for legacy Bash tool input', () => {
     const message = makeToolUseAssistant([
       {
@@ -671,6 +728,8 @@ describe('convertMessagesToHistoryFormats', () => {
     );
   });
 
+  // 【補足】合成された API エラーは通常の応答（gemini）ではなく error 項目として表示し、
+  // プロバイダーの生のエラー文（'Qoder API error:' など）はそのまま見せない。
   it('renders an orphaned synthetic API error as a formatted error', () => {
     const { uiHistory } = convertMessagesToHistoryFormats([
       makeApiErrorAssistant(),
@@ -687,6 +746,8 @@ describe('convertMessagesToHistoryFormats', () => {
     expect(errorItem).not.toHaveProperty('excludedFromContext');
   });
 
+  // 【補足】保存済みの errorFallbackMessage（記録時に用意した利用者向けメッセージ）を、
+  // JSON 往復（保存 → 読み込み）後もそのまま表示できること。
   it('restores the prepared Custom Provider authentication message', () => {
     const synthetic = makeApiErrorAssistant();
     synthetic.displayErrorCode = 100401;
@@ -702,6 +763,9 @@ describe('convertMessagesToHistoryFormats', () => {
     ]);
   });
 
+  // 【補足】認証エラー（401/403 や invalid_api_key）は、記録されたプロバイダー種別に応じた案内文
+  // （カスタムプロバイダーなら「認証情報を確認」、qoder なら「再ログイン」）に変換されること。
+  // 元のエラーコード（displayErrorCode）は書き換えないことも確認する。
   it.each([
     { code: '401', status: 401, providerSource: 'custom-provider', expected: 'credentials' },
     {
@@ -735,6 +799,8 @@ describe('convertMessagesToHistoryFormats', () => {
     },
   );
 
+  // 【補足】前後のメッセージに頼らず、そのメッセージ自身に保存された表示用情報だけで表示できること。
+  // 未知のエラーコードなら保存済みのフォールバック文を使う。
   it('uses persisted display metadata without relying on adjacent messages', () => {
     const synthetic = makeApiErrorAssistant();
     synthetic.displayErrorCode = 'missing.dynamic.error.code';
@@ -756,6 +822,8 @@ describe('convertMessagesToHistoryFormats', () => {
     expect(errorItem.text).toBe('Persisted user-facing fallback');
   });
 
+  // 【補足】同じ HTTP 403 / コード 122 でも、記録されたプロバイダー（providerSource）とエラー種別によって案内文が変わること。
+  // providerSource がない古い記録では、isCustomProvider（真偽値）が残っていても使わない。
   it.each([
     { providerSource: 'qoder', kind: 'quota_exhausted', expected: 'Billing Group' },
     { providerSource: 'custom-provider', kind: 'auth', expected: 'permissions' },
@@ -781,6 +849,8 @@ describe('convertMessagesToHistoryFormats', () => {
     },
   );
 
+  // 【補足】本文やフォールバックにプロバイダーの内部診断情報が入っていても、エラー種別から決まる
+  // 安全な定型文を表示し、内部情報を画面に出さないこと。
   it('renders persisted Provider failures using the original code and safe UI fallback', () => {
     const synthetic = makeApiErrorAssistant();
     synthetic.message.content = [
@@ -798,6 +868,7 @@ describe('convertMessagesToHistoryFormats', () => {
     ]);
   });
 
+  // 【補足】既存の「メッセージ本文に基づくクォータ（使用量上限）判定」が再開後も同じ案内文になること。
   it('restores the existing message-based quota classification', () => {
     const synthetic = makeApiErrorAssistant();
     synthetic.message.content = [
@@ -814,6 +885,8 @@ describe('convertMessagesToHistoryFormats', () => {
     ]);
   });
 
+  // 【補足】クォータ超過・レート制限・サーバー障害・タイムアウト・推論のみで回答なし・接続切断など、
+  // 専用の案内文があるエラーは再開後もその文言で表示されること。
   it.each([
     {
       code: 'insufficient_quota',
@@ -873,6 +946,8 @@ describe('convertMessagesToHistoryFormats', () => {
     },
   );
 
+  // 【補足】コンテンツフィルター（content filter）で差し替えられた応答は error として表示し、
+  // excludedFromContext: true（以後のモデルへの文脈に含めない）を付けること。
   it('renders a resumed content-filter replacement as an error', () => {
     const replacement = makeApiErrorAssistant('content-filtered-message');
     replacement.isApiErrorMessage = false;
@@ -895,6 +970,8 @@ describe('convertMessagesToHistoryFormats', () => {
     ]);
   });
 
+  // 【補足】ツール入力が undefined / null / 文字列 / 配列といった不正な形でも例外にせず、
+  // 空オブジェクト {} と空の説明文として描画できること（壊れた記録で再開全体が失敗しないように）。
   it('normalizes malformed tool input when rendering resumed tool calls', () => {
     const messages: RuntimeMessage[] = [
       makeToolUseAssistant([
@@ -920,6 +997,8 @@ describe('convertMessagesToHistoryFormats', () => {
     ]);
   });
 
+  // 【補足】tool_result ブロック（ツール実行結果）を持つユーザーメッセージを作る。toolUseResult は
+  // UI 表示用に保存された構造化結果（単一呼び出しなら値、並列呼び出しなら配列）。
   function makeToolResultUser(
     results: Array<{
       tool_use_id: string;
@@ -945,6 +1024,7 @@ describe('convertMessagesToHistoryFormats', () => {
     };
   }
 
+  // 【補足】Bash の stdout など保存済みの構造化結果から、ツールの表示内容と成功ステータスを復元すること。
   it('restores tool result displays from persisted toolUseResult on single tool call', () => {
     const toolId = 'toolu_single';
     const messages: RuntimeMessage[] = [
@@ -974,6 +1054,8 @@ describe('convertMessagesToHistoryFormats', () => {
     expect(toolGroup!.tools[0].status).toBe(CoreToolCallStatus.Success);
   });
 
+  // 【補足】モデルの拒否（refusal）で結果が確認できなかったツールは、「状態不明」の表示データを復元し、
+  // モデル向けの内部ガイダンス文は画面に出さないこと。
   it('restores the refusal unknown payload without exposing model-only guidance', () => {
     const toolId = 'toolu_refusal_unknown';
     const unknownDisplay = {
@@ -1012,6 +1094,8 @@ describe('convertMessagesToHistoryFormats', () => {
     );
   });
 
+  // 【補足】{ llmContent, returnDisplay } 形式（ツール内部の戻り値オブジェクト）は表示用として復元しない。
+  // 保存形式を信用しすぎて意図しない内容を表示するのを防ぐ。【推測】
   it('does not restore ToolResult returnDisplay from persisted toolUseResult', () => {
     const toolId = 'toolu_read_structured';
     const messages: RuntimeMessage[] = [
@@ -1042,6 +1126,7 @@ describe('convertMessagesToHistoryFormats', () => {
     expect(toolGroup!.tools[0].resultDisplay).toBeUndefined();
   });
 
+  // 【補足】Write ツールのファイル差分（fileDiff）のような構造化結果は、そのまま表示用データとして復元する。
   it('restores structured toolUseResult without stored display output', () => {
     const toolId = 'toolu_write_structured';
     const fileDiff = {
@@ -1080,6 +1165,8 @@ describe('convertMessagesToHistoryFormats', () => {
     expect(toolGroup!.tools[0].resultDisplay).toEqual(fileDiff);
   });
 
+  // 【補足】Write / Glob / Grep の表示名（例: WriteFile）と説明文（対象パスや検索条件）を
+  // 保存済みの入力から組み立て直せること。
   it('reconstructs display names and descriptions for resumed compact tools', () => {
     const writeToolId = 'toolu_write';
     const globToolId = 'toolu_glob';
@@ -1179,6 +1266,8 @@ describe('convertMessagesToHistoryFormats', () => {
     );
   });
 
+  // 【補足】並列ツール呼び出し: 文字列の表示データ（'display-a' など）は採用されず、エラーになった呼び出しだけ
+  // tool_result の本文（'content-b'）を表示する。ステータスは呼び出しごとに正しく対応付ける。
   it('restores tool result displays for multiple parallel tool calls', () => {
     const id1 = 'toolu_a';
     const id2 = 'toolu_b';
@@ -1208,6 +1297,7 @@ describe('convertMessagesToHistoryFormats', () => {
     expect(toolGroup!.tools[1].status).toBe(CoreToolCallStatus.Error);
   });
 
+  // 【補足】表示データ配列に欠け（undefined）があっても、位置がずれて別のツールの結果を表示しないこと。
   it('keeps sparse parallel tool result displays aligned by position', () => {
     const id1 = 'toolu_sparse_a';
     const id2 = 'toolu_sparse_b';
@@ -1235,6 +1325,7 @@ describe('convertMessagesToHistoryFormats', () => {
     expect(toolGroup.tools[1].resultDisplay).toBeUndefined();
   });
 
+  // 【補足】toolUseResult フィールドがない記録でも例外にせず、表示データなしとして扱うこと。
   it('handles missing toolUseResult gracefully', () => {
     const toolId = 'toolu_no_result';
     const messages: RuntimeMessage[] = [
@@ -1269,6 +1360,7 @@ describe('convertMessagesToHistoryFormats', () => {
     expect(toolGroup!.tools[0].resultDisplay).toBeUndefined();
   });
 
+  // 【補足】構造化結果がないエラーは、tool_result の本文（'File not found.'）をエラー表示に使う。
   it('uses tool_result content for errors without structured toolUseResult', () => {
     const toolId = 'toolu_error_content';
     const messages: RuntimeMessage[] = [
@@ -1290,6 +1382,7 @@ describe('convertMessagesToHistoryFormats', () => {
     expect(toolGroup!.tools[0].resultDisplay).toBe('File not found.');
   });
 
+  // 【補足】tool_result だけのユーザーメッセージは、ユーザーの発言として画面に出さない。
   it('does not emit user items for tool_result messages', () => {
     const toolId = 'toolu_skip';
     const messages: RuntimeMessage[] = [
@@ -1307,6 +1400,7 @@ describe('convertMessagesToHistoryFormats', () => {
     expect(userItems).toHaveLength(0);
   });
 
+  // 【補足】isMeta / isVisibleInTranscriptOnly のメッセージは通常の履歴表示から隠す。
   it('hides meta and transcript-only messages from default history rendering', () => {
     const messages = [
       {
@@ -1344,6 +1438,7 @@ describe('convertMessagesToHistoryFormats', () => {
     expect(uiHistory).toEqual([{ type: 'user', text: 'visible payload' }]);
   });
 
+  // 【補足】ローカルコマンド出力（<local-command-stdout>）の meta メッセージも隠す。
   it('hides meta local command output user messages from default history rendering', () => {
     const messages: RuntimeMessage[] = [
       {
@@ -1372,6 +1467,7 @@ describe('convertMessagesToHistoryFormats', () => {
     expect(uiHistory).toEqual([{ type: 'user', text: 'visible payload' }]);
   });
 
+  // 【補足】シェルモードの入出力記録（<bash-input> / <bash-stdout>）の meta メッセージも隠す。
   it('hides meta bash transcript user messages from default history rendering', () => {
     const messages: RuntimeMessage[] = [
       {
@@ -1410,6 +1506,7 @@ describe('convertMessagesToHistoryFormats', () => {
     expect(uiHistory).toEqual([{ type: 'user', text: 'visible payload' }]);
   });
 
+  // 【補足】画像だけの meta メッセージも隠す。
   it('hides meta image-only user messages from default history rendering', () => {
     const messages: RuntimeMessage[] = [
       {
@@ -1446,6 +1543,7 @@ describe('convertMessagesToHistoryFormats', () => {
     expect(uiHistory).toEqual([{ type: 'user', text: 'visible payload' }]);
   });
 
+  // 【補足】content がテキストブロック配列の形式でも、ユーザー発言として表示できること。
   it('renders restored user text blocks back into UI history', () => {
     const messages: RuntimeMessage[] = [
       {
@@ -1476,6 +1574,7 @@ describe('convertMessagesToHistoryFormats', () => {
     ]);
   });
 
+  // 【補足】スラッシュコマンドの実行記録（<command-name> などの XML）は、ユーザーが入力した '/compact' として再表示する。
   it('renders local_command system messages back as user-typed slash commands', () => {
     const message: SystemMessage = {
       type: 'system',
@@ -1491,6 +1590,7 @@ describe('convertMessagesToHistoryFormats', () => {
     expect(uiHistory).toEqual([{ type: 'user', text: '/compact' }]);
   });
 
+  // 【補足】同じ XML がユーザーメッセージとして記録されている場合も、スラッシュコマンドとして表示する。
   it('renders command XML user messages back as user-typed slash commands', () => {
     const message: UserMessage = {
       type: 'user',
@@ -1507,6 +1607,8 @@ describe('convertMessagesToHistoryFormats', () => {
     expect(uiHistory).toEqual([{ type: 'user', text: '/status' }]);
   });
 
+  // 【補足】セッション開始フックが前置した <hook_context>（監査ポリシーなどの注入文脈）は表示せず、
+  // その後ろのユーザー入力だけを表示する。
   it('renders user input after session-start hook context on resume', () => {
     const message: UserMessage = {
       type: 'user',
@@ -1528,6 +1630,7 @@ describe('convertMessagesToHistoryFormats', () => {
     ]);
   });
 
+  // 【補足】複数行の入力（改行やインデント）を加工せずにそのまま表示する。
   it('preserves multiline user input formatting after resume', () => {
     const message: UserMessage = {
       type: 'user',
@@ -1550,6 +1653,7 @@ describe('convertMessagesToHistoryFormats', () => {
     ]);
   });
 
+  // 【補足】ストリーミング中断の目印（INTERRUPT_MESSAGE）は「Request cancelled.」の info 表示に変換する。
   it('renders stream interruption user markers as resume cancellation info', () => {
     const message: UserMessage = {
       type: 'user',
@@ -1565,6 +1669,7 @@ describe('convertMessagesToHistoryFormats', () => {
     expect(uiHistory).toEqual([{ type: 'info', text: 'Request cancelled.' }]);
   });
 
+  // 【補足】ツール実行中の中断の目印は単独の項目としては表示しない（ツール側の表示で扱われるため）。【推測】
   it('does not render tool-use interruption markers as standalone resume items', () => {
     const message: UserMessage = {
       type: 'user',
@@ -1580,6 +1685,7 @@ describe('convertMessagesToHistoryFormats', () => {
     expect(uiHistory).toEqual([]);
   });
 
+  // 【補足】未知の内部 XML（<internal-metadata> など）を生のテキストとして表示しない。
   it('does not render unknown internal XML user messages as raw text', () => {
     const message: UserMessage = {
       type: 'user',
@@ -1595,6 +1701,7 @@ describe('convertMessagesToHistoryFormats', () => {
     expect(uiHistory).toEqual([]);
   });
 
+  // 【補足】コマンド引数（<command-args>）も含めて '/model efficient' のように再表示する。
   it('preserves command args when rendering local_command back', () => {
     const message: SystemMessage = {
       type: 'system',
@@ -1610,6 +1717,7 @@ describe('convertMessagesToHistoryFormats', () => {
     expect(uiHistory).toEqual([{ type: 'user', text: '/model efficient' }]);
   });
 
+  // 【補足】コマンド出力は <local-command-stdout> タグを外して info として表示する。
   it('strips the local-command-stdout wrapper from local_command_output', () => {
     const message: SystemMessage = {
       type: 'system',
@@ -1625,6 +1733,7 @@ describe('convertMessagesToHistoryFormats', () => {
     expect(uiHistory).toEqual([{ type: 'info', text: 'Compacted (ctrl+o…)' }]);
   });
 
+  // 【補足】表示内容のないシステムメタデータ（turn_duration = ターン所要時間など）は表示しない。
   it('skips transcript-only system metadata without display content', () => {
     const message = {
       type: 'system',
@@ -1639,6 +1748,7 @@ describe('convertMessagesToHistoryFormats', () => {
     expect(uiHistory).toEqual([]);
   });
 
+  // 【補足】未知の種類のイベントがあってもそこで止まらず、後続のメッセージを変換し続ける（前方互換性）。
   it('skips unknown top-level transcript events and continues converting later messages', () => {
     const unknownMessage = {
       type: 'external_event',
@@ -1665,6 +1775,7 @@ describe('convertMessagesToHistoryFormats', () => {
     ]);
   });
 
+  // 【補足】会話圧縮（/compact）の境界記録は、圧縮前後のトークン数を持つ compression 項目として表示する。
   it('renders compact_boundary as a structured compression item, not raw text', () => {
     const message: SystemMessage = {
       type: 'system',
@@ -1698,6 +1809,10 @@ describe('convertMessagesToHistoryFormats', () => {
   });
 });
 
+// 【補足】MCP（Model Context Protocol）ツールの呼び出しを再開後に表示する際、MCP サーバーに接続していなくても、
+// 保存済みの mcpInfo（サーバー名・元のツール名）から「ツール名 (サーバー名 MCP Server)」と表示できることを検証する。
+// ツール名が内部用に変換された名前（mcp__demo__u_...）でも、汎用の mcp_call 経由でも同じ表示になること。
+// JSON.parse(JSON.stringify(...)) で保存 → 読み込みの往復を再現している。
 describe('MCP original names after resume', () => {
   it.each(['mcp__demo__u_611aec98eddc', 'mcp_call'])(
     'renders %s from the persisted identity without an MCP connection',

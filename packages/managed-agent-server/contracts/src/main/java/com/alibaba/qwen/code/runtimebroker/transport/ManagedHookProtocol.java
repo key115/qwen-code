@@ -9,7 +9,11 @@ import com.alibaba.qwen.code.runtimebroker.protocol.ManagedContextProtocol;
 import java.util.Map;
 import java.util.Set;
 
-/** Session ownership and bounded wire envelope for private Hook controls. */
+/** Session ownership and bounded wire envelope for private Hook controls. （非公開の Hook 制御における Session 所有権の確認と、限定された通信エンベロープ。） */
+// 【補足】このファイルの役割: Hook（ツール実行前後などに設定済みのスクリプトを走らせる仕組み）を Runtime 上で
+// 操作する制御メッセージの検証。kind は hook-catalog（一覧取得）/ hook-execute（実行）/ hook-status（状態確認）/
+// hook-cancel（取り消し）。status と cancel は既存操作を targetOperationId で指す復旧系。
+// 呼び出し元: runtime-broker の RuntimeBrokerService（validateSession / isRecovery）。
 public final class ManagedHookProtocol {
     public static final String PATH = "/internal/managed-runtime/v3/hooks";
     private static final Set<String> KINDS = Set.of("hook-catalog", "hook-execute", "hook-status", "hook-cancel");
@@ -41,6 +45,9 @@ public final class ManagedHookProtocol {
         }
     }
 
+    // 【補足】応答の検証。status / cancel では対象操作（targetOperationId）、それ以外では自分の operationId と
+    // 応答の operationId が一致する必要がある。result / catalog は settled のときだけ許され、
+    // error は {code: 小文字スネークケース} の形に限る（任意文字列のエラー詳細を通さない）。
     public static Map<String, Object> response(byte[] bytes, RuntimeSession session, Map<String, Object> request) {
         Map<String, Object> envelope = ManagedContextProtocol.parse(bytes);
         Object expectedId = Set.of("hook-status", "hook-cancel").contains(request.get("kind"))

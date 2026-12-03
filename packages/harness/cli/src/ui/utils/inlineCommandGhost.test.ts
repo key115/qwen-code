@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: inlineCommandGhost.ts のテスト。入力欄で文の途中に "/コマンド名" を打ち始めたとき、
+// カーソルの後ろに残りの文字を薄く表示する「ゴースト補完（ghost text）」の判定ロジックを検証する
+// （hooks/useInlineCommandGhost.ts から使われる）。
+// - findMidInputSlashQuery: 入力の中から、補完対象となる "/xxx" の xxx 部分を取り出す（対象外なら null）。
+// - findBestCommandGhostMatch: コマンド一覧から最適な候補を選び、表示する残りの文字（suffix）を返す。
+//   isUniqueMatch が true なら、確定時にコマンドの後ろに空白も付けてよい（候補が一意に決まっている）。
 import { describe, it, expect } from 'vitest';
 import {
   findBestCommandGhostMatch,
@@ -12,6 +18,8 @@ import {
 } from './inlineCommandGhost.js';
 import { CommandKind, type SlashCommand } from '../commands/types.js';
 
+// 【補足】テスト用のスラッシュコマンド定義を作るヘルパー。name だけ必須で、説明と種類（組み込み）は既定値を入れる。
+// `Partial<SlashCommand> & { name: string }` は「全項目省略可能、ただし name は必須」という型。
 function cmd(overrides: Partial<SlashCommand> & { name: string }): SlashCommand {
   return {
     description: `the ${overrides.name} command`,
@@ -20,11 +28,15 @@ function cmd(overrides: Partial<SlashCommand> & { name: string }): SlashCommand 
   } as SlashCommand;
 }
 
+// 【補足】文中の "/" がコマンドの始まりかを判定する。区切りとみなすのは空白・行頭（2 行目以降）・
+// 全角の句読点や括弧（中国語・日本語の文で空白を入れずに続けるため）。
+// "src/utils" のようなパスや URL（http://）、英語の半角句読点の直後では補完しない。
 describe('findMidInputSlashQuery', () => {
   it('matches a slash token that follows a space', () => {
     expect(findMidInputSlashQuery('hello /extra')).toBe('extra');
   });
 
+  // 【補足】入力の先頭の "/" は通常のスラッシュコマンドとして別の補完（ドロップダウン）が扱うので、ここでは対象外。
   it('does not match a slash at the very start of the input', () => {
     expect(findMidInputSlashQuery('/extra')).toBeNull();
   });
@@ -36,6 +48,7 @@ describe('findMidInputSlashQuery', () => {
     expect(findMidInputSlashQuery('\nhello /extra')).toBe('extra');
   });
 
+  // 【補足】中国語の句点「。」や読点「、」、全角の「？」「！」の直後の "/" は補完対象。
   it('matches after CJK sentence punctuation', () => {
     expect(findMidInputSlashQuery('你好。/extra')).toBe('extra');
     expect(findMidInputSlashQuery('好的、/extra')).toBe('extra');
@@ -43,6 +56,7 @@ describe('findMidInputSlashQuery', () => {
     expect(findMidInputSlashQuery('快跑！/extra')).toBe('extra');
   });
 
+  // 【補足】全角のカンマ・セミコロン・コロン・括弧の直後も補完対象。
   it('matches after the CJK punctuation that appears mid-sentence', () => {
     expect(findMidInputSlashQuery('参考模板，/extra')).toBe('extra');
     expect(findMidInputSlashQuery('参考模板；/extra')).toBe('extra');
@@ -65,6 +79,7 @@ describe('findMidInputSlashQuery', () => {
     expect(findMidInputSlashQuery('http://extra')).toBeNull();
   });
 
+  // 【補足】"50 / " のような割り算の記号など、"/" の後に何も入力されていなければ補完しない。
   it('does not match a bare slash with nothing typed after it', () => {
     expect(findMidInputSlashQuery('50 / ')).toBeNull();
     expect(findMidInputSlashQuery('50 /')).toBeNull();
@@ -76,11 +91,13 @@ describe('findMidInputSlashQuery', () => {
     expect(findMidInputSlashQuery('模板/extra')).toBeNull();
   });
 
+  // 【補足】"/extra" の後ろに空白や別の単語が続いている（カーソルがもうトークンの末尾にない）なら補完しない。
   it('does not match when the token is no longer at the cursor', () => {
     expect(findMidInputSlashQuery('hello /extra world')).toBeNull();
     expect(findMidInputSlashQuery('hello /extra ')).toBeNull();
   });
 
+  // 【補足】コマンド名に使える文字（ハイフン、コロン、アンダースコア、ドット、数字）をすべて含む名前も取り出せる。
   it('accepts the full command-name character set', () => {
     expect(findMidInputSlashQuery('x /cc-plugins:one_shot.v2')).toBe(
       'cc-plugins:one_shot.v2',
@@ -88,6 +105,12 @@ describe('findMidInputSlashQuery', () => {
   });
 });
 
+// 【補足】候補選びの規則:
+// 1. 非表示（hidden）のコマンドは除外し、大文字・小文字を区別せず前方一致で探す。
+// 2. name > displayName > altNames（別名）の優先度で、最も高い段階の候補だけに絞る。
+// 3. 候補が 1 つなら残りの全文字を、複数なら全候補に共通する接頭辞までを提示する。
+// 4. 共通接頭辞がない場合は最も短い候補を提示する（ただし一意ではない扱い）。
+// 5. 空白や "/" を含む候補は挿入するとトークンが壊れるため対象外。入力そのものと同じなら提示しない（null）。
 describe('findBestCommandGhostMatch', () => {
   const commands = [
     cmd({ name: 'extract-approach' }),
@@ -95,6 +118,7 @@ describe('findBestCommandGhostMatch', () => {
     cmd({ name: 'export' }),
   ];
 
+  // 【補足】"extra" に一致するのは extract-approach だけなので、未入力の "ct-approach" を提示し、一意とする。
   it('returns the not-yet-typed suffix of a unique prefix match', () => {
     expect(findBestCommandGhostMatch(commands, 'extra')).toEqual({
       token: 'extract-approach',
@@ -103,6 +127,7 @@ describe('findBestCommandGhostMatch', () => {
     });
   });
 
+  // 【補足】複数の候補が一致するときは、全候補に共通する部分までしか補完しない（どれか 1 つを勝手に選ばない）。
   it('offers only the prefix every match agrees on when several match', () => {
     const wcs = [
       cmd({ name: 'wcs-base' }),
@@ -158,11 +183,13 @@ describe('findBestCommandGhostMatch', () => {
     });
   });
 
+  // 【補足】最短候補が入力と同じ（"exit"）なら、補う文字がないので何も出さない。
   it('returns null when the shortest fallback is the query itself', () => {
     const pool = [cmd({ name: 'exit' }), cmd({ name: 'exit-now' })];
     expect(findBestCommandGhostMatch(pool, 'exit')).toBeNull();
   });
 
+  // 【補足】"de" で "Deploy" に一致し、提示する文字は候補側の大文字・小文字のまま（"ploy"）。
   it('matches case-insensitively but preserves the candidate casing', () => {
     expect(findBestCommandGhostMatch([cmd({ name: 'Deploy' })], 'de')).toEqual({
       token: 'Deploy',
@@ -219,6 +246,7 @@ describe('findBestCommandGhostMatch', () => {
     });
   });
 
+  // 【補足】入力がすでに完全なコマンド名なら補完しない。一致なし・空入力・非表示コマンドも null。
   it('returns null when the query is already the complete name', () => {
     expect(findBestCommandGhostMatch(commands, 'exit')).toBeNull();
   });
@@ -237,6 +265,7 @@ describe('findBestCommandGhostMatch', () => {
     ).toBeNull();
   });
 
+  // 【補足】説明が空でも表示対象のコマンドなら候補になる（説明の有無を表示可否と混同しない）。
   it('matches visible commands with an empty description', () => {
     expect(
       findBestCommandGhostMatch([cmd({ name: 'claim', description: '' })], 'cla'),
@@ -247,6 +276,7 @@ describe('findBestCommandGhostMatch', () => {
     });
   });
 
+  // 【補足】name で一致する候補があれば最優先、なければ displayName、それもなければ altNames の候補を選ぶ。
   it('ranks name above displayName above altName', () => {
     const pool = [
       cmd({ name: 'zzz-by-alt', altNames: ['ab-alt'] }),
@@ -305,6 +335,7 @@ describe('findBestCommandGhostMatch', () => {
     expect(findBestCommandGhostMatch([namespaced], 'op')?.token).toBe('ops');
   });
 
+  // 【補足】スキル（SKILL 種別のコマンド）も通常のコマンドと同じく補完対象になる。
   it('matches skills the same as any other command', () => {
     const skill = cmd({
       name: 'extract-approach',

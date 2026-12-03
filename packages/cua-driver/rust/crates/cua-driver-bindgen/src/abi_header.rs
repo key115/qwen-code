@@ -1,9 +1,20 @@
 use std::path::PathBuf;
 
+// 【補足】このファイルの役割: バイナリ `cua-driver-abi-header` のエントリポイント。
+// cua-driver-sdk クレートの `extern "C"` 関数・型から、C 言語向けヘッダー
+// `rust/include/cua_driver_abi.h` を cbindgen で生成する（C/C++ や他言語の FFI から SDK を呼ぶための宣言）。
+// - 実行方法: `cargo run -p cua-driver-bindgen --bin cua-driver-abi-header`（生成して上書き）
+//             `... -- --check`（CI 向け。コミット済みヘッダーが最新かを比較するだけで書き込まない）
+// - 設定は crates/cua-driver-sdk/cbindgen.toml。Cargo.toml で同じクレートの別 bin（main.rs）と並んで定義されている。
+// - Java で言えば、JNI のヘッダーを javah で生成し、差分があれば CI を落とす仕組みに近い。
+
 fn main() {
+    // 【補足】`--check` が引数にあれば検査モード。std::env::args() の先頭はプログラム名なので skip(1) する。
     let check = std::env::args()
         .skip(1)
         .any(|argument| argument == "--check");
+    // 【補足】env!("CARGO_MANIFEST_DIR") はコンパイル時に埋め込まれる「このクレートのディレクトリ」。
+    // そこから ../.. で rust/ ワークスペースの根に移動し、canonicalize() で絶対パス化する。
     let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()
@@ -20,6 +31,7 @@ fn main() {
         .expect("generate Cua Driver ABI header");
     let mut generated = Vec::new();
     bindings.write(&mut generated);
+    // 【補足】ここまでで cbindgen がヘッダー全文を文字列として生成済み。以下で 1 か所だけ手で置換する。
     let generated = String::from_utf8(generated).expect("cbindgen emitted UTF-8");
     // `Option<extern "C" fn>` is ABI-compatible with a nullable C function
     // pointer. cbindgen currently emits an opaque Option typedef for an alias;
@@ -36,6 +48,8 @@ fn main() {
             "Option_CuaDriverCompletionV1 callback",
             "CuaDriverCompletionV1 callback",
         );
+    // 【補足】検査モード: 既存ファイルと 1 バイトでも違えば「古い（stale）」として終了コード 1 で失敗する。
+    // 通常モード: ファイルを書き換える。どちらも失敗時は panic（= Java の未検査例外で即終了に近い）。
 
     if check {
         let existing = std::fs::read_to_string(&output_path)

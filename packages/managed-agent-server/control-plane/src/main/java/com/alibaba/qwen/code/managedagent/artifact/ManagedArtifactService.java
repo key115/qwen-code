@@ -34,8 +34,23 @@ import java.util.Map;
 import java.util.concurrent.Semaphore;
 import java.util.regex.Pattern;
 
+// 【補足】このファイルの役割: エージェントのツール実行で生成された成果物（artifact: ファイル出力など）の
+// メタデータ取得・一覧（ページング）・本体バイト列のダウンロードを提供するサービス。
+// 呼び出し元: server/.../api/ManagedArtifactController
+//   （GET .../items/{itemId}/tool-result、.../artifacts、.../artifacts/{artifactId}、.../artifacts/{artifactId}/content、
+//    および Web Shell 向けの POST .../tool-results/get、.../artifacts/get、.../artifacts/query、.../workspaces/artifacts/query）。
+// 主な関連クラス:
+//   - ManagedToolResultStore: ツール結果と artifact 記述子（descriptor）の DB 側の保存先
+//   - ManagedArtifactReader: 実バイト列の保存先（オブジェクトストレージ等）からの読み出し・可用性判定
+//   - ManagedArtifactPolicy: 「元のバイト列を読んでよいか」の認可判定
+// 認可の考え方: メタデータは「セッションを読める人」なら見られるが、本体（content）は policy.readOriginal() が
+// true の人だけが読める。可否は ArtifactAccess.canReadContent として応答に含める。
 @Service
 public class ManagedArtifactService {
+    // 【補足】RANGE_LIMIT: Range リクエスト 1 回で返せる最大バイト数（1 MiB）。
+    // ARTIFACT_ID: artifact ID の形式（"artifact_" + SHA-256 の 16 進 64 文字）。カーソル検証に使う。
+    // RANGE: "bytes=開始-終了" 形式の単一範囲だけを許す正規表現。
+    // readers: 同時に実行できる本体読み出し数を制限するセマフォ（Semaphore: 同時実行数を数える仕組み）。
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final Logger LOG = LoggerFactory.getLogger(ManagedArtifactService.class);
     private static final int RANGE_LIMIT = 1024 * 1024;
@@ -65,6 +80,13 @@ public class ManagedArtifactService {
         readers = new Semaphore(settings.getMaxConcurrentReads());
     }
 
+    // 【補足】1 つのツール結果（itemId）と、それが参照する全 artifact の表示用情報を返す。
+    //   1. セッションの閲覧可否を確認
+    //   2. ツール結果を取得し、deepCopy() で複製（後で書き換えるため、ストア側のオブジェクトを汚さない）
+    //   3. 参照されている artifact を全部取得（1 つでも欠けていれば 404）
+    //   4. 本体を読む権限（sessionRead）と、各 artifact の可用性（availability: 保存先に実体があるか）を一括取得
+    //   5. 結果 JSON 内の各 artifact 参照に availability などを上書きマージ（setAll）
+    //   6. 1 つでも本体を読めるなら canRead=true
     public ToolResultResponse result(TenantContext tenant, String sessionId, String itemId) {
         SessionRecord session = session(tenant, sessionId);
         var result = results.findResult(tenant.tenantId(), sessionId, itemId)
@@ -91,6 +113,16 @@ public class ManagedArtifactService {
         return view(tenant, session(tenant, sessionId), stored(tenant, sessionId, artifactId));
     }
 
+    // 【補足】セッション内の artifact をカーソル方式（cursor-based pagination）で一覧する。
+    // カーソルは JSON を Base64URL エンコードした不透明な文字列で、中身は
+    //   {v:1, tenant, session, watermark, before, id}
+    //   - watermark: 1 ページ目取得時点の最大シーケンス。以降のページでも同じ基準で読むことで、
+    //     途中で新しい artifact が増えてもページがずれないようにする
+    //   - before / id: 前ページ最後の要素の作成シーケンスと ID（ここより前から続きを読む）
+    // カーソルの tenant/session が現在のリクエストと一致しない、形式不正などはすべて 400 invalid_cursor。
+    // これにより他テナント・他セッションのカーソル流用を防ぐ。
+    // 【補足】一覧中に可用性 false のものがあった場合 session() を再度呼ぶのは、セッションが削除中になり
+    // 実体が消えた可能性があるため、その場合は 404 にする意図【推測】。
     public WebShellPage<ArtifactResponse> page(TenantContext tenant, String sessionId,
             String cursor, int limit) {
         SessionRecord session = session(tenant, sessionId);
@@ -145,6 +177,12 @@ public class ManagedArtifactService {
                 availability.get(a.descriptor().path("id").asText()), sessionRead)).toList(), next, page.hasMore());
     }
 
+    // 【補足】ワークスペース単位（複数セッションにまたがる）で artifact を一覧する。page() のワークスペース版。
+    // セッション単位と異なる点:
+    //   - 権限確認は workspaces.canRead()（ワークスペースを読めるか）。読めなければ存在を隠して 404
+    //   - カーソルに actor（操作者）と workspace を含め、他人のカーソルを流用できないようにする
+    //   - 本体読み出し権限は artifact の出どころのセッションごとに判定し、computeIfAbsent でキャッシュして
+    //     同じセッションについて何度も policy を呼ばないようにしている
     public WebShellPage<ArtifactResponse> workspacePage(TenantContext tenant, String workspaceId,
             String cursor, int limit) {
         String actor = tenant.requireActorId();
@@ -208,6 +246,8 @@ public class ManagedArtifactService {
                 sessionRead.get(a.source().sessionId()))).toList(), next, page.hasMore());
     }
 
+    // 【補足】単一 artifact の表示用情報を作る。実体が無ければ、元セッションがまだ読めるかを再確認する
+    // （削除中なら session() が 404 を投げる）。
     private ArtifactResponse view(TenantContext tenant, SessionRecord session, Artifact artifact) {
         boolean available = reader.available(artifact);
         if (!available) {
@@ -217,12 +257,16 @@ public class ManagedArtifactService {
                 session.workspace().getWorkspaceId(), session.sessionId()));
     }
 
+    // 【補足】記述子を複製して availability（"available"/"unavailable"）を付け、
+    // 本体を読めるのは「実体がある」かつ「読む権限がある」ときだけ、という ArtifactAccess を添える。
     private static ArtifactResponse view(Artifact artifact, boolean available, boolean sessionRead) {
         var descriptor = (ObjectNode) artifact.descriptor().deepCopy();
         descriptor.put("availability", available ? "available" : "unavailable");
         return new ArtifactResponse(descriptor, new ArtifactAccess(available && sessionRead));
     }
 
+    // 【補足】artifact 系 API 共通の前提チェック。操作者 ID 必須・セッション閲覧可・機能有効・
+    // リーダーが対応・ワークスペース割り当て済み・削除中でないこと。どれかを満たさなければ 404 で存在を隠す。
     private SessionRecord session(TenantContext tenant, String sessionId) {
         tenant.requireActorId();
         SessionRecord session = sessions.requireReadableSession(tenant.tenantId(), tenant.actorId(), sessionId);
@@ -238,6 +282,7 @@ public class ManagedArtifactService {
                 .orElseThrow(ManagedArtifactService::notFound);
     }
 
+    // 【補足】本体読み出しの前提: 読む権限があり、かつ保存先に実体があること。実体が無ければ 503。
     private void requireContent(TenantContext tenant, Artifact artifact) {
         requireContentAccess(tenant, artifact);
         if (!reader.available(artifact)) {
@@ -246,6 +291,8 @@ public class ManagedArtifactService {
         }
     }
 
+    // 【補足】本体を読む権限の確認。artifact の出どころのワークスペースが現在のセッションのものと
+    // 一致しない場合は 404、ポリシーで拒否されたら 403。ストリーミング中にも guard から定期的に呼ばれる。
     private void requireContentAccess(TenantContext tenant, Artifact artifact) {
         var source = artifact.source();
         SessionRecord session = session(tenant, source.sessionId());
@@ -258,6 +305,18 @@ public class ManagedArtifactService {
         }
     }
 
+    // 【補足】artifact 本体のダウンロード（HTTP の Range / If-Match / If-Range に対応）。手順:
+    //   1. セッション・artifact の存在と本体を読む権限を確認
+    //   2. revision（固定リビジョン）が必須で、記述子のリビジョンと一致しなければ 404
+    //   3. ETag は SHA-256 をダブルクォートで囲んだもの。If-Match が一致しなければ 412、
+    //      If-Range が一致しなければ Range を無視して全体を返す（HTTP 仕様どおり）
+    //   4. select() で Range を解釈。範囲外（416）なら Content-Range: bytes */size を付けて返す
+    //   5. セマフォで同時読み出し数を制限。上限なら 429 + Retry-After: 1
+    //   6. reader.lease() で実体を一時的に確保（読み出し中に削除されないようにする【推測】）し、
+    //      部分取得は readRange()、全体は 64KiB ずつストリーミングで書き出す
+    //   7. 読み出し中は guard で「タイムアウト超過」と「権限の再検証」を行い、lease.check() で確保の有効性も確認
+    // outcome 変数は監査ログ（artifact_read ...）用で、denied → rejected → interrupted → completed と進む。
+    // finally で必ずセマフォを返却し、ログを出す。
     public void content(TenantContext tenant, String sessionId, String artifactId, String revision,
             String range, String ifMatch, String ifRange, HttpServletResponse response) throws IOException {
         boolean acquired = false;
@@ -347,6 +406,11 @@ public class ManagedArtifactService {
                         }
                     }
                 }
+            // 【補足】読み出し中の失敗処理:
+            //   - 既にレスポンスを送り始めている（committed）ならステータスを変えられないので、IOException にして
+            //     接続を切る（Connection: close と組み合わせ、クライアントに不完全なダウンロードと分かるようにする）
+            //   - セッション終了・読み出し期限切れの場合は、セッションが読めるかを再確認してから 503
+            //   - その他の API 例外はそのまま、それ以外の実行時例外は 503
             } catch (RuntimeException error) {
                 if (response.isCommitted()) {
                     throw new IOException("Artifact stream interrupted", error);
@@ -371,6 +435,9 @@ public class ManagedArtifactService {
         }
     }
 
+    // 【補足】ダウンロード応答のヘッダーを設定する。206（部分）/200（全体）、ETag、Range 対応表明、
+    // キャッシュ禁止（private, no-store）、MIME スニッフィング禁止（nosniff）、添付ファイルとして保存させる
+    // Content-Disposition、内容のハッシュ（Repr-Digest: SHA-256 を Base64 化）など。
     private static void headers(HttpServletResponse response, Artifact artifact, String etag,
             Selection selection, long size) {
         response.setStatus(selection.partial() ? 206 : 200);
@@ -396,8 +463,13 @@ public class ManagedArtifactService {
         }
     }
 
+    // 【補足】返すバイト範囲（開始位置・長さ・部分取得かどうか）。record は Java 16+ の不変データクラス。
     record Selection(long offset, long length, boolean partial) { }
 
+    // 【補足】Range ヘッダーを解釈する。Range なしなら全体。複数範囲（カンマ区切り）は非対応で 400。
+    // 自前の正規表現で厳密な形式を先に検証してから Spring の HttpRange で解析する（下の英語コメント参照）。
+    // 例: size=1000 で "bytes=-100" → 末尾 100 バイト（900〜999）、"bytes=500-" → 500〜999。
+    // 範囲が実体と重ならなければ 416、1 MiB 超なら 400。
     static Selection select(String range, long size) {
         if (range == null) {
             return new Selection(0, size, false);
@@ -431,6 +503,7 @@ public class ManagedArtifactService {
         return new Selection(start, length, true);
     }
 
+    // 【補足】If-Match の値（カンマ区切りの ETag 列、または "*"）に etag が含まれるか判定する。
     static boolean matches(String condition, String etag) {
         for (String candidate : condition.split(",")) {
             if ("*".equals(candidate.trim()) || etag.equals(candidate.trim())) {

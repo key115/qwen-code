@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 設定 `worktree.root`（worktree を置くディレクトリ。既定は .qwen/worktrees 相当、
+// ここでは `.worktrees` や `docs` などのカスタム値）を指定したときの振る舞いを、実 git で横断的に検証する結合テスト。
+// 対象: GitWorktreeService（作成・削除・info/exclude 管理・リンク worktree 判定）、
+// worktreeCleanup.ts の cleanupStaleAgentWorktrees()（古いエージェント用 worktree の掃除）、
+// worktreeSessionService.ts の restoreWorktreeContext()（セッション再開時の worktree 復元）、
+// SessionService / SessionReferenceService（会話記録 transcript の検索）、
+// utils/workspace-artifact-path.ts の resolveBoundWorkspaceRoot()。
+// テスト名の (R1-7) などはレビュー指摘番号で、各テストがどの指摘の回帰防止かを示す。
 import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
@@ -25,6 +33,9 @@ import { SessionService } from './sessionService.js';
 import { SessionReferenceService } from './session-reference-service.js';
 import { Storage } from '../config/storage.js';
 
+// 【補足】フィクスチャ用 git の環境変数。作成者情報を固定し、GIT_CONFIG_GLOBAL=/dev/null と
+// GIT_CONFIG_NOSYSTEM=1 で開発者のグローバル/システム設定（フックや autocrlf 等）の影響を遮断する。
+// これはテスト側ヘルパー git() 専用で、本番の gitEnv()（utils/git-branches.ts）とは別物。
 const gitEnv = {
   ...process.env,
   GIT_AUTHOR_NAME: 'Test',
@@ -44,6 +55,7 @@ function git(cwd: string, args: string[]): string {
 }
 
 describe('GitWorktreeService custom worktree.root integration', () => {
+  // 【補足】テストごとに作った一時ディレクトリを記録し、終了後に削除する。
   const dirs: string[] = [];
 
   afterEach(async () => {
@@ -52,6 +64,8 @@ describe('GitWorktreeService custom worktree.root integration', () => {
     }
   });
 
+  // 【補足】一時ディレクトリ root の下に repo を作り、README.md を 1 コミットする。root はリポジトリ外の
+  // 作業用（おとりディレクトリやサイドカーファイル置き場）としても使う。
   async function initRepo(): Promise<{ root: string; repo: string }> {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'wt-custom-root-'));
     dirs.push(root);
@@ -64,6 +78,7 @@ describe('GitWorktreeService custom worktree.root integration', () => {
     return { root, repo };
   }
 
+  // 【補足】カスタム root で作成・無視・削除が一通り動き、旧方式の .qwen/.gitignore には手を触れないことを確認する。
   it('creates, ignores, and removes a worktree under a custom worktree.root without touching legacy .qwen/.gitignore', async () => {
     const { repo } = await initRepo();
     await fs.mkdir(path.join(repo, '.qwen'), { recursive: true });
@@ -85,10 +100,15 @@ describe('GitWorktreeService custom worktree.root integration', () => {
       'utf8',
     );
     // Custom roots add a per-checkout exclude entry, not a whole-directory rule.
+    // 日本語
+    // カスタム root ではディレクトリ全体のルールではなく、チェックアウトごとの exclude エントリを追加する。
     expect(excludeContent).toContain('/.worktrees/feat-custom/');
     expect(excludeContent).not.toContain('\n/.worktrees/\n');
     // Legacy .qwen/.gitignore must stay intact when custom root is in use,
     // while .worktrees/ itself must be ignored by .git/info/exclude.
+    // 日本語
+    // カスタム root 使用時も旧来の .qwen/.gitignore はそのまま残す。一方 .worktrees/ 自体は
+    // .git/info/exclude によって git から無視されなければならない。
     expect(await fs.readFile(legacyGitignore, 'utf8')).toBe(legacyBody);
     expect(git(repo, ['status', '--porcelain'])).not.toContain('.worktrees');
 
@@ -106,6 +126,9 @@ describe('GitWorktreeService custom worktree.root integration', () => {
     expect(excludeAfterRemove).not.toContain('/.worktrees/feat-custom/');
   });
 
+  // 【補足】root に既存のユーザーファイル（docs/notes.md）がある場合、ディレクトリ全体を無視すると
+  // それらが git から見えなくなってしまう。チェックアウト単位で exclude することでユーザーのファイルは
+  // 未追跡（??）として見え続け、worktree だけが隠れることを確認する。
   it('scopes custom-root info/exclude per checkout so pre-existing user files in the root dir stay visible to git (R1-7)', async () => {
     const { repo } = await initRepo();
     await fs.mkdir(path.join(repo, 'docs'), { recursive: true });
@@ -134,6 +157,8 @@ describe('GitWorktreeService custom worktree.root integration', () => {
     expect(excludeAfter).not.toContain('/docs/feat-doc/');
   });
 
+  // 【補足】isLinkedWorktree() は root 名に依存せず、git の構造（--git-dir と --git-common-dir の違い）で
+  // リンク worktree を判定することを確認する。設定を変えた後でも古い root の worktree を正しく識別できる。
   it('detects linked worktrees structurally via isLinkedWorktree() regardless of root name (R1-1/R1-9)', async () => {
     const { repo } = await initRepo();
     const mainSvc = new GitWorktreeService(repo, { worktreeRoot: '.wt-a' });
@@ -146,12 +171,15 @@ describe('GitWorktreeService custom worktree.root integration', () => {
 
     // Even when probed with a different configured root `.wt-b`, git reports
     // this checkout as a linked worktree.
+    // 日本語
+    // 別の root `.wt-b` を設定した状態で調べても、git はこのチェックアウトをリンク worktree として報告する。
     const probeOtherRoot = new GitWorktreeService(nestedDir, {
       worktreeRoot: '.wt-b',
     });
     expect(await probeOtherRoot.isLinkedWorktree()).toBe(true);
   });
 
+  // 【補足】パスに改行を含むリポジトリでも誤検知しないこと（git の出力を行で分割する処理の罠）。Windows では改行入りパス不可のためスキップ。
   it.skipIf(process.platform === 'win32')(
     'isLinkedWorktree() handles repository paths containing a newline without false positives (R2-2)',
     async () => {
@@ -182,6 +210,9 @@ describe('GitWorktreeService custom worktree.root integration', () => {
     },
   );
 
+  // 【補足】symlinkDirectories（node_modules などを worktree へシンボリックリンクで共有する設定）に、
+  // worktree root 自身やその祖先が含まれていると、worktree の中に worktree 群がリンクされ再帰が起きる。
+  // それらは拒否し、無関係なものだけリンクすることを確認する。
   it('blocks symlinkDirectories entries that overlap the configured custom worktree.root', async () => {
     const { repo } = await initRepo();
     await fs.mkdir(path.join(repo, 'node_modules', 'pkg'), { recursive: true });
@@ -196,11 +227,15 @@ describe('GitWorktreeService custom worktree.root integration', () => {
     const wtPath = created.worktree!.path;
 
     // Ancestor `tmp` and exact `tmp/wts` must be refused to prevent recursion.
+    // 日本語
+    // 祖先の `tmp` と、完全一致の `tmp/wts` は再帰を防ぐため拒否されなければならない。
     const tmpStat = await fs.lstat(path.join(wtPath, 'tmp')).catch(() => null);
     expect(tmpStat?.isSymbolicLink() ?? false).toBe(false);
     await expect(fs.lstat(path.join(wtPath, 'tmp', 'wts'))).rejects.toThrow();
 
     // Unrelated sibling `tmp/cache` and `node_modules` are still symlinked.
+    // 日本語
+    // 無関係な兄弟 `tmp/cache` と `node_modules` は引き続きシンボリックリンクされる。
     expect(
       (await fs.lstat(path.join(wtPath, 'tmp', 'cache'))).isSymbolicLink(),
     ).toBe(true);
@@ -209,6 +244,8 @@ describe('GitWorktreeService custom worktree.root integration', () => {
     ).toBe(true);
   });
 
+  // 【補足】root がリポジトリ外を指すシンボリックリンクだと、リポジトリ外に書き込んでしまう。
+  // 作成は invalid_worktree_root で失敗し、外側のディレクトリには何も作られないことを確認する。
   it('rejects creating a worktree when custom worktree.root is a symlink escaping the repository', async () => {
     const { root, repo } = await initRepo();
     const outside = path.join(root, 'outside');
@@ -224,6 +261,8 @@ describe('GitWorktreeService custom worktree.root integration', () => {
     expect(await fs.readdir(outside)).toEqual([]);
   });
 
+  // 【補足】cutoffMs: -1 で「すべて古い」とみなして掃除させる。不正な root では何も消さず（0 件）、
+  // 正しい root では agent-* の worktree を 1 件掃除することを確認する。
   it('sweeps stale agent worktrees under custom worktree.root and skips invalid roots', async () => {
     const { repo } = await initRepo();
     const service = new GitWorktreeService(repo, {
@@ -233,6 +272,8 @@ describe('GitWorktreeService custom worktree.root integration', () => {
     expect(created.success).toBe(true);
 
     // Invalid root fails closed without touching the checkout.
+    // 日本語
+    // 不正な root は fail-closed（安全側に倒して何もしない）で、チェックアウトに触れない。
     expect(
       await cleanupStaleAgentWorktrees(repo, {
         cutoffMs: -1,
@@ -242,6 +283,8 @@ describe('GitWorktreeService custom worktree.root integration', () => {
     await expect(fs.access(created.worktree!.path)).resolves.toBeUndefined();
 
     // Valid custom root cleans up the stale agent checkout.
+    // 日本語
+    // 正しいカスタム root なら古いエージェント用チェックアウトを掃除する。
     expect(
       await cleanupStaleAgentWorktrees(repo, {
         cutoffMs: -1,
@@ -251,6 +294,9 @@ describe('GitWorktreeService custom worktree.root integration', () => {
     await expect(fs.access(created.worktree!.path)).rejects.toThrow();
   });
 
+  // 【補足】サイドカー（`<sessionId>.worktree.json`: セッションと worktree の対応を保存するファイル）からの
+  // 復元を検証する。設定 root が不正・不一致のときは復元を拒否（WorktreeRestoreRefusedError を警告として通知）し、
+  // しかもサイドカーを消さない。消してしまうと、設定を直した後でも元の worktree に戻れなくなる。
   it('restores a worktree session sidecar under custom worktree.root and fails closed on invalid root without clearing sidecar', async () => {
     const { root, repo } = await initRepo();
     const service = new GitWorktreeService(repo, {
@@ -273,6 +319,8 @@ describe('GitWorktreeService custom worktree.root integration', () => {
 
     // Invalid worktree.root setting must NOT clear the sidecar and must surface
     // a visible WorktreeRestoreRefusedError (R1-10).
+    // 日本語
+    // 不正な worktree.root 設定ではサイドカーを消してはならず、目に見える WorktreeRestoreRefusedError を出さなければならない（R1-10）。
     const invalidWarnings: unknown[] = [];
     const invalidRestore = await restoreWorktreeContext(
       sidecarPath,
@@ -286,6 +334,9 @@ describe('GitWorktreeService custom worktree.root integration', () => {
 
     // Switching worktree.root to another valid root must also fail closed
     // WITHOUT destroying the prior managed checkout's sidecar (R1-5).
+    // 日本語
+    // worktree.root を別の正しい root に切り替えた場合も fail-closed にし、以前の管理下チェックアウトの
+    // サイドカーを壊してはならない（R1-5）。
     const mismatchWarnings: unknown[] = [];
     const mismatchRestore = await restoreWorktreeContext(
       sidecarPath,
@@ -298,6 +349,8 @@ describe('GitWorktreeService custom worktree.root integration', () => {
     expect(await readWorktreeSession(sidecarPath)).not.toBeNull();
 
     // Valid custom worktree.root restores the session cleanly.
+    // 日本語
+    // 正しいカスタム worktree.root なら、セッションはきれいに復元される。
     const restored = await restoreWorktreeContext(
       sidecarPath,
       undefined,
@@ -308,6 +361,9 @@ describe('GitWorktreeService custom worktree.root integration', () => {
     expect(restored.contextMessage).toContain(created.worktree!.path);
   });
 
+  // 【補足】transcript（chats/<sessionId>.jsonl）の cwd がカスタム root 配下の worktree の場合、
+  // SessionService は worktreeRoot を渡されたときだけそれを「このプロジェクトのセッション」と認識する。
+  // 渡されなければプロジェクト外の cwd とみなして見つからない（undefined）。
   it('matches custom-root session transcripts in SessionService only when worktreeRoot is supplied (R1-16)', async () => {
     const { root, repo } = await initRepo();
     const runtimeBaseDir = path.join(root, 'runtime');
@@ -344,6 +400,8 @@ describe('GitWorktreeService custom worktree.root integration', () => {
 
     // R2-3: SessionReferenceService also resolves the custom-root transcript
     // only when configured with worktreeRoot.
+    // 日本語
+    // R2-3: SessionReferenceService も、worktreeRoot を設定したときだけカスタム root の transcript を解決する。
     const refWithoutRoot = new SessionReferenceService(repo, {
       runtimeBaseDir,
     });
@@ -363,9 +421,12 @@ describe('GitWorktreeService custom worktree.root integration', () => {
     }
   });
 
+  // 【補足】マージ途中（未マージのインデックス）の状態でダーティ状態の持ち越しを要求すると作成は拒否される。
+  // その際、途中まで作ったチェックアウトと exclude ルールの両方が片付けられることを確認する。
   it('removes both checkout and per-checkout exclude rule on unmerged-index carry refusal (R3-3)', async () => {
     const { repo } = await initRepo();
     // Create an unmerged index state
+    // 日本語: 未マージのインデックス状態を作る
     git(repo, ['checkout', '-b', 'conflict-branch']);
     await fs.writeFile(path.join(repo, 'README.md'), 'branch version\n');
     git(repo, ['add', 'README.md']);
@@ -375,10 +436,12 @@ describe('GitWorktreeService custom worktree.root integration', () => {
     git(repo, ['add', 'README.md']);
     git(repo, ['commit', '-m', 'main edit']);
     // Merge conflict leaves unmerged index
+    // 日本語: マージの衝突で未マージのインデックスが残る
     try {
       git(repo, ['merge', 'conflict-branch', '--no-commit']);
     } catch {
       // expected: merge conflict
+      // 日本語: 想定どおり（マージの衝突）
     }
 
     const service = new GitWorktreeService(repo, {
@@ -390,10 +453,12 @@ describe('GitWorktreeService custom worktree.root integration', () => {
     expect(created.success).toBe(false);
     expect(created.code).toBe('worktree_merge_in_progress');
     // Checkout must be gone
+    // 日本語: チェックアウトは消えていなければならない
     await expect(
       fs.access(path.join(repo, '.worktrees', 'carry-refusal')),
     ).rejects.toThrow();
     // Per-checkout exclude rule must be gone
+    // 日本語: チェックアウト単位の exclude ルールも消えていなければならない
     const exclude = await fs.readFile(
       path.join(repo, '.git', 'info', 'exclude'),
       'utf8',
@@ -401,6 +466,8 @@ describe('GitWorktreeService custom worktree.root integration', () => {
     expect(exclude).not.toContain('/.worktrees/carry-refusal/');
   });
 
+  // 【補足】`git worktree add` 開始後に失敗した場合の後片付け（外側の catch）を検証する。
+  // ただし後片付けが、先に成功した同名 worktree の exclude ルールを消してはいけない。
   it('removes both checkout and exclude rule on outer-catch failure after git add (R3-3)', async () => {
     const { repo } = await initRepo();
     const service = new GitWorktreeService(repo, {
@@ -409,15 +476,20 @@ describe('GitWorktreeService custom worktree.root integration', () => {
     // Create a worktree successfully first, then verify that a second create
     // with the same slug fails and cleans up (the "already exists" path goes
     // through the outer catch after gitAddStarted).
+    // 日本語
+    // まず worktree を正常に作り、同じ slug での 2 回目の作成が失敗して後片付けされることを確認する
+    // （「既に存在する」経路は gitAddStarted の後の外側 catch を通る）。
     const first = await service.createUserWorktree('dup-slug', 'main');
     expect(first.success).toBe(true);
     const second = await service.createUserWorktree('dup-slug', 'main');
     expect(second.success).toBe(false);
     // The first checkout must still exist (it was not the one that failed)
+    // 日本語: 1 つ目のチェックアウトはまだ存在しなければならない（失敗したのはそちらではない）
     await expect(
       fs.access(path.join(repo, '.worktrees', 'dup-slug')),
     ).resolves.toBeUndefined();
     // N1 regression: the loser must NOT strip the winner's exclude rule
+    // 日本語: N1 の回帰防止: 負けた側が勝者の exclude ルールを取り除いてはならない
     const excludeAfterDup = await fs.readFile(
       path.join(repo, '.git', 'info', 'exclude'),
       'utf8',
@@ -425,12 +497,15 @@ describe('GitWorktreeService custom worktree.root integration', () => {
     expect(excludeAfterDup).toContain('/.worktrees/dup-slug/');
   });
 
+  // 【補足】同じ slug で同時に 3 つ作成すると成功は 1 つだけで、勝者のチェックアウトと exclude ルールが残る。
+  // Promise.all で並行実行し、負けた側の後片付けが勝者の成果を壊さないことを確認する。
   it('concurrent creates: winner keeps both checkout and exclude rule (N1)', async () => {
     const { repo } = await initRepo();
     const service = new GitWorktreeService(repo, {
       worktreeRoot: '.worktrees',
     });
     // Fire 3 concurrent creates for the same slug
+    // 日本語: 同じ slug に対して 3 つの作成を同時に発行する
     const results = await Promise.all([
       service.createUserWorktree('race-slug', 'main'),
       service.createUserWorktree('race-slug', 'main'),
@@ -439,10 +514,12 @@ describe('GitWorktreeService custom worktree.root integration', () => {
     const winners = results.filter((r) => r.success);
     expect(winners.length).toBe(1);
     // Winner's checkout must exist
+    // 日本語: 勝者のチェックアウトは存在しなければならない
     await expect(
       fs.access(path.join(repo, '.worktrees', 'race-slug')),
     ).resolves.toBeUndefined();
     // Winner's exclude rule must survive
+    // 日本語: 勝者の exclude ルールは残っていなければならない
     const exclude = await fs.readFile(
       path.join(repo, '.git', 'info', 'exclude'),
       'utf8',
@@ -450,10 +527,17 @@ describe('GitWorktreeService custom worktree.root integration', () => {
     expect(exclude).toContain('/.worktrees/race-slug/');
   });
 
+  // 【補足】resolveBoundWorkspaceRoot() は、ある作業ディレクトリが「どのワークスペースルートに属するか」を決める。
+  // root 名と同じ `worktrees/` 配下にあっても、サブモジュール（.git ファイルが .git/modules/… を指す）は
+  // リンク worktree ではないので、親リポジトリではなく自分自身をルートとすることを確認する。
+  // 動的 import（await import(...)）でこのテストでのみモジュールを読み込んでいる。
   it('submodule under custom root binds to itself, not the parent (R4-9)', async () => {
     const { repo } = await initRepo();
     // Simulate a submodule at <repo>/worktrees/sub: a directory with a .git
     // FILE pointing to .git/modules/… (not .git/worktrees/…).
+    // 日本語
+    // <repo>/worktrees/sub にサブモジュールを模擬する: .git/worktrees/… ではなく .git/modules/… を指す
+    // .git ファイルを持つディレクトリ。
     const subDir = path.join(repo, 'worktrees', 'sub');
     await fs.mkdir(subDir, { recursive: true });
     const modulesDir = path.join(repo, '.git', 'modules', 'worktrees', 'sub');
@@ -469,6 +553,9 @@ describe('GitWorktreeService custom worktree.root integration', () => {
     const bound = resolveBoundWorkspaceRoot(subDir, 'worktrees');
     // The submodule's .git file points to .git/modules/…, not .git/worktrees/…
     // so isLinkedWorktreeOfBase returns false and the bound root stays subDir.
+    // 日本語
+    // サブモジュールの .git ファイルは .git/worktrees/… ではなく .git/modules/… を指すので、
+    // isLinkedWorktreeOfBase は false を返し、束縛されるルートは subDir のままになる。
     expect(bound).toBe(await fs.realpath(subDir));
   });
 });

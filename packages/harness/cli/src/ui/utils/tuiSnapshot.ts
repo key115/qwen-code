@@ -15,6 +15,19 @@ import type {
   IndividualToolCallDisplay,
 } from '../types.js';
 
+// 【補足】このファイルの役割: TUI の内部状態（UIState）を、人や AI が読めるプレーンテキストの
+// 「スナップショット」に書き出す。画面の見た目そのものではなく、端末サイズ・モデル名・
+// 権限モード・開いているダイアログ・キュー・直近の履歴などの構造化された状態を列挙する
+// （出力中の snapshot_scope フィールドがその旨を明記している）。
+// 不具合報告やデバッグ時の状態確認用と思われる【推測】。現時点でこのパッケージ内の
+// 呼び出し元は tuiSnapshot.test.ts のみ。
+// 出力例:
+//   TUI Text Snapshot
+//   Capture
+//   -------
+//   terminal: 120x40
+//   streaming_state: idle  ...
+// 以下の定数は出力が巨大化しないための上限（全体 512KB、履歴 30 件、テキスト 1 件 1200 文字など）。
 const MAX_SNAPSHOT_CHARS = 512 * 1024;
 const MAX_HISTORY_ITEMS = 30;
 const MAX_PENDING_ITEMS = 20;
@@ -35,6 +48,14 @@ export interface BuildTuiTextSnapshotParams {
   now?: Date;
 }
 
+// 【補足】スナップショット本体を組み立てる。セクションは次の順:
+// 1. Capture: 取得時刻、端末サイズ、モデル、権限モード、ストリーミング状態、ダイアログなど
+// 2. Layout: 表示領域の幅・高さなどレイアウト計算の結果
+// 3. Queues: 送信待ちメッセージやモデル待ち行列（レート制限時の待機など）の状態
+// 4. Recent History / Pending Display Items / Pending Assistant Items: 確定済み履歴と、
+//    ストリーミング中でまだ確定していない表示項目
+// 引数は分割代入で受け取り、now = new Date() のように既定値を指定できる（テストで時刻固定に使う）。
+// モデル表示名の取得だけが非同期のため、関数全体が async になっている。
 export async function buildTuiTextSnapshot({
   config,
   uiState,
@@ -171,6 +192,7 @@ function addField(
   lines.push(`${key}: ${formatValue(value)}`);
 }
 
+// 【補足】undefined / null / 空文字はすべて '(none)' と表示し、値が無いことを明示する。
 function formatValue(
   value: string | number | boolean | null | undefined,
 ): string {
@@ -188,6 +210,8 @@ function formatBooleanOrUnknown(value: boolean | undefined): string {
   return value === undefined ? 'unknown' : formatBoolean(value);
 }
 
+// 【補足】モデル ID（例: qwen3-coder-plus）から、モデルプロバイダー管理（ModelProviderManager）に
+// 登録された表示名を引く。未登録なら getDisplayString() が ID 自体を表示名として返す想定。
 async function getModelDisplayName(
   config: Config,
   model: string | undefined,
@@ -203,6 +227,8 @@ function formatList(values: string[]): string {
   return values.length > 0 ? values.join(', ') : '(none)';
 }
 
+// 【補足】[名前, 開いているか] の組を並べ、開いているダイアログ名だけを返す。
+// `([, active])` は配列の分割代入で 1 番目の要素を読み飛ばす書き方。
 function getActiveDialogs(uiState: UIState): string[] {
   const entries: Array<[string, boolean]> = [
     ['theme', uiState.isThemeDialogOpen],
@@ -253,6 +279,9 @@ function appendHistorySection(
   lines.push('');
 }
 
+// 【補足】確定済みの履歴項目は id を持つので `#id`、ストリーミング中の未確定項目は
+// id が無いので `pending-N` と表示する。`'id' in item` は TypeScript の型ガードにもなり、
+// HistoryItem（id あり）か HistoryItemWithoutId かを絞り込む。
 function formatHistoryItem(
   item: HistoryItem | HistoryItemWithoutId,
   index: number,
@@ -262,6 +291,8 @@ function formatHistoryItem(
   return `[${id}] ${formatHistoryItemType(item.type)}\n${indent(summary)}`;
 }
 
+// 【補足】'gemini' / 'gemini_content' は元プロジェクト（Gemini CLI）由来の名前で、
+// 実際には使用中のモデル（Qwen など）の応答を表すため、'assistant' と表示する。
 function formatHistoryItemType(type: HistoryItemWithoutId['type']): string {
   switch (type) {
     case 'gemini':
@@ -272,6 +303,10 @@ function formatHistoryItemType(type: HistoryItemWithoutId['type']): string {
   }
 }
 
+// 【補足】履歴項目の種類（type）ごとに要約文字列を作る。type による判別共用体
+// （discriminated union）なので、各 case 内では item がその型に絞り込まれ、固有のプロパティを読める。
+// default の `const unexpectedItem: never = item;` は網羅性チェック: 新しい type を追加して
+// case を書き忘れるとコンパイルエラーになる（Java の sealed + switch パターンの網羅チェックに近い）。
 function summarizeHistoryItem(
   item: HistoryItem | HistoryItemWithoutId,
 ): string {
@@ -369,6 +404,9 @@ function truncateText(text: string, maxChars = MAX_TEXT_CHARS): string {
   return `${text.slice(0, maxChars)}\n... [truncated ${text.length - maxChars} chars]`;
 }
 
+// 【補足】任意の値を JSON 文字列にしてプレビューする。JSON.stringify は関数を落とし、
+// bigint では例外を投げるため、置換関数（replacer）で文字列に置き換えている。
+// 循環参照などで失敗しても catch で String(value) に退避し、スナップショット生成を止めない。
 function stringifyPreview(value: unknown): string {
   try {
     const text = JSON.stringify(

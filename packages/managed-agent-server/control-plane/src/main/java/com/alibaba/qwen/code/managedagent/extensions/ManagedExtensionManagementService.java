@@ -30,6 +30,14 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.function.Supplier;
 
+// 【補足】このファイルの役割: 実行中セッションに適用する拡張パッケージ（extension package: スキル・コマンド・
+// MCP サーバー・フックなどをまとめた配布単位）の構成を、照会・変更（apply）・再開（resume）するサービス。
+// 呼び出し元: server/.../api/ManagedExtensionManagementController。
+// 実際のインストールはハーネスが行い（harness.applyExtensions() など）、その経過は「設定インストール記録」
+// （config install record）として保存される。記録は previousRecordRef で前の記録を指す連結リストになっており、
+// 本サービスはそれをたどって現在の状態や過去の操作を探す。
+// 記録の phase（段階）の例: preparing → committed → active（有効化済み）、失敗時は recovery_required など。
+// パッケージ自体の認可・公開可否は ManagedExtensionPackageService に委譲する。
 @Service
 public class ManagedExtensionManagementService {
     private final SessionPolicyStore store;
@@ -50,6 +58,11 @@ public class ManagedExtensionManagementService {
         this.harness = harness;
     }
 
+    // 【補足】拡張構成のスナップショットを返す。operationId を指定すると、その操作時点の記録を返す。
+    //   1. ワークスペース未割り当てなら空の結果（operationId 指定時は 404）
+    //   2. 最新の設定記録がパッケージ形式でなければ（拡張機能を一度も使っていない等）空の結果
+    //   3. operationId 指定時は、最大 4096 件まで previousRecordRef をたどって該当記録を探す
+    //   4. snapshot() で整形し、withSelfService() でセルフサービス可否の情報を付ける
     public JsonNode query(String tenant, String actor, String sessionId, String operationId) {
         SessionRecord session = sessions.requireReadableSession(tenant, actor, sessionId);
         if (session.workspace() == null) {
@@ -85,11 +98,16 @@ public class ManagedExtensionManagementService {
         return withSelfService(snapshot(tenant, sessionId, selected, supported), tenant, actor, session, supported);
     }
 
+    // 【補足】冪等性キー（idempotency key）から操作 ID を算出して照会する。submit() のレスポンスを
+    // 取りこぼしたクライアントが、同じキーで結果を確認するための API。
     public JsonNode lookup(String tenant, String actor, String sessionId, String key) {
         ManagedAgentService.validateIdempotencyKey(key);
         return query(tenant, actor, sessionId, applyOperationId(tenant, actor, sessionId, key));
     }
 
+    // 【補足】利用者自身が拡張構成を変更できるか（selfService）を結果に付ける。
+    //   supported: 機能そのものが有効か / canApply: このセッション・この利用者で今すぐ適用できるか
+    //   （ACTIVE 状態で、適用権限と公開権限があること）/ runtimeSkillImportSupported: 実行時スキル取り込みが可能か
     private JsonNode withSelfService(ObjectNode result, String tenant, String actor, SessionRecord session, boolean supported) {
         boolean enabled = supported && packages.selfServiceSupported();
         result.putObject("selfService").put("supported", enabled).put("canApply", enabled && store.canApplyExtensions(session)
@@ -98,11 +116,21 @@ public class ManagedExtensionManagementService {
         return result;
     }
 
+    // 【補足】テナント・操作者・セッション・冪等性キーを NUL 文字（\0）区切りで連結し、名前ベース UUID を作る。
+    // 区切り文字を入れることで、"ab"+"c" と "a"+"bc" のような連結の曖昧さによる衝突を防いでいる。
     private static String applyOperationId(String tenant, String actor, String sessionId, String key) {
         return UUID.nameUUIDFromBytes(("managed-extension-apply\0" + tenant + "\0" + actor + "\0" + sessionId + "\0" + key)
                 .getBytes(StandardCharsets.UTF_8)).toString();
     }
 
+    // 【補足】拡張構成の変更（apply）を投入する。手順:
+    //   1. コマンドは {extensions, expectedConfigRevision} のちょうど 2 項目で、リビジョンが妥当な範囲か検証
+    //   2. extensions（ピン一覧）の形式を検証
+    //   3. 決定的な operationId を算出し、ストアで変更権限を確認（この時点ではまだ書き込み前のチェック）
+    //   4. 過去の記録をさかのぼり、同じ operationId の記録があれば再送とみなす。
+    //      内容が同じなら既存結果を返し、異なれば 409 idempotency_conflict
+    //   5. 新規なら、権限を改めて確認（第 5 引数 true）、実行権限・ハーネス対応・各パッケージの利用認可を確認
+    //   6. harness.applyExtensions() を invoke() 経由で呼ぶ
     public JsonNode submit(String tenant, String actor, String sessionId, String key, JsonNode command) {
         ManagedAgentService.validateIdempotencyKey(key);
         if (command == null || !command.isObject() || command.size() != 2 || !command.has("extensions")
@@ -148,6 +176,8 @@ public class ManagedExtensionManagementService {
         return invoke(() -> harness.applyExtensions(tenant, sessionId, request), sessionId, operationId);
     }
 
+    // 【補足】今回のリクエストと保存済みコマンドを JSON 木として比較する（キー順や数値表現の差を吸収するため
+    // 一度バイト列にして読み直している）。
     private boolean sameCommand(Map<String, Object> request, JsonNode saved) {
         try {
             return json.readTree(json.writeValueAsBytes(request)).equals(saved);
@@ -156,6 +186,8 @@ public class ManagedExtensionManagementService {
         }
     }
 
+    // 【補足】途中で止まった拡張操作を再開する。最新記録がその operationId のものでなければ 404。
+    // recoverPrevious=true なら、新しい構成の適用ではなく前の構成への復旧を依頼する【推測】。
     public JsonNode resume(String tenant, String actor, String sessionId, String operationId, boolean recoverPrevious) {
         if (!ManagedConfigInstall.uuid(operationId)) {
             throw invalid();
@@ -172,6 +204,12 @@ public class ManagedExtensionManagementService {
         return invoke(() -> harness.continueExtensionOperation(tenant, sessionId, operationId, recoverPrevious), sessionId, operationId);
     }
 
+    // 【補足】設定インストール記録を API 応答に整形する。
+    //   - revision: 確定済み段階なら新しい configRevision、未確定なら変更前のリビジョン
+    //   - requestedExtensions: 要求されたピン一覧（復旧モードの準備中は復元先のバンドル）
+    //   - extensions: 記録をさかのぼって最初に見つかった active なバンドルのピン一覧（現在実際に有効なもの）
+    //   - degradedComponents: 一部の機能（mcp / hooks）が劣化状態のパッケージ
+    //   - operation: この記録の操作 ID・状態・モード・エラー
     private ObjectNode snapshot(String tenant, String sessionId, JsonNode body, boolean supported) {
         String phase = body.path("phase").asText();
         boolean committed = Set.of("committed", "active", "recovery_required").contains(phase);
@@ -232,6 +270,8 @@ public class ManagedExtensionManagementService {
         return pins;
     }
 
+    // 【補足】パッケージごとの劣化コンポーネント一覧を {拡張ID: ["mcp","hooks"]} 形式で返す。
+    // 値は最大 2 件・重複なし・既知の値のみで、違反すれば記録破損（409）とみなす。出力順は mcp, hooks に固定。
     private ObjectNode degradedComponents(JsonNode bundle) {
         ObjectNode degraded = json.createObjectNode();
         for (JsonNode entry : bundle.get("packages")) {
@@ -262,6 +302,7 @@ public class ManagedExtensionManagementService {
         return degraded;
     }
 
+    // 【補足】コミット済みの記録リソースを読み JSON として解析する。解析できなければ記録破損（409）。
     private JsonNode read(String tenant, String sessionId, JsonNode ref) {
         var resource = records.readCommittedResource(tenant, sessionId, ref);
         JsonNode value = ManagedExtensionRecordStore.parse(new String(resource.bytes(), StandardCharsets.UTF_8));
@@ -278,6 +319,9 @@ public class ManagedExtensionManagementService {
         return result;
     }
 
+    // 【補足】ハーネス呼び出しの共通ラッパー。応答の sessionId / operationId が要求と一致するか確認し、
+    // ハーネスの 4xx 拒否は安全な形式のエラーコードならそのまま伝え、それ以外の失敗は 503
+    // （session_config_outcome_unknown: 結果不明なので照会か再開をしてほしい）に変換する。
     private JsonNode invoke(Supplier<Map<String, Object>> request, String sessionId, String operationId) {
         try {
             JsonNode result = json.valueToTree(request.get());
@@ -297,6 +341,7 @@ public class ManagedExtensionManagementService {
         }
     }
 
+    // 【補足】このサービスで使うエラー応答の生成関数（ステータス・コード・メッセージを固定）。
     private static ManagedAgentException invalid() { return new ManagedAgentException(400, "invalid_request", "Invalid extension configuration."); }
     private static ManagedAgentException missing() { return new ManagedAgentException(404, "extension_operation_not_found", "The extension operation was not found."); }
     private static ManagedAgentException corrupt() { return new ManagedAgentException(409, "session_config_corrupt", "The saved configuration cannot be verified."); }

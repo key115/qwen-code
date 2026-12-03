@@ -16,16 +16,33 @@ import {
   Storage,
 } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: Worker（Node の worker_threads のスレッド、または SDK デーモンの子プロセス）として
+// CLI を動かすときの「作業ディレクトリ（cwd）互換処理（shim）」を提供する。
+// - worker_threads では process.chdir() が使えない（Node の制約で例外になる）ため、process.cwd/chdir を
+//   差し替えて、Worker ごとの「論理 cwd」を JavaScript 側の変数で保持する。
+// - 同時に Core 側の cwd 状態（setCwd / setOriginalCwd / setShellCwd）と環境変数 PWD も同期する。
+// - 旧バージョンで実パス（realpath）側に保存されたトランスクリプト（会話履歴）を論理 cwd 側へ移す処理も行う。
+// 主な呼び出し元: src/worker/workerRuntime.ts の run()（installWorkerCwdShim を起動直後に呼ぶ）。
+
+// 【補足】Worker の cwd を環境変数で渡すときの変数名。workerData にも引数にも cwd が無い場合に参照される。
 export const ENV_WORKER_CWD = 'WORKER_CWD';
 
 /**
  * workerData 中携带启动信息的命名空间键；宿主入口负责把各自的 workerData
  * 翻译成这个形状。
+ *
+ * 日本語
+ * workerData の中で起動情報を入れておく名前空間のキー。各ホスト（宿主）側のエントリーポイントが、
+ * 自分の workerData をこの形（例: `{ workerRuntime: { cwd } }`）に変換して渡す責任を持つ。
  */
 export const WORKER_DATA_KEY = 'workerRuntime';
 
+// 【補足】Record<string, unknown> は Java の Map<String, Object> に近い「任意のキーを持つオブジェクト」の型。
 type UnknownRecord = Record<string, unknown>;
 
+// 【補足】installWorkerCwdShim / resolveWorkerRuntimeCwd の引数。
+// cwd: 明示指定（最優先）、workerData: Worker 起動時に親から渡されたデータ、env/processRef: テストで差し替えるための注入口、
+// configHomeDir: トランスクリプト保存先（通常は ~/.qwen）を差し替えるための指定。
 export interface WorkerCwdShimOptions {
   cwd?: string;
   workerData?: unknown;
@@ -34,6 +51,7 @@ export interface WorkerCwdShimOptions {
   configHomeDir?: string;
 }
 
+// 【補足】installWorkerCwdShim の戻り値。restore() で process.cwd/chdir・PWD・Core の cwd 状態を元に戻せる（主にテスト用）。
 export interface InstalledWorkerCwdShim {
   initialCwd: string;
   getCwd: () => string;
@@ -46,6 +64,8 @@ interface WorkerTranscriptProjectBridgeResult {
   copied: boolean;
 }
 
+// 【補足】`value is UnknownRecord` は TypeScript の型ガード（type guard）。true を返した分岐では
+// value が UnknownRecord 型として扱われる（Java の instanceof 後のキャストを関数化したようなもの）。
 function isRecord(value: unknown): value is UnknownRecord {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -62,6 +82,12 @@ function getWorkerDataCwd(workerData: unknown): string | undefined {
   return typeof cwd === 'string' && cwd.length > 0 ? cwd : undefined;
 }
 
+// 【補足】Worker の初期 cwd を決める。優先順位は次のとおり（`??` は左辺が null/undefined のときだけ右辺を使う演算子）:
+//   1. options.cwd（明示指定）
+//   2. workerData.workerRuntime.cwd（親スレッド/ホストから渡された値）
+//   3. 環境変数 WORKER_CWD
+//   4. 現在の process.cwd()
+// 最後に path.resolve で絶対パスにする。
 export function resolveWorkerRuntimeCwd(
   options: WorkerCwdShimOptions = {},
 ): string {
@@ -76,6 +102,9 @@ export function resolveWorkerRuntimeCwd(
   return path.resolve(cwd);
 }
 
+// 【補足】指定パスが実在するディレクトリか確認し、絶対パス（Unicode NFC 正規化済み）を返す。
+// 本物の process.chdir() と同様に、存在しなければ statSync が ENOENT を、ファイルなら ENOTDIR を投げる。
+// realpath（シンボリックリンク解決）はあえて行わない点が重要（下の英語コメント参照）。
 function resolveExistingDirectory(cwd: string): string {
   const resolved = path.resolve(cwd);
   const stat = fs.statSync(resolved);
@@ -89,6 +118,7 @@ function resolveExistingDirectory(cwd: string): string {
   return resolved.normalize('NFC');
 }
 
+// 【補足】2 つのパスが同じ場所を指すか比較する。Windows はファイルシステムが大文字小文字を区別しないため小文字化して比べる。
 function isSamePathIdentity(left: string, right: string): boolean {
   const normalizedLeft = path.resolve(left).normalize('NFC');
   const normalizedRight = path.resolve(right).normalize('NFC');
@@ -98,6 +128,8 @@ function isSamePathIdentity(left: string, right: string): boolean {
   return normalizedLeft === normalizedRight;
 }
 
+// 【補足】プロジェクトごとのトランスクリプト保存ディレクトリ `<configHome>/projects/<sanitize したプロジェクトパス>` を返す。
+// パスが少しでも違えば別ディレクトリになるため、論理パスと実パスで保存先が分かれてしまう原因になる。
 function getTranscriptProjectDir(
   projectRoot: string,
   configHomeDir: string,
@@ -105,6 +137,12 @@ function getTranscriptProjectDir(
   return path.join(configHomeDir, 'projects', sanitizePath(projectRoot));
 }
 
+// 【補足】source を target へ再帰的にコピーするが、target 側に既に存在するものは上書きしない（不足分だけ補う）。
+// 戻り値は「1 つでもコピーしたか」。処理の流れ:
+//   1. ディレクトリなら: target が同名の非ディレクトリなら諦め、そうでなければ作成して中身を再帰コピー。
+//   2. ファイル/リンクで target が既に存在すれば何もしない。
+//   3. シンボリックリンクはリンク先を辿らずリンクとして複製、通常ファイルは COPYFILE_EXCL（既存なら失敗）でコピー。
+// lstatSync は stat と違いシンボリックリンク自体の情報を返す。
 function copyMissingPath(source: string, target: string): boolean {
   const stat = fs.lstatSync(source);
   if (stat.isDirectory()) {
@@ -141,6 +179,10 @@ function printWorkerRuntimeLog(message: string): void {
   runLogger.log(`[worker-runtime] ${message}`);
 }
 
+// 【補足】論理 cwd（例: シンボリックリンク経由の /tmp/link）と実パス（/private/tmp/real など）が異なる場合に、
+// 実パス側のトランスクリプト保存ディレクトリから論理パス側へ不足ファイルをコピーする移行処理。
+// 戻り値: 両パスが同じ・realpath 解決失敗のときは null、それ以外は両ディレクトリとコピー有無。
+// コピー失敗は例外にせずログのみ（起動を止めないため）。
 function bridgeWorkerTranscriptProject(
   logicalCwd: string,
   configHomeDir = Storage.getGlobalConfigDir(),
@@ -209,6 +251,9 @@ function bridgeWorkerTranscriptProject(
   };
 }
 
+// 【補足】process.cwd / process.chdir を差し替えるヘルパー。上 2 つはオーバーロード宣言（Java のオーバーロードと違い、
+// 実装は最後の 1 つだけで、型チェック用のシグネチャを複数並べる TypeScript の書き方）。
+// 単純な代入ではなく Object.defineProperty を使い、configurable/writable を true にして後で restore() で戻せるようにしている。
 function defineProcessMethod(
   processRef: NodeJS.Process,
   name: 'cwd' | 'chdir',
@@ -233,6 +278,13 @@ function defineProcessMethod(
   });
 }
 
+// 【補足】Worker 用 cwd 互換処理を組み込むメイン関数。手順:
+//   1. 元の process.cwd/chdir の定義・PWD・現在の cwd を退避（restore 用）。
+//   2. 初期 cwd を決定・検証し、旧データの移行（bridgeWorkerTranscriptProject）を行う。
+//   3. syncLogicalCwd で Core の cwd 状態と PWD を同期。
+//   4. process.cwd() は論理 cwd を返し、process.chdir() は論理 cwd を更新するだけ（OS の cwd は変えない）ように差し替える。
+// これにより、Core やツールが process.cwd() を呼ぶと Worker ごとのプロジェクトディレクトリが返る。
+// workerRuntime.ts の run() から、Core のモジュールが cwd を読み取る前に呼ばれる必要がある。
 export function installWorkerCwdShim(
   options: WorkerCwdShimOptions = {},
 ): InstalledWorkerCwdShim {

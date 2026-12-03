@@ -12,6 +12,12 @@ import {
   type LoadableSettingScope,
 } from '../config/settings.js';
 
+// 【補足】このファイルの役割: スキルやサブエージェントなどの「機能」を、設定ファイル（User/Project スコープ）上で
+// 有効化・無効化する汎用ロジック。どの設定キーをどう書き換えるかは FeatureToggleStrategy として
+// 呼び出し側が渡す（skillSettings.ts、agentSettings.ts）。ここでは「どのスコープを書き換えるか」
+// 「既に目的の状態か（no-op）」「書き込み失敗（error）」の判定と結果オブジェクトの組み立てを担う。
+
+// 【補足】変更対象になったスコープと、その settings.json のパス（結果メッセージの表示に使う）。
 export interface ModifiedScope {
   scope: SettingScope;
   path: string;
@@ -94,6 +100,13 @@ export interface FeatureToggleStrategy {
  */
 // 機能を有効にする。スコープを指定した場合はそこだけに書き込み、
 // 省略時は書き込めるすべてのスコープで有効にする。
+// 【補足】処理の流れ:
+//  1. 対象スコープを決める（指定があればそれだけ、無ければ Project と User の両方）。
+//  2. 各スコープについて strategy.needsEnabling() で「有効化が必要」か「既に有効」かに振り分ける。
+//  3. 必要なスコープが 0 件なら 'no-op'。
+//  4. 必要なスコープに順に strategy.enable() で書き込み、1 つでも失敗したらそこで 'error' を返す
+//     （それまでに書き込めたスコープは modifiedScopes に残る）。全部成功なら 'success'。
+// スコープ未指定時に両方を書き換えるのは、どちらか一方で無効になっていると機能が使えないままになるため。
 export function enableFeature(
   settings: CommandSettings,
   featureName: string,
@@ -158,6 +171,8 @@ export function enableFeature(
  * Disables a feature in the specified scope.
  */
 // 指定したスコープで機能を無効にする。
+// 【補足】有効化と違い、書き込むのは指定スコープ 1 つだけ。もう一方のスコープでも既に無効なら
+// alreadyInStateScopes に入れて、結果メッセージで「両方のスコープで無効」と表示できるようにする。
 export function disableFeature(
   settings: CommandSettings,
   featureName: string,

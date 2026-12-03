@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: formatters.ts の表示用フォーマット関数のテスト。
+// 時間（経過時間・待ち時間・何分前・制限解除までの時間）、バイト数、
+// @ファイル参照で展開された内容の除去（stripReferenceContent）を、画面に出す文字列の形で検証する。
+// 時刻に依存するテストは vi.useFakeTimers() / vi.setSystemTime() で「現在時刻」を固定し、実行時刻によらず同じ結果にする。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
   formatDuration,
@@ -16,6 +20,9 @@ import {
 } from './formatters.js';
 
 describe('formatters', () => {
+  // 【補足】利用制限（レート制限・クォータ）が解除されるまでの残り時間を表示する関数。
+  // 書式は 'full'（"1 hour 30 minutes at 1:30 PM"）、'terse'（"1h 30m"）、'column'（時刻 + 括弧内に残り時間）の 3 種類。
+  // 時刻部分は実行環境のタイムゾーンで変わるため、正規表現で形だけを確認する。過去の時刻なら空文字。
   describe('formatResetTime', () => {
     const NOW = new Date('2025-01-01T12:00:00Z');
 
@@ -51,6 +58,7 @@ describe('formatters', () => {
     });
   });
 
+  // 【補足】1024 単位で KB / MB / GB に換算する。GB だけ小数 2 桁で表示する点に注意。
   describe('formatBytes', () => {
     it('should format bytes into KB', () => {
       expect(formatBytes(12345)).toBe('12.1 KB');
@@ -65,6 +73,8 @@ describe('formatters', () => {
     });
   });
 
+  // 【補足】ミリ秒を "500ms" / "12.3s" / "2m 3s" / "1h 2m 3s" のような読みやすい形にする。
+  // 0 の単位は省略し（"1h 5s"）、時間は日に繰り上げず "25h" のように表す。負の値は "0s"。
   describe('formatDuration', () => {
     it('should format milliseconds less than a second', () => {
       expect(formatDuration(500)).toBe('500ms');
@@ -113,6 +123,8 @@ describe('formatters', () => {
     });
   });
 
+  // 【補足】待ち行列（queue）の待ち時間表示用。60 秒までは秒、それを超えると分で表示し、
+  // 第 2 引数で切り上げ（'ceil'）か切り捨て（'floor'）かを選ぶ。例: 90 秒を切り上げると 2min。
   describe('formatQueueDuration', () => {
     it('keeps rounded seconds at the minute boundary', () => {
       expect(formatQueueDuration(59_999, 'ceil')).toBe('60s');
@@ -127,6 +139,9 @@ describe('formatters', () => {
     });
   });
 
+  // 【補足】過去の時刻を「何分前」の形にする（セッション一覧などで使う想定）。1 分未満は "just now"。
+  // 日単位には繰り上げず "48h ago" のように時間で表す。Date・ISO 文字列・数値（ミリ秒）のどれでも受け付け、
+  // 解析できない値は "invalid date" を返す。
   describe('formatTimeAgo', () => {
     const NOW = new Date('2025-01-01T12:00:00Z');
 
@@ -160,12 +175,12 @@ describe('formatters', () => {
     });
 
     it('should handle string dates', () => {
-      const past = '2025-01-01T11:00:00Z'; // 1 hour ago（1 時間前。）
+      const past = '2025-01-01T11:00:00Z'; // 1 hour ago（1 時間前を表す。）
       expect(formatTimeAgo(past)).toBe('1h ago');
     });
 
     it('should handle number timestamps', () => {
-      const past = NOW.getTime() - 10 * 60 * 1000; // 10 minutes ago（10 分前。）
+      const past = NOW.getTime() - 10 * 60 * 1000; // 10 minutes ago（10 分前を表す。）
       expect(formatTimeAgo(past)).toBe('10m ago');
     });
     it('should handle invalid timestamps', () => {
@@ -174,6 +189,10 @@ describe('formatters', () => {
     });
   });
 
+  // 【補足】プロンプト中の @ファイル参照は送信時に「--- Content from referenced files ---」〜「--- End of content ---」の
+  // 区切りで本文が展開される。履歴を画面に再表示するとき（utils/sessionUtils.ts）には、この展開部分を取り除いて
+  // ユーザーが実際に入力した文だけを表示する。
+  // 終わりの区切りがない、順序が逆などの不完全な場合は、誤って本文を消さないよう元の文字列をそのまま返す。
   describe('stripReferenceContent', () => {
     it('should return the original text if no markers are present', () => {
       const text = 'Hello world';

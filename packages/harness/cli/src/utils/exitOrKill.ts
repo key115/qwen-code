@@ -10,8 +10,20 @@ import { dirname } from 'node:path';
 import { isMainThread, threadId } from 'node:worker_threads';
 import { unload as unloadExitHooks } from 'signal-exit';
 
+// 【補足】このファイルの役割: プロセス（またはワーカースレッド）を確実に終了させる最終手段。
+// cleanup.ts から呼ばれる。process.exit() は通常は戻ってこないが、終了リスナー内の例外などで失敗して
+// 例外が飛んでくる場合がある。そのとき:
+//  - メインスレッド: 失敗を診断ログに記録し、自分自身に SIGKILL を送って強制終了する。
+//  - Worker スレッド（node:worker_threads 上で CLI が動く場合）: 同じ PID を共有するホストまで殺さないよう、
+//    SIGKILL は使わず process.exit() を再試行し、それでも失敗したら signal-exit のフックを外して再度終了する。
+// 失敗内容は sessionLogger を使わず、ファイルへ同期追記する（終了処理中でロガーが既に閉じている可能性があるため）。
+
+// 【補足】ログに書く前に機密情報（トークン等）を伏せ字にする関数の型。
 type RedactText = (text: string) => string;
 
+// 【補足】例外オブジェクトから name/code/stack を安全に取り出し、ログ用の項目に変換する。
+// stack は "    at ..." の行（呼び出し位置）だけを抜き出し、最大 2000 文字に制限する。
+// `as const` を付けた配列は各要素がタプル（固定長・固定型）として扱われ、分割代入で型が保たれる。
 function errorDetails(
   error: unknown,
   redact: RedactText,
@@ -60,6 +72,7 @@ function errorDetails(
   return details;
 }
 
+// 【補足】終了失敗を JSON 1 行としてログファイルに同期追記する（attempt は何回目の試行か、action は次に取る手段）。
 function recordExitFailure(
   code: number,
   error: unknown,
@@ -103,6 +116,9 @@ function recordExitFailure(
  */
 // Worker がホストを停止させることなく、現在のランタイムを終了する。
 // メインスレッドの Bun の終了では、TTY が閉じた場合（EIO）の代替手段として SIGKILL を維持する。
+// 【補足】戻り値型 never は「この関数は正常には戻らない」ことを表す（Java には無い型）。
+// 最後の `return undefined as never` は、型の上で辻褄を合わせるためのもので、通常は到達しない。
+// Bun（Node 互換の別ランタイム）では端末が閉じると process.exit() が EIO で失敗することがあり、その対策。
 export function exitOrKill(
   code: number,
   getLogPath: () => string,

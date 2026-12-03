@@ -20,6 +20,16 @@ import org.springframework.stereotype.Component;
 import java.time.Clock;
 import java.util.concurrent.ExecutorService;
 
+// 【補足】このファイルの役割: エージェントが利用者に求めた「アクション」（Action: ツール実行の許可確認や
+// 質問への回答など）に対する利用者の応答を、ハーネス（Hosted Harness: エージェント実行環境）へ確実に届ける
+// 非同期配送の調整役（coordinator）。
+// 流れ:
+//   1. session/ManagedActionService が応答を受け付けて操作（operation）として DB に保存し、dispatch() を呼ぶ
+//   2. dispatch() はバックグラウンドのスレッドで deliver() を 1 回だけ実行する（同じ操作の二重実行を防ぐ）
+//   3. deliver() は操作のリース（lease: 一定時間の排他的な処理権）を取得し、harness.resolveAction() で応答を送る
+//   4. 失敗したら指数バックオフで再試行を予約し、recover()（定期スキャン）が拾い直して再配送する
+// 「投影（projection）」とは、ハーネスが確定した決定を Java 側の DB（Action 行）に反映したもの。
+// ハーネスが 200 を返しても投影への反映は遅れることがあるため、送信成功と投影反映を分けて扱う点が最大の難所。
 @Component
 public class ActionResponseCoordinator {
     private static final Logger LOG = LoggerFactory.getLogger(ActionResponseCoordinator.class);
@@ -32,6 +42,7 @@ public class ActionResponseCoordinator {
     private final LeaseRenewalRunner runner =
             new LeaseRenewalRunner("action-response-renewal");
 
+    // 【補足】runner はリース更新用の専用スレッドを管理する。アプリ終了時（@PreDestroy: Bean 破棄直前に呼ばれる）に止める。
     @PreDestroy
     void stopRenewals() {
         runner.close();
@@ -52,6 +63,8 @@ public class ActionResponseCoordinator {
         this.dispatch = properties.getDispatch();
     }
 
+    // 【補足】応答の配送を非同期に開始する。ハーネスが無効なら何もしない（recover() が後で拾う）。
+    // runner.dispatchOnce() は同じ operation がすでに実行中なら重複して投入しない【推測】。
     public void dispatch(String tenant, String session, String operation) {
         if (!harness.isAvailable()) {
             LOG.debug("Action response delivery paused: Harness is disabled operation={}", operation);
@@ -60,6 +73,10 @@ public class ActionResponseCoordinator {
         runner.dispatchOnce(executor, operation, () -> deliver(tenant, session, operation));
     }
 
+    // 【補足】定期実行（既定 1 秒間隔、設定 qwen.managed-agent.dispatch.scan-delay）の回収処理。
+    //   1. 既に終わった（期限切れ等の）Action に対する応答操作を確定させる（settleEndedResponses）
+    //   2. ハーネスが利用可能なら、配送待ち（再試行時刻を過ぎたものなど）の操作を全部 dispatch() する
+    // サーバー再起動やスレッド異常で取りこぼした配送も、これで最終的に再開される。
     @Scheduled(scheduler = "managedAgentScheduler", fixedDelayString = "${qwen.managed-agent.dispatch.scan-delay:1s}")
     public void recover() {
         actions.settleEndedResponses(clock.millis());
@@ -70,6 +87,14 @@ public class ActionResponseCoordinator {
                 .forEach(op -> dispatch(op.tenantId(), op.sessionId(), op.operationId()));
     }
 
+    // 【補足】1 回分の配送試行。大まかな手順:
+    //   1. claimOperation() で操作のリースを取得（他のサーバーが処理中なら null で終了）
+    //   2. リースが切れないよう、別スレッドで定期的に更新（renewLifecycleOperation）。try-with-resources で
+    //      ブロックを抜けると更新も止まる
+    //   3. Action がすでに確定済み（settled）なら完了扱いにして終了
+    //   4. harness.resolveAction() で応答を送信。400 は確定的な拒否として invalid_action_response で完了
+    //   5. 送信後に投影を確認し、まだ反映されていなければ DecisionNotYetProjected を投げて再試行に回す
+    // 失敗時（catch 節）は、終端扱いにするか再試行を予約するかを下記の英語/日本語コメントの方針で判断する。
     private void deliver(String tenant, String session, String operation) {
         String owner = runner.owner();
         OperationRecord op =
@@ -300,10 +325,15 @@ public class ActionResponseCoordinator {
         return expiresAt > 0 && clock.millis() >= expiresAt;
     }
 
+    // 【補足】応答に対応する Action 行を読む（存在しなければ例外）。
     private Action action(OperationRecord op, Response response) {
         return actions.find(op.tenantId(), op.sessionId(), response.actionId()).orElseThrow();
     }
 
+    // 【補足】Action が requested（回答待ち）以外の状態なら、この応答操作を完了させて true を返す。
+    //   - decided で、決定内容のダイジェストが今回の応答と一致 → 成功（決定レシート ID を記録）
+    //   - それ以外（別の応答で決定済み、期限切れ、キャンセル等）→ Action の終了状態に応じたコードで完了
+    // 最後の引数 true は「ハーネスが確認済み（harness_confirmed）」の意味【推測】。
     private boolean settled(OperationRecord op, Response response) {
         return settled(op, response, action(op, response));
     }

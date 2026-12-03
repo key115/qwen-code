@@ -1,6 +1,16 @@
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
+// 【補足】このファイルの役割: 「Computer Use」向けのアプリ単位の操作ツール群（get_state, click, type_text など
+// 19 個）の定義。lib.rs のマニフェスト（pid/window_id を直接指定する低レベル契約）とは別系統で、
+// LLM が「アプリ名 + 観測結果の短い要素 ID（または画面座標）」で操作できる簡易インターフェースを提供する。
+// - tools(): ツール一覧（名前・TS 側メソッド名・説明・読み取り専用か・入力 JSON Schema）を返す。
+//   crates/cua-driver-core/src/tool.rs がこれを MCP ツールとして登録し、crates/cua-driver-core/src/computer_use.rs が実行する。
+// - manifest(): bin/cua-contract-gen.rs が typescript/computer-use/interface.json に書き出し、TypeScript クライアントが使う。
+// - is_app_call(): ある呼び出しがこのアプリ単位の系統に属するかを判定する（tool.rs のディスパッチで使用）。
+
+// 【補足】ツール 1 件の定義。name は MCP 上のツール名（snake_case）、method は TypeScript 側のメソッド名（camelCase）。
+// &'static str は「プログラム全体の期間有効な文字列リテラルへの参照」（Java の String 定数に近い）。
 #[derive(Clone, Debug, Serialize)]
 pub struct ComputerUseTool {
     pub name: &'static str,
@@ -10,6 +20,14 @@ pub struct ComputerUseTool {
     pub input_schema: Value,
 }
 
+// 【補足】ツール 1 件分の入力スキーマを組み立てるヘルパー。手順:
+//   1. 全ツール共通のプロパティ app（操作対象アプリの指定）と session（セッション名）を用意する
+//      （get_state はアプリ一覧を返すツールなので app を外す）
+//   2. ツール固有の parameters を追加する
+//   3. デスクトップ全体を対象にできるツール（スクリーンショットや入力系）には scope: "desktop" を追加し、
+//      app と scope のどちらか一方を指定する形にする（key_down/key_up は app を受け付けずデスクトップ専用）
+//   4. デスクトップ対応ツールでは required から app を除き（scope で代替できるため）、
+//      additionalProperties: false（未知のキーを拒否）付きの object スキーマにまとめる
 fn tool(
     name: &'static str,
     method: &'static str,
@@ -69,6 +87,12 @@ fn tool(
     }
 }
 
+// 【補足】Computer Use ツールの一覧を作る。共通部品のスキーマを先に組み立てて使い回す:
+// - observation: 観測系ツール（AX ツリー = アクセシビリティ情報のテキスト化）の取得量の上限など。
+//   force_full は「前回との差分ではなく全体を返す」指定。get_app（初回観測）では意味がないので除いた版も作る。
+// - point: 操作位置の指定。element（観測結果の短い要素 ID）か、スクリーンショット上の座標 x/y のどちらか。
+// - click / scroll: point に修飾キー・ボタン・回数、またはスクロール方向・量を加えたもの。
+// json! マクロは JSON リテラルをその場で serde_json::Value として組み立てる。
 pub fn tools() -> Vec<ComputerUseTool> {
     let observation = json!({
         "force_full":{"type":"boolean","default":false},
@@ -94,6 +118,8 @@ pub fn tools() -> Vec<ComputerUseTool> {
     scroll["direction"] = json!({"type":"string","enum":["up","down","left","right"]});
     scroll["amount"] = json!({"type":"integer","minimum":1,"maximum":50,"default":3});
     let text = json!({"text":{"type":"string"}});
+    // 【補足】各ツールの説明文（英語）は LLM がツールの使い分けを判断する材料になるため、
+    // 「操作後に結果を観測してから再試行せよ」「set_value は値全体の置換」などの運用ルールまで書かれている。
     vec![
         tool("get_state", "getState", "List applications and their windows. Use an exact app selector for subsequent calls.", true, json!({}), &[]),
         tool("get_app", "getApp", "Resolve an application and return its full AX state without an image. A stopped, uniquely identified application may be opened for observation; actions never relaunch it.", false, initial_observation, &["app"]),
@@ -117,6 +143,7 @@ pub fn tools() -> Vec<ComputerUseTool> {
     ]
 }
 
+// 【補足】interface.json の最上位構造（version と tools 配列）。
 pub fn manifest() -> Value {
     json!({"version":1,"tools":tools()})
 }
@@ -124,6 +151,10 @@ pub fn manifest() -> Value {
 /// Versioned dispatch acknowledgement for the app surface; no effect is claimed.
 ///
 /// アプリ操作のディスパッチを受け付けたことを示す、バージョン付きの応答。操作の効果は表明しない。
+///
+/// 【補足】ネイティブ側がアプリ操作を「送信した」ことだけを示す応答（computer_use は形式バージョンで常に 1、sent は true）。
+/// 実際に画面が変わったかは保証しないため、呼び出し側（LLM）は操作後に観測し直して結果を確かめる必要がある。
+/// deny_unknown_fields により、想定外のキーが混じった応答は不正として扱われる。
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppActionOutput {
@@ -131,6 +162,7 @@ pub struct AppActionOutput {
     pub sent: bool,
 }
 impl AppActionOutput {
+    // 【補足】形式バージョンが 1 でない、または sent が false の応答は不正な受け付け応答としてエラーにする。
     pub fn validate(&self) -> Result<(), String> {
         if self.computer_use != 1 || !self.sent {
             return Err("invalid Computer Use dispatch acknowledgement".into());
@@ -139,6 +171,11 @@ impl AppActionOutput {
     }
 }
 
+// 【補足】名前と引数から「アプリ単位の Computer Use 系統の呼び出し」かを判定する。
+// - 観測系 5 ツール（get_state など）は名前だけで該当とみなす
+// - それ以外は、引数に app があるか scope == "desktop" であり、かつ名前が tools() のどれかに一致する場合に該当
+// click など同じ名前のツールが低レベル契約（pid/window_id 指定）にも存在するため、引数の形で振り分けている。
+// 呼び出し元: crates/cua-driver-core/src/tool.rs のツール呼び出し処理。
 pub fn is_app_call(name: &str, args: &Value) -> bool {
     matches!(
         name,

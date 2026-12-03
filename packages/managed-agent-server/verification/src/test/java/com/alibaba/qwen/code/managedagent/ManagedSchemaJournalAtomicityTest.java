@@ -1,4 +1,12 @@
 package com.alibaba.qwen.code.managedagent;
+// 【補足】このファイルの役割: Session ジャーナルへのコミット（journal.commit）が原子的（atomic）であること、
+// つまり途中で落ちても「全部書かれる」か「何も書かれない」かのどちらかになることを検証するテスト。
+// - 1 回のコミットは複数テーブルへ書く: ma_resource（本体）→ ma_resource_ref（参照）→ ma_session_record（索引）
+//   → ma_session_journal_tx（トランザクション記録）→ ma_session_head（最新リビジョン）。スケジュールなら ma_schedule も。
+// - FaultJdbc（このファイル末尾）が、指定した SQL の実行直後に SimulatedCrash を投げて「その時点でのクラッシュ」を再現する。
+// - あわせて、ウェイク（wake。監視などの通知で Session を自動で起こす仕組み）用ヒント列と、
+//   自動化スケジュール（schedule）の投影がジャーナルと一緒にコミット／ロールバックされることも確認する。
+// MySQL 版は ManagedSchemaJournalMySqlIT（dataSource() を上書き）。
 
 import com.alibaba.qwen.code.managedagent.contracts.persistence.ManagedSessionStoreModels.CommitResource;
 import com.alibaba.qwen.code.managedagent.persistence.JdbcAutomationLedgerStore;
@@ -33,6 +41,7 @@ class ManagedSchemaJournalAtomicityTest {
     private final String tenant = "atomic-tenant";
     private final String session = "atomic-session";
 
+    // 【補足】DB を差し替えるためのフック（既定はテストごとの H2 インメモリ DB）。
     protected DataSource dataSource() {
         var source = new JdbcDataSource();
         source.setURL(
@@ -42,6 +51,8 @@ class ManagedSchemaJournalAtomicityTest {
         return source;
     }
 
+    // 【補足】スキーマを作成し、故障注入できる FaultJdbc で Session ストアを組み立てて、ジャーナルを開く
+    // （genesis トランザクションが記録され、journal_revision=1 の状態になる）。
     @BeforeEach
     void setup() {
         var source = dataSource();
@@ -55,6 +66,10 @@ class ManagedSchemaJournalAtomicityTest {
         transactions.executeWithoutResult(status -> journal.open());
     }
 
+    // 【補足】5 つの書き込み境界それぞれの直後でクラッシュさせ、毎回次を確認する:
+    // 1. リソース・参照・索引の各テーブルに行が 1 つも残らない。ジャーナルは genesis の 1 件のみ、リビジョンは 1 のまま。
+    // 2. 故障を解除して同じ要求を再コミットすると成功し（リビジョン 2）、さらにもう一度送ると「再生（replayed）」扱いになる。
+    // ＝不完全な書き込みが残らず、再試行で正しく完了できる（完全な接頭部分＝prefix だけが残る）。
     @ParameterizedTest
     @ValueSource(
             strings = {
@@ -132,6 +147,12 @@ class ManagedSchemaJournalAtomicityTest {
                 .isPositive();
     }
 
+    // 【補足】ウェイクのヒント列（is_wake_pending / wake_head_revision / is_wake_scan_pending）の検証。
+    // knownPrefix=true は「どこまで検査済みか（wake_head_revision）が分かっている」状態、false は不明（null）の状態。
+    // 1. 入力（通知）付きの監視レコードをコミットすると、同じトランザクション内でヒントが立つ（pending=true, revision=2 など）。
+    // 2. そのトランザクションが失敗するとヒントも元に戻る（ロールバック）。再コミットすれば立つ。
+    // 3. 後半: 旧来の受付でヒントが更新されていない状態から、無関係な普通のコミットをしても
+    //    wake_head_revision を進めず（1 のまま）、代わりに scan_pending=true で再走査を促す。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void wakeHintCommitsAndRollsBackWithItsAcceptedInput(boolean knownPrefix) throws Exception {
@@ -181,6 +202,7 @@ class ManagedSchemaJournalAtomicityTest {
         assertThat(jdbc.queryForObject("SELECT is_wake_scan_pending FROM ma_session_head", Boolean.class)).isTrue();
     }
 
+    // 【補足】すでにウェイク待ち（is_wake_pending=true）のとき、普通のコミットでその印を消さないことを確認する（通知の取りこぼし防止）。
     @Test
     void anOrdinaryCommitPreservesAnAlreadyPendingWake() throws Exception {
         jdbc.update("UPDATE ma_session_head SET is_wake_pending = TRUE, wake_head_revision = 1");
@@ -193,6 +215,9 @@ class ManagedSchemaJournalAtomicityTest {
         assertThat(jdbc.queryForObject("SELECT is_wake_scan_pending FROM ma_session_head", Boolean.class)).isTrue();
     }
 
+    // 【補足】自動化スケジュール（schedule）レコードのコミット中、ma_schedule への投影はトランザクション内では見えるが、
+    // 例外でロールバックすると投影もリソースも消え、リビジョンは 1 のまま。再コミット後は投影が作られ
+    // （recordRevision=1、armedAt＝次回起動予定時刻が設定される）、同じ要求の再送は再生扱いで投影も変わらない。
     @Test
     void scheduleProjectionRollsBackWithJournalResourcesAndHead() throws Exception {
         ObjectNode schedule = ((ObjectNode) ManagedAutomationRecordContractTest
@@ -231,6 +256,11 @@ class ManagedSchemaJournalAtomicityTest {
         assertThat(automationLedger.findSchedule(tenant, projected.scheduleId()).orElseThrow()).isEqualTo(projected);
     }
 
+    // 【補足】スケジュール定義の更新と、スキャナー（期限の来たスケジュールを拾って実行する処理）の状態の関係:
+    // 1. スキャナーが claim（リース取得・fence 番号発行）して watermark（処理済み位置）を 77 に進める。
+    // 2. 定義を無効化（enabled=false）してコミット → armedAt は 10 のまま（再設定しない）。
+    // 3. 再び有効化 → armedAt が再設定される（10 より後）。リース所有者・期限・fence・watermark はそのまま保たれる。
+    // 定義の更新がスキャナーの実行中の作業を横取り・巻き戻ししないことの確認。
     @Test
     void definitionCommitKeepsScannerOwnershipAndRearmsOnlyWhenEnabled() throws Exception {
         ObjectNode schedule = ((ObjectNode) ManagedAutomationRecordContractTest
@@ -260,6 +290,8 @@ class ManagedSchemaJournalAtomicityTest {
         assertThat(row.watermarkSlot()).isEqualTo(77);
     }
 
+    // 【補足】スケジュール投影の後の各境界でクラッシュさせても、スケジュール・索引・参照が残らず、リビジョンは 1 のまま。
+    // 故障を解除して再コミットすればスケジュールが作られることを確認する。
     @ParameterizedTest
     @ValueSource(strings = {"INSERT INTO ma_schedule ", "INSERT INTO ma_session_journal_tx ",
             "UPDATE ma_session_head SET journal_revision"})
@@ -282,6 +314,8 @@ class ManagedSchemaJournalAtomicityTest {
                 .isPresent();
     }
 
+    // 【補足】契約上の最大サイズ（cron 式 4096 文字、タイムゾーン 194 文字、goal 4096 文字）のスケジュールが
+    // ma_schedule の列に切り詰められずにそのまま保存・取得できることを確認する（列の長さ不足の検出）。
     @Test
     void scheduleProjectionPreservesPrivateDefinitionSizeContract() throws Exception {
         ObjectNode schedule = schedule();
@@ -299,6 +333,8 @@ class ManagedSchemaJournalAtomicityTest {
         assertThat(row.goal()).hasSize(4096);
     }
 
+    // 【補足】以下は補助メソッド: schedule()=共有フィクスチャのスケジュールのテンプレート、prompt()=プロンプト本文のリソース、
+    // commitSchedule()=スケジュールをコミットして完了記録まで行う、hookResource()/hookRef()=リソースとその参照 JSON を作る。
     private ObjectNode schedule() throws Exception {
         return ((ObjectNode) ManagedAutomationRecordContractTest.fixtures()
                 .get("templates").get("schedule")).deepCopy()
@@ -328,8 +364,11 @@ class ManagedSchemaJournalAtomicityTest {
                 .put("byteLength", resource.byteLength()).put("digest", resource.digest());
     }
 
+    // 【補足】故障注入で投げる専用の例外。他の例外と区別して「意図したクラッシュ」であることを確認するため。
     private static final class SimulatedCrash extends RuntimeException {}
 
+    // 【補足】update() を上書きした JdbcTemplate。SQL を実行した後、その SQL（空白を正規化）が boundary で始まっていれば
+    // injected=true にして SimulatedCrash を投げる。SQL は実行済みなので「書いた直後に落ちた」状態を再現できる。
     private static final class FaultJdbc extends ManagedSchemaJdbcTemplate {
         private String boundary;
         private boolean injected;

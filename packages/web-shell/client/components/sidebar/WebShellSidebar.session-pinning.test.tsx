@@ -1285,6 +1285,9 @@ describe('WebShellSidebar pinned group members (issue #10391)', () => {
     colorOptions: ['red', 'orange', 'yellow', 'green', 'blue', 'purple'],
   };
 
+  // 【補足】報告された症状そのものの再現: Design グループの唯一のメンバーをピン留めしても、
+  // グループ欄は「· 1」でメンバーを表示し、Pinned セクションにも残り、Ungrouped（未分類）には落ちないこと。
+  // 最後に listSessionGroups を既定値へ戻し、後続テストへ影響させない。
   it('keeps pinned sessions inside their group section instead of rendering the group empty', async () => {
     workspaceActions.listSessionGroups.mockResolvedValue({
       groups: [
@@ -1321,13 +1324,16 @@ describe('WebShellSidebar pinned group members (issue #10391)', () => {
     );
     expect(group).not.toBeNull();
     // Reported symptom: every member pinned -> group rendered `· 0`.
+    // 報告された症状: メンバー全員をピン留めすると、グループが `· 0` と表示された。
     expect(group?.textContent).toContain('· 1');
     expect(group?.textContent).toContain('Pinned member');
 
     // The pinned row also stays in the dedicated Pinned section.
+    // ピン留め行は専用の Pinned セクションにも残る。
     expect(pinnedListTitles()).toContain('Pinned member');
 
     // ...and it does not fall into Ungrouped.
+    // …そして Ungrouped（未分類）には落ちない。
     const ungrouped = container.querySelector<HTMLElement>(
       'section[aria-label="Ungrouped"]',
     );
@@ -1337,6 +1343,7 @@ describe('WebShellSidebar pinned group members (issue #10391)', () => {
     workspaceActions.listSessionGroups.mockResolvedValue(defaultGroupsCatalog);
   });
 
+  // 【補足】「Design」グループ（青）が 1 つあるグループ一覧をデーモンが返すように設定するヘルパー。
   function mockDesignGroupCatalog(): void {
     workspaceActions.listSessionGroups.mockResolvedValue({
       groups: [
@@ -1353,6 +1360,9 @@ describe('WebShellSidebar pinned group members (issue #10391)', () => {
     });
   }
 
+  // 【補足】セッション検索ダイアログでピン留めメンバーが見つかり（Plain session は絞り込まれて出ない）、
+  // その検索操作がサイドバー本体のグループ表示（Design · 1）に影響しないこと。
+  // '\u00b7' は中黒「·」の Unicode エスケープ。
   it('finds pinned members in the dialog without changing sidebar groups', async () => {
     mockDesignGroupCatalog();
     const member = makeSession('pinned-member', {
@@ -1411,6 +1421,9 @@ describe('WebShellSidebar pinned group members (issue #10391)', () => {
     workspaceActions.listSessionGroups.mockResolvedValue(defaultGroupsCatalog);
   });
 
+  // 【補足】2 か所に描画されるピン留めメンバーをグループ側の行でダブルクリック（名前変更開始）しても、
+  // 名前変更の入力欄は 1 つだけマウントされること。2 つあると片方の autofocus でもう片方が blur し、
+  // その blur ハンドラが名前変更をキャンセルしてしまう（WebShellSidebar.tsx 内のコメント参照）。
   it('mounts a single rename form for a pinned member rendered in two rows', async () => {
     mockDesignGroupCatalog();
     const member = makeSession('pinned-member', {
@@ -1430,6 +1443,8 @@ describe('WebShellSidebar pinned group members (issue #10391)', () => {
 
     // The member renders twice: in the Pinned section and in its group
     // section. Starting a rename from the group row must mount one form.
+    // メンバーは Pinned セクションとグループ欄の 2 か所に描画される。グループ側の行から名前変更を
+    // 始めても、マウントされるフォームは 1 つでなければならない。
     const group = container.querySelector<HTMLElement>(
       'section[aria-label="Design"]',
     );
@@ -1451,6 +1466,8 @@ describe('WebShellSidebar pinned group members (issue #10391)', () => {
     workspaceActions.listSessionGroups.mockResolvedValue(defaultGroupsCatalog);
   });
 
+  // 【補足】ピン留め・非ピン留めが混在するグループでは、グループ欄内で各メンバーがちょうど 1 回ずつ
+  // 描画され（all ページと pinned ページの両方に同じ行があっても重複しない）、件数は · 2。
   it('renders each member once when a group mixes pinned and unpinned sessions', async () => {
     mockDesignGroupCatalog();
     const pinnedMember = makeSession('pinned-member', {
@@ -1482,11 +1499,14 @@ describe('WebShellSidebar pinned group members (issue #10391)', () => {
     expect(titles.filter((title) => title === 'Pinned member')).toHaveLength(1);
     expect(titles.filter((title) => title === 'Active member')).toHaveLength(1);
     // The pinned member still renders in the Pinned section too.
+    // ピン留めメンバーは Pinned セクションにも引き続き描画される。
     expect(pinnedListTitles()).toContain('Pinned member');
 
     workspaceActions.listSessionGroups.mockResolvedValue(defaultGroupsCatalog);
   });
 
+  // 【補足】グループではなく色タグ（color: 'red'）で分類されたセッションでも、ピン留め後に色セクション
+  // 「Red」に残ること（#10391 と同種の別経路）。
   it('keeps a pinned color-tagged session in its color section', async () => {
     mockDesignGroupCatalog();
     const colorMember = makeSession('pinned-color', {
@@ -1510,6 +1530,8 @@ describe('WebShellSidebar pinned group members (issue #10391)', () => {
     // Color sections render only when non-empty: a pinned row that lost the
     // color classification would make an all-pinned color section disappear
     // entirely — the #10391 membership-loss symptom one path over.
+    // 色セクションは空でないときだけ描画される: ピン留め行が色の分類を失うと、全員ピン留めの色セクションが
+    // まるごと消えてしまう — #10391 の「所属が失われる」症状の、すぐ隣の経路での発現。
     const colorSection = container.querySelector<HTMLElement>(
       'section[aria-label="Red"]',
     );
@@ -1517,6 +1539,7 @@ describe('WebShellSidebar pinned group members (issue #10391)', () => {
     expect(colorSection?.textContent).toContain('\u00b7 1');
     expect(colorSection?.textContent).toContain('Pinned color');
     // The row stays in the Pinned section and never spills into Ungrouped.
+    // 行は Pinned セクションに残り、Ungrouped には決してこぼれない。
     expect(pinnedListTitles()).toContain('Pinned color');
     const ungrouped = container.querySelector<HTMLElement>(
       'section[aria-label="Ungrouped"]',
@@ -1527,6 +1550,8 @@ describe('WebShellSidebar pinned group members (issue #10391)', () => {
     workspaceActions.listSessionGroups.mockResolvedValue(defaultGroupsCatalog);
   });
 
+  // 【補足】グループ欄はプレビューとして先頭 5 件だけ表示し、残りは展開ボタンの後ろに隠す。
+  // ピン留めメンバーはカタログ上の位置（ピン留めが先頭に来る）を保ち、プレビュー内に見えていること。
   it('keeps a pinned member visible in its group preview ahead of unpinned members', async () => {
     mockDesignGroupCatalog();
     const pinnedMember = makeSession('pinned-member', {
@@ -1539,6 +1564,9 @@ describe('WebShellSidebar pinned group members (issue #10391)', () => {
     // limit (5), so the pinned row must keep its catalog position (pinned
     // sorts first) instead of being appended after every unpinned member,
     // which would hide it behind the expand button.
+    // ピン留め 1 件 + 非ピン留め 5 件: グループの件数がプレビュー上限（5）を超えるので、ピン留め行は
+    // カタログ上の位置（ピン留めが先頭）を保たなければならない。非ピン留めメンバー全員の後ろに足されると、
+    // 展開ボタンの後ろに隠れてしまう。
     const unpinnedMembers = [1, 2, 3, 4, 5].map((index) =>
       makeSession(`unpinned-${index}`, {
         displayName: `Unpinned ${index}`,
@@ -1568,6 +1596,8 @@ describe('WebShellSidebar pinned group members (issue #10391)', () => {
     workspaceActions.listSessionGroups.mockResolvedValue(defaultGroupsCatalog);
   });
 
+  // 【補足】検索ダイアログで「Active member」を検索すると結果からピン留めメンバーは除かれるが、
+  // サイドバー本体の Design グループには両方（· 2）残ること（ダイアログの絞り込みがサイドバーに漏れない）。
   it('filters dialog results without removing pinned members from sidebar groups', async () => {
     mockDesignGroupCatalog();
     const pinnedMember = makeSession('pinned-member', {
@@ -1629,6 +1659,8 @@ describe('WebShellSidebar pinned group members (issue #10391)', () => {
     workspaceActions.listSessionGroups.mockResolvedValue(defaultGroupsCatalog);
   });
 
+  // 【補足】Pinned セクションを折りたたむと、その行はアンマウントされる。この場合はグループ側の行が
+  // 名前変更フォームのホストになり、ダブルクリックでフォームが 1 つだけ出ること（どちらにも出ない事故の防止）。
   it('mounts a single rename form from the group row when the Pinned section is collapsed', async () => {
     mockDesignGroupCatalog();
     const member = makeSession('pinned-member', {
@@ -1648,6 +1680,8 @@ describe('WebShellSidebar pinned group members (issue #10391)', () => {
 
     // Collapse the Pinned section: its rows unmount, so the duplicate group
     // row becomes the rename host.
+    // Pinned セクションを折りたたむ: その行がアンマウントされるので、重複していたグループ側の行が
+    // 名前変更のホストになる。
     const pinnedToggle = Array.from(
       container.querySelectorAll<HTMLButtonElement>('button[aria-expanded]'),
     ).find((button) => button.textContent?.includes('Pinned'));
@@ -1685,6 +1719,8 @@ describe('WebShellSidebar pinned group members (issue #10391)', () => {
     workspaceActions.listSessionGroups.mockResolvedValue(defaultGroupsCatalog);
   });
 
+  // 【補足】グループも色も無いピン留めセッションは Pinned セクションだけに出し、Ungrouped には入れない
+  // （Ungrouped は Plain session のみ、件数 · 1）。グループ所属を保つ修正の巻き添えで未分類に重複しないこと。
   it('keeps a group-less pinned session out of the Ungrouped section', async () => {
     mockDesignGroupCatalog();
     const pinnedFree = makeSession('pinned-free', {
@@ -1692,6 +1728,7 @@ describe('WebShellSidebar pinned group members (issue #10391)', () => {
       isPinned: true,
       pinnedAt: '2026-01-02T00:00:00.000Z',
       // groupId and color stay null: the row has no color/group bucket.
+      // groupId と color は null のまま: この行には色/グループの分類先が無い。
     });
     active.sessions = [
       pinnedFree,
@@ -1705,9 +1742,11 @@ describe('WebShellSidebar pinned group members (issue #10391)', () => {
     await flushSidebar();
 
     // The pinned row stays in the dedicated Pinned section...
+    // ピン留め行は専用の Pinned セクションに残り…
     expect(pinnedListTitles()).toContain('Pinned free');
 
     // ...and never spills into Ungrouped, which keeps only the plain row.
+    // …Ungrouped には決してこぼれない。Ungrouped には通常行だけが残る。
     const ungrouped = container.querySelector<HTMLElement>(
       'section[aria-label="Ungrouped"]',
     );
@@ -1719,14 +1758,22 @@ describe('WebShellSidebar pinned group members (issue #10391)', () => {
     workspaceActions.listSessionGroups.mockResolvedValue(defaultGroupsCatalog);
   });
 
+  // 【補足】セカンダリワークスペース（/tmp/other）のピン留めメンバー版。サイドバー全体の Pinned セクションと
+  // セカンダリワークスペース自身のグループ欄に 2 回描画され、グループ側でダブルクリックしてもフォームは 1 つ。
+  // セカンダリのデータは useSessionCatalogQueries（pinned ページ）と workspaceByCwd('/tmp/other')
+  // （ワークスペース自身の一覧・グループ）の 2 経路から来るので、それぞれをモックしている。
   it('mounts a single rename form for a secondary-workspace pinned member rendered in two rows', async () => {
     // The sidebar-level Pinned section lifts pinned rows out of every
     // workspace; a secondary workspace's own group section keeps the member
     // too (#10391), so the member renders twice and only one row may host
     // the rename form.
+    // サイドバー単位の Pinned セクションは、すべてのワークスペースからピン留め行を引き上げて表示する。
+    // セカンダリワークスペース自身のグループ欄もメンバーを保持する（#10391）ので、メンバーは 2 回描画され、
+    // 名前変更フォームをホストできるのはそのうち 1 行だけ。
     connection.capabilities = {
       ...organizationCapabilities,
       // Qualified-rest rename for non-current secondary sessions.
+      // 現在のセッションではないセカンダリのセッションを、ワークスペース修飾付き REST で名前変更するため。
       features: [
         ...organizationCapabilities.features,
         'workspace_session_metadata',
@@ -1770,6 +1817,7 @@ describe('WebShellSidebar pinned group members (issue #10391)', () => {
       pinnedAt: '2026-01-02T00:00:00.000Z',
     });
     // The sidebar's secondary pinned page carries the grouped member.
+    // サイドバーが取得するセカンダリの pinned ページに、グループ所属メンバーが含まれる。
     useSessionCatalogQueries.mockImplementation(
       (
         _client: unknown,
@@ -1793,6 +1841,7 @@ describe('WebShellSidebar pinned group members (issue #10391)', () => {
         }),
     );
     // The secondary workspace section loads its own session and group pages.
+    // セカンダリワークスペースのセクションは、自身のセッション一覧とグループ一覧を読み込む。
     workspace.client.workspaceByCwd.mockImplementation((cwd: string) => {
       if (cwd === '/tmp/other') {
         return {
@@ -1826,6 +1875,7 @@ describe('WebShellSidebar pinned group members (issue #10391)', () => {
 
     // The member renders twice: in the Pinned section and in the secondary
     // workspace's group section.
+    // メンバーは Pinned セクションとセカンダリワークスペースのグループ欄の 2 か所に描画される。
     expect(sessionTitleCount('Secondary member')).toBe(2);
     const group = Array.from(
       container.querySelectorAll<HTMLElement>('section[aria-label="Design"]'),
@@ -1846,6 +1896,8 @@ describe('WebShellSidebar pinned group members (issue #10391)', () => {
     ).toBe(1);
   });
 
+  // 【補足】初回読込時の競合（race）: pinned ページがまだ届かない（またはエラーで 30 秒後まで再試行しない）間は、
+  // Pinned セクションにホスト行が無い。その場合はワークスペースのグループ行が自分でフォームをホストすること。
   it('mounts the rename form on the workspace row while the pinned page is absent', async () => {
     // Cold-load race: the secondary workspace's own session page settles
     // before the sidebar's secondary pinned catalog page (or the pinned
@@ -1853,6 +1905,11 @@ describe('WebShellSidebar pinned group members (issue #10391)', () => {
     // the member, so the Pinned section renders no host row for it — the
     // workspace group row must host the rename form itself instead of being
     // suppressed, otherwise double-click rename is a silent no-op.
+    // コールドロード（初回読込）時の競合: セカンダリワークスペース自身のセッションページが、サイドバーの
+    // セカンダリ pinned カタログページより先に確定する（あるいは pinned クエリがエラーになり、30 秒後まで
+    // 再試行しない）。このとき `pinnedSessions` にはメンバーが無いので、Pinned セクションにはホスト行が描画されない —
+    // ワークスペースのグループ行は抑止されず、自分で名前変更フォームをホストしなければならない。
+    // さもないとダブルクリックでの名前変更が何も起きない（黙って無視される）。
     connection.capabilities = {
       ...organizationCapabilities,
       features: [
@@ -1899,12 +1956,15 @@ describe('WebShellSidebar pinned group members (issue #10391)', () => {
     });
     // The secondary pinned catalog page never settles (absent query result),
     // so `pinnedSessions` stays empty and the Pinned section never renders.
+    // セカンダリの pinned カタログページは確定しない（クエリ結果が空オブジェクト）ので、
+    // `pinnedSessions` は空のままで、Pinned セクションは描画されない。
     useSessionCatalogQueries.mockImplementation(
       (_client: unknown, queries: Array<{ workspaceCwd: string }>) =>
         queries.map(() => ({})),
     );
     // The secondary workspace section loads its own session page carrying
     // the pinned member.
+    // セカンダリワークスペースのセクションは、ピン留めメンバーを含む自身のセッションページを読み込む。
     workspace.client.workspaceByCwd.mockImplementation((cwd: string) => {
       if (cwd === '/tmp/other') {
         return {
@@ -1931,8 +1991,10 @@ describe('WebShellSidebar pinned group members (issue #10391)', () => {
     await flushSidebar();
 
     // No host row exists in the Pinned section...
+    // Pinned セクションにはホスト行が無い…
     expect(pinnedListTitles()).not.toContain('Secondary member');
     // ...so the only rendered copy is the workspace group row.
+    // …なので、描画されている唯一のコピーはワークスペースのグループ行。
     expect(sessionTitleCount('Secondary member')).toBe(1);
     const group = container.querySelector<HTMLElement>(
       'section[aria-label="Design"]',
@@ -1954,6 +2016,10 @@ describe('WebShellSidebar pinned group members (issue #10391)', () => {
   });
 });
 
+// 【補足】会話内容検索（デーモンの searchWorkspaceSessions。本文の一致箇所 snippet を返す）で、サイドバーの
+// 一覧に読み込まれていないセッション（ghost = 幽霊ヒット）がヒットした場合の扱いを検証する。
+// ghost は検索ダイアログ内にだけ 1 回表示し、サイドバー本体のグループ/Ungrouped 欄には混ぜず、
+// ダイアログ内では編集操作（ボタンや入力欄）を出さない。
 describe('WebShellSidebar content-search ghosts', () => {
   const defaultGroupsCatalog = {
     groups: [],
@@ -1976,12 +2042,14 @@ describe('WebShellSidebar content-search ghosts', () => {
     });
   }
 
+  // 【補足】この describe 内だけの追加初期化: 内容検索は既定でヒットなし。
   beforeEach(() => {
     workspace.client.searchWorkspaceSessions.mockResolvedValue({
       results: [],
     });
   });
 
+  // 【補足】内容検索の 1 件分（セッション + 一致箇所の抜粋）を作る。表示名は「Ghost <id>」。
   function ghostHit(
     sessionId: string,
     over: Partial<DaemonSessionSummary> = {},
@@ -1998,12 +2066,15 @@ describe('WebShellSidebar content-search ghosts', () => {
     };
   }
 
+  // 【補足】検索ダイアログの結果リスト（listbox）内で、指定の表示名を含む選択肢の数を数える。
   function sessionRowCount(displayName: string): number {
     return Array.from(
       document.querySelectorAll('[role="listbox"] [role="option"]'),
     ).filter((node) => node.textContent?.includes(displayName)).length;
   }
 
+  // 【補足】検索ダイアログを開いて文字列を入力し、検索フックのデバウンス（入力が止まるまで待つ処理、300ms）と
+  // モックしたデーモンの往復を実時間 400ms 待ってから戻る。
   async function typeSearchQuery(text: string): Promise<void> {
     const searchButton = container.querySelector<HTMLButtonElement>(
       'button[aria-label="Search sessions"]',
@@ -2026,12 +2097,15 @@ describe('WebShellSidebar content-search ghosts', () => {
       searchInput!.dispatchEvent(new Event('input', { bubbles: true }));
     });
     // Past the hook's 300ms debounce plus the mocked daemon round-trip.
+    // フックの 300ms デバウンスと、モックしたデーモンへの往復が終わるまで待つ。
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 400));
     });
     await flushSidebar();
   }
 
+  // 【補足】機能を何も広告しない構成で、ピン留めされた ghost が検索ダイアログに抜粋付きで 1 回だけ表示され、
+  // サイドバー本体（container）には現れないこと。
   it('renders a pinned ghost hit with its snippet in the search dialog', async () => {
     connection.capabilities = { qwenCodeVersion: '1.2.3', features: [] };
     workspace.capabilities = connection.capabilities;
@@ -2055,12 +2129,18 @@ describe('WebShellSidebar content-search ghosts', () => {
     expect(container.textContent).not.toContain('Ghost pinned');
   });
 
+  // 【補足】セッション整理（グループ）機能が有効な構成でも、ghost を Ungrouped などのサイドバーの欄に
+  // 注入せず、ダイアログ内にだけ表示すること。
   it('finds a pinned ghost with organization enabled without injecting it into sidebar groups', async () => {
     mockDesignGroupCatalog();
     // The group section must survive the query filter for the sectioned
     // renderer to exist at all (empty sections are hidden while searching),
     // and an ungrouped session must exist at first sync so the Ungrouped
     // section registers as known (mid-session-new sections auto-collapse).
+    // セクション分けの描画処理が存在するには、グループ欄が検索の絞り込みで残らなければならない
+    // （検索中は空のセクションを隠すため）。また、初回同期の時点で未分類のセッションが存在し、
+    // Ungrouped セクションが「既知」として登録されている必要がある（セッションの途中で新しく現れた
+    // セクションは自動で折りたたまれるため）。
     const member = makeSession('design-member', {
       displayName: 'qdrant design member',
       groupId: 'design-group',
@@ -2093,6 +2173,8 @@ describe('WebShellSidebar content-search ghosts', () => {
     workspaceActions.listSessionGroups.mockResolvedValue(defaultGroupsCatalog);
   });
 
+  // 【補足】検索ヒットのセッションがサイドバーの Pinned セクションにもある場合でも、ダイアログ内では 1 回だけ。
+  // その後サイドバーのカタログが更新されて Pinned から消えても、検索結果は重複も消失もしないこと。
   it('renders a pinned content hit exactly once, whoever the Pinned section carries', async () => {
     const ghost = ghostHit('pinned', {
       isPinned: true,
@@ -2103,6 +2185,8 @@ describe('WebShellSidebar content-search ghosts', () => {
     });
     // The pinned page carries the session while the loaded catalog page
     // does not — the Pinned section owns the row (R4-1 passive arm).
+    // pinned ページはセッションを含むが、読込済みのカタログページは含まない —
+    // この行の持ち主は Pinned セクション（レビュー指摘 R4-1 の受動側のケース）。
     pinned.sessions = [ghost.session];
     pinned.data = pinned.sessions;
 
@@ -2116,6 +2200,7 @@ describe('WebShellSidebar content-search ghosts', () => {
     ).toBe(true);
 
     // A sidebar catalog refresh must not duplicate or drop the search hit.
+    // サイドバーのカタログ更新で、検索ヒットが重複したり消えたりしてはならない。
     pinned.sessions = [];
     pinned.data = pinned.sessions;
     renderSidebar();
@@ -2124,12 +2209,17 @@ describe('WebShellSidebar content-search ghosts', () => {
     expect(sessionRowCount('Ghost pinned')).toBe(1);
   });
 
+  // 【補足】ghost の結果行にはボタンや入力欄（名前変更などの編集操作）が無く、クリックしても
+  // 名前変更ダイアログなどは開かない（開くのはセッションそのもの）。現在セッションにして、本来なら
+  // 名前変更が可能な条件にしたうえで編集 UI が出ないことを確かめている。
   it('opens a pinned ghost result without exposing sidebar editing actions', async () => {
     mockDesignGroupCatalog();
     // The group section must survive the query filter for the sectioned
     // renderer to exist at all (empty sections are hidden while searching),
     // and an ungrouped session must exist at first sync so the Ungrouped
     // section registers as known (mid-session-new sections auto-collapse).
+    // （上のテストと同じ前提）検索中は空のセクションを隠すので、グループ欄が絞り込みで残るようにし、
+    // 初回同期時に未分類セッションを置いて Ungrouped を「既知」のセクションとして登録させる。
     const member = makeSession('design-member', {
       displayName: 'qdrant design member',
       groupId: 'design-group',
@@ -2146,6 +2236,8 @@ describe('WebShellSidebar content-search ghosts', () => {
     // Rename for non-current sessions requires workspace metadata
     // capabilities the harness doesn't enable; the current session always
     // renames, mirroring the existing single-rename-form test.
+    // 現在のセッションではないセッションの名前変更には、ハーネスが有効にしていないワークスペースメタデータ機能が
+    // 必要になる。現在のセッションは常に名前変更できるので、既存の「名前変更フォームは 1 つ」テストに倣う。
     connection.sessionId = 'pinned';
 
     renderSidebar();
@@ -2170,7 +2262,11 @@ describe('WebShellSidebar content-search ghosts', () => {
   });
 });
 
+// 【補足】セッション行に紐づく PR（プルリクエスト）のバッジと、行右端のアクションボタン領域の幅
+// （CSS 変数 --session-actions-width）の関係を検証する。ホバーでボタンが出たときにバッジがずれたり、
+// ボタンの無い行が余計な幅を取ったりしないためのテスト群。
 describe('WebShellSidebar PR badge rows', () => {
+  // 【補足】表示名の行にある、PR バッジ等を置くメタ情報スロット要素を返す。
   function metaSlotFor(displayName: string): HTMLElement {
     const title = Array.from(
       container.querySelectorAll('[data-web-shell-session-title]'),
@@ -2182,6 +2278,8 @@ describe('WebShellSidebar PR badge rows', () => {
     return slot;
   }
 
+  // 【補足】PR バッジを表示する行は、More ボタン 1 つ分（26px）の幅を常に確保しておく（sessionMetaSlotReserved）。
+  // 安全でない URL（javascript:）の PR は除外されバッジが出ないので確保しない。PR の無い行も確保しない。
   it('reserves the default dropdown width on rows that show a PR badge', async () => {
     active.sessions = [
       makeSession('with-pr', {
@@ -2200,12 +2298,14 @@ describe('WebShellSidebar PR badge rows', () => {
     await flushSidebar();
 
     // The default More button must not slide the badge under the pointer.
+    // 既定の More ボタンが現れたときに、バッジをポインターの下で横に滑らせてはならない。
     const withPr = metaSlotFor('With PR');
     expect(withPr.className).toMatch(/sessionMetaSlotReserved/);
     expect(withPr.style.getPropertyValue('--session-actions-width')).toBe(
       '26px',
     );
     // A filtered binding renders no badge, so there is nothing to hold still.
+    // 除外された PR 紐づけはバッジを描画しないので、位置を固定すべきものが無い。
     expect(metaSlotFor('Unsafe PR').className).not.toMatch(
       /sessionMetaSlotReserved/,
     );
@@ -2214,6 +2314,13 @@ describe('WebShellSidebar PR badge rows', () => {
     );
   });
 
+  // 【補足】ポインター種別のメディアクエリ（TOUCH_COMPOSER_QUERY: 粗いポインター = タッチ）や狭い画面幅の
+  // 変化に、描画済みの行が追従することを検証する。matchMedia をスパイで差し替え、change リスナーを
+  // 保存しておき、setCoarse / setNarrowViewport で状態を変えてリスナーを手動で呼ぶ。期待する挙動:
+  //   1. マウス: 明示設定した行内 Pin ボタンが出る（幅 52px = 2 ボタン分）
+  //   2. タッチ: Pin が消え More だけ（幅 36px）
+  //   3. マウスに戻すと Pin が復活し、狭い画面幅になっても Pin は残る
+  //   4. タッチ + 狭い画面 → 狭さを解除してもタッチなので Pin は無い。More からシートを開くと Pin が選べる
   it('follows pointer media changes with explicit inline actions', async () => {
     const narrowViewportQuery = '(max-width: 280px)';
     const states = new Map([
@@ -2282,6 +2389,7 @@ describe('WebShellSidebar PR badge rows', () => {
       );
 
       // Fine pointers preserve an explicitly configured inline action again.
+      // 細かいポインター（マウス）に戻ると、明示設定された行内アクションが再び表示される。
       await setCoarse(false);
       expect(row?.querySelector('button[aria-label="Pin"]')).not.toBeNull();
       await setNarrowViewport(true);
@@ -2308,6 +2416,8 @@ describe('WebShellSidebar PR badge rows', () => {
     }
   });
 
+  // 【補足】PR バッジ（リンク）のダブルクリックでは名前変更を始めないが、タイトル部分のダブルクリックでは
+  // 従来どおり名前変更フォームが開くこと。
   it('keeps plain-title double-click rename while excluding PR controls', async () => {
     active.sessions = [
       makeSession('session-a', {
@@ -2340,6 +2450,7 @@ describe('WebShellSidebar PR badge rows', () => {
     ).not.toBeNull();
   });
 
+  // 【補足】アクションを 1 つも出さない設定（items: []）の行は、PR バッジがあっても幅 0px を明示する。
   it('reserves nothing on a row without actions', async () => {
     active.sessions = [
       makeSession('with-pr', {
@@ -2354,15 +2465,21 @@ describe('WebShellSidebar PR badge rows', () => {
 
     // Unset, the variable falls back to the stylesheet's 78px and the row
     // grows on hover for buttons it never shows.
+    // 未設定だと変数はスタイルシートの 78px にフォールバックし、決して表示しないボタンのために
+    // ホバー時に行が広がってしまう。
     expect(
       metaSlotFor('With PR').style.getPropertyValue('--session-actions-width'),
     ).toBe('0px');
   });
 });
 
+// 【補足】派生セッション（parentSessionId を持つ子セッション。例: 親会話から分岐・委譲して作られたもの【推測】）を
+// 親の下にツリー状に折りたたんで表示する機能のテスト群。展開状態は localStorage
+// （`qwen.web-shell.sidebar.session-tree-expanded:<ワークスペースキー>`）に保存される。
 describe('WebShellSidebar session tree', () => {
   const flatCapabilities = { qwenCodeVersion: '1.2.3', features: [] };
 
+  // 【補足】機能なしの構成で、親セッションと子（派生）セッションの 2 件を用意する。
   function primeDerived() {
     connection.capabilities = flatCapabilities;
     workspace.capabilities = flatCapabilities;
@@ -2376,6 +2493,7 @@ describe('WebShellSidebar session tree', () => {
     active.data = active.sessions;
   }
 
+  // 【補足】指定タイトルの行にある、子セッションの展開/折りたたみトグル（シェブロン）を返す。
   function toggleOf(sessionTitle: string): HTMLElement | null {
     const row = [
       ...container.querySelectorAll<HTMLElement>('[role="button"]'),
@@ -2385,6 +2503,7 @@ describe('WebShellSidebar session tree', () => {
     );
   }
 
+  // 【補足】既定では子は親の下に畳まれて見えず、親のトグルは aria-expanded=false・「1 sub-session」。
   it('collapses a derived session under its parent in the main list', async () => {
     primeDerived();
     renderSidebar();
@@ -2398,6 +2517,7 @@ describe('WebShellSidebar session tree', () => {
     expect(toggle?.getAttribute('aria-label')).toBe('1 sub-session');
   });
 
+  // 【補足】トグルを押すと子が深さ 1（data-session-tree-depth="1"）で表示され、展開状態が localStorage に保存される。
   it('expands the derived session and persists the toggle', async () => {
     primeDerived();
     renderSidebar();
@@ -2418,6 +2538,7 @@ describe('WebShellSidebar session tree', () => {
     ).toContain('parent');
   });
 
+  // 【補足】親子が同じグループに属する場合、グループ欄の中でも同じく子が畳まれ、トグルで展開できること。
   it('nests a derived session inside its group section', async () => {
     workspaceActions.listSessionGroups.mockResolvedValue({
       groups: [
@@ -2470,9 +2591,13 @@ describe('WebShellSidebar session tree', () => {
     ).toContain('Group child');
   });
 
+  // 【補足】親だけがアーカイブされて一覧に無い場合、子は深さ 0（トップレベル）として表示し、
+  // 親が見つからないせいで子が辿れなくならないこと。
   it('keeps an unarchived child reachable after its parent is archived', async () => {
     // Archiving only the parent removes it from the active page; the child is
     // still active and must stay reachable from the sidebar.
+    // 親だけをアーカイブすると、親は active ページから消える。子はまだアクティブなので、
+    // サイドバーから辿れるままでなければならない。
     active.sessions = [
       makeSession('orphaned-child', {
         displayName: 'Archived parent child',
@@ -2493,6 +2618,8 @@ describe('WebShellSidebar session tree', () => {
     expect(row?.getAttribute('data-session-tree-depth')).toBe('0');
   });
 
+  // 【補足】トグル（シェブロン）上で Enter キーを押しても、行のクリック扱いでセッションを開かないこと
+  // （キーイベントが行へバブリングして loadSession が呼ばれる事故の防止）。
   it('does not open the session when Enter is pressed on the chevron', async () => {
     primeDerived();
     renderSidebar();
@@ -2509,6 +2636,8 @@ describe('WebShellSidebar session tree', () => {
     expect(loadSession).not.toHaveBeenCalled();
   });
 
+  // 【補足】親がピン留めされて Pinned セクションへ引き上げられた場合、子は通常一覧にフラットに表示し、
+  // 見えない親の下に畳まれて行方不明にならないこと。
   it('keeps the child flat when its parent is pinned into the Pinned section', async () => {
     connection.capabilities = flatCapabilities;
     workspace.capabilities = flatCapabilities;
@@ -2518,6 +2647,8 @@ describe('WebShellSidebar session tree', () => {
     });
     // The daemon's all-sessions page keeps a pinned row in place (isPinned),
     // while the project list lifts it into the Pinned section.
+    // デーモンの全セッションページはピン留め行をその場に残す（isPinned）が、
+    // プロジェクトの一覧はそれを Pinned セクションへ引き上げる。
     active.sessions = [
       pinnedParent,
       makeSession('child', {

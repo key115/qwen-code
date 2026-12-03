@@ -11,6 +11,9 @@ import {
   type ExtensionInstallMetadata,
 } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: スキル等を Git リポジトリからインストールする際に、リポジトリを取得する。
+// 主な呼び出し元: utils/skillUtils.ts。git コマンドの実行は internalGit.ts の execInternalGit() に任せる。
+
 /**
  * Clones a Git repository to a specified local path.
  * @param installMetadata The repository source and optional ref to check out.
@@ -23,6 +26,13 @@ export async function cloneFromGit(
   installMetadata: ExtensionInstallMetadata,
   destination: string,
 ): Promise<void> {
+  // 【補足】処理の流れ:
+  //  1. 環境変数 GITHUB_TOKEN があり、取得元が https://github.com/... なら、URL のユーザー名部分に
+  //     トークンを埋め込む（https://<token>@github.com/...）。プライベートリポジトリを認証付きで取得するため。
+  //  2. `git clone --depth 1`（最新 1 コミットだけの浅いクローン）で destination に取得。
+  //     `--` は「以降はオプションではなく引数」を示し、URL が "-" で始まる場合のオプション注入を防ぐ。
+  //  3. リモート名を調べ、ref（ブランチ・タグ・コミット。未指定なら HEAD）を fetch し、FETCH_HEAD をチェックアウトする。
+  // どこで失敗しても、取得元を含むエラーメッセージに包み直して投げ直す（cause に元の例外を保持）。
   try {
     let sourceUrl = installMetadata.source;
     const token = process.env['GITHUB_TOKEN'];

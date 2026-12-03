@@ -11,9 +11,15 @@ import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.Objects;
 
-/** SHA-256 index keys over unambiguous tuples; callers also compare raw identities. */
+/** SHA-256 index keys over unambiguous tuples; callers also compare raw identities. （曖昧さのないタプルに対する SHA-256 のインデックスキー。呼び出し側は生の識別子も比較する。） */
+// 【補足】このファイルの役割: 複数の ID をまとめた固定長（64 桁 16 進）の DB インデックスキーを作る。
+// ハッシュは衝突の可能性がゼロではないので、キーで行を引いた後に生の ID 同士も比較する前提になっている。
+// identity() は文字列を厳密な UTF-8 バイト列に変換する共通関数で、ChildActorId や ManagedIdentityRef からも使われる。
 public final class ManagedSchemaKeys {
     private ManagedSchemaKeys() {}
+
+    // 【補足】各要素を「4 バイト長＋UTF-8 バイト列」として順に SHA-256 へ投入する（長さ前置で区切りの曖昧さをなくす。
+    // ContextBinding.encode() と同じ考え方）。
 
     public static String key(String... components) {
         Objects.requireNonNull(components, "components");
@@ -29,6 +35,8 @@ public final class ManagedSchemaKeys {
         return HexFormat.of().formatHex(digest.digest());
     }
 
+    // 【補足】String.getBytes(UTF_8) は不正なサロゲートを '?' に置き換えて黙って成功してしまう。
+    // CharsetEncoder を REPORT 設定で使うことで、不正な文字列を例外として検出し、異なる ID が同じバイト列になるのを防ぐ。
     public static byte[] identity(String value) {
         Objects.requireNonNull(value, "identity");
         try {

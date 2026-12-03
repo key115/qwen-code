@@ -21,6 +21,14 @@ use std::collections::BTreeSet;
 
 use serde_json::Value;
 
+// 【補足】このファイルの役割: 「共通契約（portable）の入力スキーマ ⊆ 実行時（live）の入力スキーマ」を検査する。
+// 呼び出し元: crates/cua-driver/tests/schema_consistency_test.rs。PortableSubset 契約（lib.rs の SchemaMode）について、
+// SDK 利用者が共通スキーマどおりに送った引数が、実際のドライバーで必ず受け付けられることを CI で保証する。
+// 例: portable が x を「1 以上の integer」、live が「0 以上の number」なら、portable で許す値はすべて live でも有効 → OK。
+//     逆に portable の enum に live に無い値があれば、SDK 利用者が送った値が実行時に拒否されうる → 違反。
+//
+// 【補足】SUPPORTED_KEYWORDS: この検査器が意味を理解して比較できる検証キーワード。これ以外の検証キーワード
+// （pattern や anyOf など）が出てきたら、安全側に倒して「未対応」として違反扱いにする。
 const SUPPORTED_KEYWORDS: &[&str] = &[
     "type",
     "const",
@@ -37,6 +45,7 @@ const SUPPORTED_KEYWORDS: &[&str] = &[
     "additionalProperties",
 ];
 
+// 【補足】ANNOTATION_KEYWORDS: 値の受理範囲に影響しない注釈キーワード（説明・既定値・タイトル・例）。比較対象外として無視する。
 const ANNOTATION_KEYWORDS: &[&str] = &["description", "default", "title", "examples"];
 
 /// Return every reason `portable` is not a subset of `live`.
@@ -56,6 +65,15 @@ pub fn schema_subset_violations(portable: &Value, live: &Value) -> Vec<String> {
     violations
 }
 
+// 【補足】スキーマ 1 階層分を比較し、違反を violations に追記する再帰関数。path は "$.properties.x" のような
+// JSON 上の位置で、違反メッセージに含めてどこが問題かを示す。比較の順序:
+//   1. 完全一致なら即 OK
+//   2. 両方が JSON オブジェクトであること、未対応キーワードが無いことを確認
+//   3. type / const・enum / 数値と長さと要素数の上下限 を比較
+//   4. items（配列要素のスキーマ）を再帰的に比較
+//   5. properties / required / additionalProperties（オブジェクトの形）を比較
+// `let Some(x) = ... else { ...; return; };` は Rust の let-else 構文で、パターンに一致しなければ else 節で抜ける
+// （Java の「null なら早期 return」に相当）。
 fn compare_schema(path: &str, portable: &Value, live: &Value, violations: &mut Vec<String>) {
     // Exact schema equality is itself a proof of subset compatibility, even
     // when the shared schema contains a construct (for example a generated
@@ -107,6 +125,8 @@ fn compare_schema(path: &str, portable: &Value, live: &Value, violations: &mut V
     compare_object(path, portable, live, violations);
 }
 
+// 【補足】スキーマの全キーが「対応する検証キーワード」か「注釈キーワード」のどちらかであることを確認する。
+// side は "portable" / "live" のどちら側かをメッセージに含めるための文字列。
 fn check_keywords<'a>(
     path: &str,
     side: &str,
@@ -122,6 +142,10 @@ fn check_keywords<'a>(
     }
 }
 
+// 【補足】type の比較。live 側に type 制約が無ければ何でも通るので OK。
+// portable 側に type が無い場合は、const/enum で許す値がすべて live の type を満たすかを個別に確認する
+// （どちらも無ければ portable の方が広いので違反）。
+// integer は number の部分集合なので、portable=integer / live=number は互換とみなす。
 fn compare_type(path: &str, portable: &Value, live: &Value, violations: &mut Vec<String>) {
     let Some(live_type) = live.get("type").and_then(Value::as_str) else {
         return;
@@ -152,6 +176,7 @@ fn compare_type(path: &str, portable: &Value, live: &Value, violations: &mut Vec
     }
 }
 
+// 【補足】JSON の値が JSON Schema の type 名に合致するか。integer は i64 か u64 として表せる数値（小数でない）。
 fn value_matches_type(value: &Value, expected: &str) -> bool {
     match expected {
         "null" => value.is_null(),
@@ -165,6 +190,7 @@ fn value_matches_type(value: &Value, expected: &str) -> bool {
     }
 }
 
+// 【補足】const があれば [その値]、enum があればその配列を「許可値の一覧」として返す。どちらも無ければ None（制限なし）。
 fn allowed_values(schema: &Value) -> Option<Vec<&Value>> {
     if let Some(value) = schema.get("const") {
         return Some(vec![value]);
@@ -175,6 +201,8 @@ fn allowed_values(schema: &Value) -> Option<Vec<&Value>> {
         .map(|values| values.iter().collect())
 }
 
+// 【補足】許可値の比較。live が値を限定しているのに portable が限定していなければ違反。
+// 両方限定している場合は、portable の各値が live の許可値に含まれる必要がある。
 fn compare_allowed_values(
     path: &str,
     portable: &Value,
@@ -199,6 +227,7 @@ fn compare_allowed_values(
     }
 }
 
+// 【補足】数値系キーワードを取り出す小さなヘルパー（読みやすさのための別名）。
 fn numeric_keyword<'a>(schema: &'a Value, keyword: &str) -> Option<&'a Value> {
     schema.get(keyword)
 }
@@ -207,6 +236,8 @@ fn number(value: &Value) -> Option<f64> {
     value.as_f64()
 }
 
+// 【補足】下限（minimum / minLength / minItems）の比較。portable の下限が live より小さい
+// （= portable の方が広い）と違反。live に下限がなければ制約なしなので OK。live にあって portable に無い場合も違反。
 fn compare_lower_bound(
     path: &str,
     keyword: &str,
@@ -238,6 +269,7 @@ fn compare_lower_bound(
     }
 }
 
+// 【補足】上限（maximum / maxLength / maxItems）の比較。portable の上限が live より大きいと違反。考え方は下限と対称。
 fn compare_upper_bound(
     path: &str,
     keyword: &str,
@@ -269,6 +301,7 @@ fn compare_upper_bound(
     }
 }
 
+// 【補足】"required" のような文字列配列キーワードを集合（BTreeSet）にして返す。存在しなければ空集合。
 fn string_set(schema: &Value, keyword: &str) -> BTreeSet<String> {
     schema
         .get(keyword)
@@ -280,6 +313,11 @@ fn string_set(schema: &Value, keyword: &str) -> BTreeSet<String> {
         .collect()
 }
 
+// 【補足】オブジェクト型の比較:
+//   1. portable の各プロパティが live にも存在し、プロパティ単位のスキーマが包含関係にあること（再帰）
+//   2. live が必須（required）とするキーは portable でも必須であること
+//      （portable で省略可能なのに live で必須だと、SDK 利用者が省略した呼び出しが拒否される）
+//   3. additionalProperties: 省略時は true（追加キー許可）とみなし、portable が許可・live が拒否なら違反
 fn compare_object(path: &str, portable: &Value, live: &Value, violations: &mut Vec<String>) {
     let portable_properties = portable.get("properties").and_then(Value::as_object);
     let live_properties = live.get("properties").and_then(Value::as_object);
@@ -324,12 +362,15 @@ fn compare_object(path: &str, portable: &Value, live: &Value, violations: &mut V
     }
 }
 
+// 【補足】テスト: 包含関係の判定が期待どおりに OK / 違反を返すかを、小さなスキーマ例で検証する。
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::*;
 
+    // 【補足】portable が live より狭い（integer かつ下限 1、scope は const、required が多い）なら違反なしになること。
+    // live にだけある pid プロパティは portable で使わないので問題にならない。
     #[test]
     fn narrower_portable_object_is_accepted() {
         let portable = json!({
@@ -354,6 +395,7 @@ mod tests {
         assert!(schema_subset_violations(&portable, &live).is_empty());
     }
 
+    // 【補足】portable のプロパティ x が live に無い、かつ live が必須にする pid を portable が要求しない → 両方とも違反として報告されること。
     #[test]
     fn missing_property_and_live_requirement_fail() {
         let portable = json!({
@@ -376,6 +418,7 @@ mod tests {
             .any(|value| value.contains("requires `pid`")));
     }
 
+    // 【補足】portable の enum に live に無い値 2 がある、下限が live より緩い → それぞれ違反になること。
     #[test]
     fn broader_enum_and_bounds_fail() {
         let portable = json!({ "type": "integer", "enum": [1, 2], "minimum": 0 });
@@ -387,6 +430,7 @@ mod tests {
         assert!(violations.iter().any(|value| value.contains("minimum")));
     }
 
+    // 【補足】未対応の検証キーワード（pattern）は「安全側に失敗（fail closed）」し、違反がちょうど 1 件報告されること。
     #[test]
     fn unknown_validation_keyword_fails_closed() {
         let portable = json!({ "type": "string", "pattern": "^[a-z]+$" });
@@ -396,6 +440,7 @@ mod tests {
         assert!(violations[0].contains("unsupported portable schema keyword `pattern`"));
     }
 
+    // 【補足】未対応の構造（anyOf）でも両スキーマが完全一致なら包含関係は自明なので違反なしになること。
     #[test]
     fn identical_unknown_schema_is_a_proven_subset() {
         let schema = json!({
@@ -407,6 +452,7 @@ mod tests {
         assert!(schema_subset_violations(&schema, &schema).is_empty());
     }
 
+    // 【補足】portable が追加プロパティを許す（省略 = true）のに live が拒否する場合は違反になること。
     #[test]
     fn additional_property_domain_must_be_accepted_live() {
         let portable = json!({ "type": "object" });

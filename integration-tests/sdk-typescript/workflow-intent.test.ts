@@ -19,12 +19,29 @@ import {
   createSharedTestOptions,
 } from './test-helper.js';
 
+// 【補足】このファイルの役割: 「ワークフロー意図（workflow intent）」機能を公開 SDK 経由で E2E 検証する（DW03）。
+// ユーザーの発話に "workflow" / "ultracode" キーワードが含まれると、CLI はモデルへのリクエストに
+// 「ユーザーのメッセージに "…" キーワードが含まれる。Workflow ツールを使うことを検討せよ」という案内文
+// （steering notice、<system-reminder> で包まれる）を付け加える。実装は
+// packages/core/src/core/workflow-intent.ts の resolveWorkflowIntent() / buildWorkflowSteeringNotice()。
+// 重要な条件: 案内文が付くのは「人間が打った発話」（SDKUserMessage の origin: { kind: 'human' }）だけ。
+// origin の無いメッセージ（プログラムが生成したかもしれない入力）や、@ファイル参照で展開されたファイル内容に
+// キーワードがあっても付けない。誤ってワークフローを起動させないための安全策で、各テストはこれを確かめる。
+// モデルは fake-openai-server.ts の偽サーバーで、送られてきたリクエスト本文（requests）を後から検査する。
+
+// 【補足】偽サーバーが受け取る OpenAI 形式のメッセージ（必要なフィールドだけ）。content は文字列か、
+// テキストパートの配列のどちらか。tool_call_id はツール結果メッセージ（role: 'tool'）に付く。
 type WireMessage = {
   role: string;
   content?: string | Array<{ text?: string }>;
   tool_call_id?: string;
 };
 
+// 【補足】リクエスト本文から「現在のターンのユーザーテキスト」を取り出す。
+// 1. 'DW03_' マーカーを含む最後の user メッセージの位置を探す（無ければ最後の user メッセージ）。
+// 2. そこから末尾までの user メッセージのテキストを改行で連結する。
+// こうすることで、過去ターンの案内文を数えずに済み、そのターンに付いた案内文（system-reminder）だけを
+// noticeCount() で数えられる。findLastIndex は ES2023 の配列メソッド（後ろから探す）。
 function currentUserText(body: Record<string, unknown>): string {
   const messages = body['messages'] as WireMessage[];
   const text = (message: WireMessage) =>
@@ -45,6 +62,7 @@ function currentUserText(body: Record<string, unknown>): string {
     .join('\n');
 }
 
+// 【補足】テキスト中に含まれる案内文（steering notice）の冒頭文の出現回数を数える。0 なら案内文なし。
 function noticeCount(text: string): number {
   return (
     text.match(
@@ -59,6 +77,10 @@ describe('DW03: public SDK workflow intent', () => {
   let cwd: string;
   let home: string;
 
+  // 【補足】各テストの前に、作業ディレクトリと「隔離された HOME」を用意する。
+  // 開発者マシンの ~/.qwen の設定に影響されないよう、HOME/QWEN_HOME を isolated-home に向け、
+  // そこにワークフロー有効化・メモリー無効化などのユーザー設定を書く。system.json は
+  // システム設定・システム既定値のパスを空の設定に向けるためのダミー。
   beforeEach(async () => {
     helper = new SDKTestHelper();
     cwd = await helper.setup('dw03-sdk');
@@ -88,6 +110,10 @@ describe('DW03: public SDK workflow intent', () => {
     await helper.cleanup();
   });
 
+  // 【補足】query() のオプションを作る関数。server は各テスト内で起動するので、起動後に呼ぶ必要がある
+  // （そのため定数ではなく関数にしている。`server!` は「この時点で undefined ではない」という非 null 表明）。
+  // env で CLI 子プロセスの環境変数を上書きする: HOME の隔離、ワークフロー有効化（DISABLE_WORKFLOWS=0）、
+  // cron 無効化、偽サーバーへの接続先、プロキシ無効化（ローカル接続がプロキシに吸われないように）。
   const options = () => ({
     ...createSharedTestOptions(),
     cwd,
@@ -116,6 +142,13 @@ describe('DW03: public SDK workflow intent', () => {
     },
   });
 
+  // 【補足】1 つの CLI プロセスで「origin なし → human → origin なし」の 3 ターンを送り、案内文が
+  // human のターンだけに付き、しかもそのターン内のツール継続リクエストにも付き続けることを検証する。
+  // 偽サーバーの動き: DW03_HUMAN のターンでは read_file を 2 回（ID dw03-read-1, dw03-read-2）順に要求し、
+  // まだ結果が返っていない ID があればその tool call を返す。それ以外は 'DW03_DONE' で終える。
+  // 期待されるストリーミングリクエストは 5 回:
+  //   [0] UNKNOWN_A（案内文 0） [1] HUMAN 初回（1） [2] read-1 の結果付き（1） [3] read-2 の結果付き（1） [4] UNKNOWN_B（0）
+  // さらに [1] は "ultracode" が "workflow" より優先されること、[3] に 2 つのツール結果が含まれることも確認する。
   it('only activates the human message in one unknown → human → unknown process, through tool continuations', async () => {
     server = await startFakeOpenAIServer(({ body }) => {
       const messages = body['messages'] as WireMessage[];
@@ -142,6 +175,8 @@ describe('DW03: public SDK workflow intent', () => {
       return { content: 'DW03_DONE' };
     }, fakeServerHostOptions());
 
+    // 【補足】入力ジェネレーター: 1 通 yield するごとに、そのターンの result が届くまで待ってから次を送る。
+    // index === 1（DW03_HUMAN）のときだけ origin: { kind: 'human' } を付ける。
     const waiter = createResultWaiter(3);
     async function* input(): AsyncIterable<SDKUserMessage> {
       const session_id = crypto.randomUUID();
@@ -194,6 +229,8 @@ describe('DW03: public SDK workflow intent', () => {
     }
   }, 90_000);
 
+  // 【補足】prompt に単なる文字列を渡す簡易形式では、SDK は origin: human を付けない。
+  // そのためキーワードを含んでいても、どのリクエストにも案内文が付かない（すべて 0）ことを確認する。
   it('does not stamp the string convenience prompt as human', async () => {
     server = await startFakeOpenAIServer(
       () => ({ content: 'DW03_DONE' }),
@@ -217,6 +254,13 @@ describe('DW03: public SDK workflow intent', () => {
     ).toEqual(server.requests.map(() => 0));
   }, 45_000);
 
+  // 【補足】it.each によるパラメーター化テスト（Java の JUnit @ParameterizedTest に相当）。
+  // 各行は [ラベル, 追加するユーザー設定, 期待する案内文の数]。%s にラベルが入ってテスト名になる。
+  // - keyword opt-out: ui.disableWorkflowKeywordTrigger でキーワード起動を無効化 → 0
+  // - workflows disabled: ワークフロー機能自体を無効化 → 0
+  // - named workflows only: 名前付きワークフローのみ許可 → 1。ただし案内文は「{ name, args } で実行せよ」型で、
+  //   スクリプト作成や workflow-authoring スキル読み込みの指示を含まないことも確認する。
+  // `as const` は配列を読み取り専用タプルとして推論させ、各引数の型（数値リテラル等）を保つため。
   it.each([
     ['keyword opt-out', { ui: { disableWorkflowKeywordTrigger: true } }, 0],
     ['workflows disabled', { tools: { workflowsEnabled: false } }, 0],
@@ -276,6 +320,10 @@ describe('DW03: public SDK workflow intent', () => {
     45_000,
   );
 
+  // 【補足】UserPromptSubmit フック（ユーザー発話の送信前に走るユーザー定義コマンド）が decision: 'block'
+  // を返した場合、キーワード付きの human 発話でもモデルが一切呼ばれない（requests が 0 件）ことを検証する。
+  // block.mjs は stdin で受け取ったフック入力をファイルに保存してから block を返すので、フックに渡された
+  // prompt が案内文で加工されていない元の文字列であることも確認できる。
   it('does not call any model when UserPromptSubmit blocks a human keyword', async () => {
     server = await startFakeOpenAIServer(
       () => ({ content: 'SHOULD_NOT_RUN' }),
@@ -341,6 +389,9 @@ process.stdout.write(JSON.stringify({decision:'block',reason:'DW03_BLOCKED'}));`
     expect(server.requests).toHaveLength(0);
   }, 45_000);
 
+  // 【補足】`@context.txt` のファイル参照で展開された内容にキーワードがあっても、それは人間が打った語ではないので
+  // 案内文を付けないことを検証する（ファイル内容自体はリクエストに含まれることも確認）。
+  // 外部ファイルの文言でワークフローが起動される（一種のプロンプトインジェクション）のを防ぐための仕様。
   it('does not treat expanded file content as the human keyword source', async () => {
     await helper.createFile(
       'context.txt',
@@ -381,6 +432,9 @@ process.stdout.write(JSON.stringify({decision:'block',reason:'DW03_BLOCKED'}));`
     expect(noticeCount(text)).toBe(0);
   }, 45_000);
 
+  // 【補足】同じ CLI プロセスを動かしたまま settings.json を書き換え、キーワード起動の無効化設定が
+  // 再起動なしで反映される（設定ファイルの監視による再読み込み）ことを検証する。
+  // ターン 0: 既定（有効）→ 1、ターン 1: 無効化 → 0、ターン 2: 再び有効 → 1、となるはず。
   it('reloads the keyword opt-out in one live SDK process', async () => {
     server = await startFakeOpenAIServer(
       () => ({ content: 'DW03_DONE' }),
@@ -402,6 +456,8 @@ process.stdout.write(JSON.stringify({decision:'block',reason:'DW03_BLOCKED'}));`
             }),
           );
           // The production watcher debounces file events for 300 ms.
+          // 本番の設定ファイル監視（watcher）はファイルイベントを 300ms デバウンスする。
+          // 【補足】そのため余裕をもって 1.5 秒待ち、新しい設定が確実に読み込まれてから次の発話を送る。
           await new Promise((resolve) => setTimeout(resolve, 1_500));
         }
         yield {

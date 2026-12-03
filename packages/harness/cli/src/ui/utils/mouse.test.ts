@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: mouse.ts のテスト。端末はマウス操作（クリック・ホイール・移動）を
+// エスケープシーケンス（ESC で始まる制御文字列）として標準入力に送ってくる。それを解析してイベントに変換する処理を検証する
+// （contexts/MouseContext.tsx と contexts/KeypressContext.tsx で使われる）。
+// 形式は 2 種類ある。
+// - SGR 形式: `ESC [ < ボタン ; 列 ; 行 M`（押下）または `m`（解放）。数値を 10 進数の文字列で送る新しい形式。
+// - X11 形式: `ESC [ M` の後に 3 バイト（ボタン・列・行のそれぞれに 32 を足した文字）。古い形式で、座標 223 までしか表せない。
 import { describe, it, expect } from 'vitest';
 import {
   parseSGRMouseEvent,
@@ -15,6 +21,8 @@ import {
 import { ESC } from './input.js';
 
 describe('mouse utils', () => {
+  // 【補足】SGR 形式の解析。ボタン番号のビットには修飾キー（Shift 4、Meta 8、Ctrl 16）や移動（32）、
+  // ホイール（64 以上）の情報も含まれる。result.length は消費した文字数で、呼び出し側が入力から取り除く量になる。
   describe('parseSGRMouseEvent', () => {
     it('parses a valid SGR mouse press', () => {
       // Button 0 (left), col 37, row 25, press (M)
@@ -78,6 +86,7 @@ describe('mouse utils', () => {
       expect(result!.event.button).toBe('left');
     });
 
+    // 【補足】64 はホイールを上に、65 は下に回したイベント。
     it('parses SGR scroll events', () => {
       expect(parseSGRMouseEvent(`${ESC}[<64;1;1M`)!.event.name).toBe(
         'scroll-up',
@@ -87,6 +96,7 @@ describe('mouse utils', () => {
       );
     });
 
+    // 【補足】数値が欠けているなど形式に合わないものは null（マウスイベントではない）。
     it('returns null for invalid SGR', () => {
       expect(parseSGRMouseEvent(`${ESC}[<;1;1M`)).toBeNull();
       expect(parseSGRMouseEvent(`${ESC}[<0;1;M`)).toBeNull();
@@ -94,6 +104,7 @@ describe('mouse utils', () => {
     });
   });
 
+  // 【補足】X11 形式の解析。3 バイトがそろわなければ null。
   describe('parseX11MouseEvent', () => {
     it('parses a valid X11 mouse press', () => {
       // Button 0 (left) + 32 = ' ' (space)
@@ -121,6 +132,8 @@ describe('mouse utils', () => {
     });
   });
 
+  // 【補足】入力が「マウスのシーケンスの途中」かを判定する。端末からの入力は分割されて届くことがあるため、
+  // 途中なら続きが来るまで待ち、キー入力として誤って処理しないようにする。
   describe('isIncompleteMouseSequence', () => {
     it('returns true for prefixes', () => {
       expect(isIncompleteMouseSequence(ESC)).toBe(true);
@@ -146,17 +159,20 @@ describe('mouse utils', () => {
       expect(isIncompleteMouseSequence(`${ESC}[M !!!`)).toBe(false);
     });
 
+    // 【補足】普通の文字や矢印キーのシーケンスはマウスではないので、待たずにすぐ処理する。
     it('returns false for non-mouse sequences', () => {
       expect(isIncompleteMouseSequence('a')).toBe(false);
-      expect(isIncompleteMouseSequence(`${ESC}[A`)).toBe(false); // Arrow up（上矢印。）
+      expect(isIncompleteMouseSequence(`${ESC}[A`)).toBe(false); // Arrow up（上矢印キー。）
     });
 
+    // 【補足】マウスのように始まったが長すぎるものは、途中ではなく壊れた入力とみなす。いつまでも待ち続けて入力が止まるのを防ぐ。
     it('returns false for garbage that started like a mouse sequence but got too long (SGR)', () => {
       const longGarbage = `${ESC}[<` + '0'.repeat(100);
       expect(isIncompleteMouseSequence(longGarbage)).toBe(false);
     });
   });
 
+  // 【補足】SGR と X11 のどちらの形式でも解析できる入口の関数。
   describe('parseMouseEvent', () => {
     it('parses SGR', () => {
       expect(parseMouseEvent(`${ESC}[<0;1;1M`)).not.toBeNull();

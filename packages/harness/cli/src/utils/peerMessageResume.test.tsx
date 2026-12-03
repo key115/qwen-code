@@ -34,6 +34,16 @@ import { buildPeerMessageHistoryItem } from '../ui/components/messages/PeerMessa
 import { convertMessagesToHistoryFormats } from './sessionUtils.js';
 import type { HistoryItemWithoutId } from '../ui/types.js';
 
+// 【補足】このファイルの役割: 別の Qwen Code セッション（ピア）から UDS（Unix ドメインソケット）経由で
+// 届いたメッセージが、/resume（セッション再開）後も同じ見た目で履歴に表示されるかを検証する。
+// 関係する 2 つの経路:
+//   - ライブ表示: ui/components/messages/PeerMessage.tsx の buildPeerMessageHistoryItem()
+//   - 再開表示: sessionUtils.ts の convertMessagesToHistoryFormats()（保存済みトランスクリプト → UI 履歴）
+// 実際に Ink（ターミナル用 React）で描画した文字列（frame）を比較するので .tsx ファイルになっている。
+
+// 【補足】テスト用の固定値。ピアのソケットパスからアドレス・短いハンドル・表示名を作り、
+// buildCrossSessionEnvelope() で「セッション間メッセージ」の外枠（envelope、モデル向けのタグ付き文字列）を組み立てる。
+
 const SOCKET = '/tmp/qwen-socks/4242.sock';
 const ADDRESS = toUdsAddress(SOCKET);
 const HANDLE = peerHandle(SOCKET);
@@ -58,6 +68,7 @@ const ENVELOPE = buildCrossSessionEnvelope({
 // モデル向けのラッパーを付けた後、通信層がキューに積む値。
 const PERSISTED_TEXT = wrapTextByOrigin(ENVELOPE, PEER_ORIGIN);
 
+// 【補足】ターンの合間に届き、ユーザーメッセージ（isMeta: true の内部メッセージ）として保存された形。
 function persistedUserMessage(): Message {
   return {
     type: 'user',
@@ -68,6 +79,7 @@ function persistedUserMessage(): Message {
   } as unknown as Message;
 }
 
+// 【補足】ターンの途中に届き、queued_command 添付（attachment）として保存された形。
 function persistedQueuedCommand(): Message {
   return {
     type: 'attachment',
@@ -81,6 +93,8 @@ function persistedQueuedCommand(): Message {
   } as unknown as Message;
 }
 
+// 【補足】履歴アイテムを実際に描画し、ターミナルに出る最終フレーム（文字列）を返すヘルパー。
+// custom_content 型（独自の React 要素を持つ行）であることもここで確認する。
 async function frameOf(item: HistoryItemWithoutId): Promise<string> {
   expect(item.type).toBe('custom_content');
   const content = (item as { content: React.ReactNode }).content;
@@ -169,6 +183,8 @@ describe('peer messages on resume', () => {
   });
 
   it('renders the live row and the resumed row identically', async () => {
+    // 【補足】ファイル冒頭の説明にある「2 経路の一致」の検証そのもの。ライブ表示と再開表示の
+    // 描画結果が文字列として完全一致することを確認する。
     const live = buildPeerMessageHistoryItem({
       text: ENVELOPE,
       origin: PEER_ORIGIN,
@@ -202,6 +218,8 @@ describe('peer messages on resume', () => {
 
     const { uiHistory } = convertMessagesToHistoryFormats([teammate]);
 
+    // 【補足】ここで 0 件なのは「ピア行として描画しない」ことの確認。チームメイトのメッセージは
+    // 別のレンダラーが扱うので、このピア用の変換では拾わない。
     expect(uiHistory).toHaveLength(0);
   });
 });

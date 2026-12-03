@@ -13,6 +13,20 @@
 //! ネイティブウィンドウ、エンドポイント、タブ、参照を使う場合はフレームの識別情報も
 //! 再検証する。対象をアクティブにしたり、ページを最前面に出したりはしない。
 
+// 【補足】このファイルの役割: MCP ツール `browser_pointer` の実装。ホバー・右クリック・ダブルクリック・
+// スクロール・ドラッグを、厳密にバインド済みのブラウザータブへ送る（通常のクリックは別ツール）。
+// - 登録元: tools.rs の register_browser_tools() が `BrowserPointerTool::new(engine.clone())` を登録する。
+// - 処理の流れ（invoke()）:
+//   1. 引数を検証（target_id / tab_id / 明示的な session / action 等を parse_request() で解析）。
+//   2. engine.lock_mutation() でタブ単位の変更ロックを取り、engine.revalidate_for_mutation() で
+//      ウィンドウ・エンドポイント・タブが今も同一であることを再確認する。
+//   3. 参照（ref, 例 `p3:12`）が指定されていれば store から要素を解決し、フレームの CDP セッションを得る。
+//   4. 入力経路（input_route）に応じて送信する:
+//      - trusted（既定）: CDP の `Input.dispatchMouseEvent` で本物に近いマウス入力を送る。
+//      - dom_event: ページ内で JavaScript を実行し、PointerEvent/MouseEvent 等を合成して dispatch する。
+//   5. 成功時は success_json() の構造化結果、失敗時は BrowserRefusal（refusal.rs）を返す。
+// - 「対象を前面に出さない（フォーカスを奪わない）」ことが重要な方針で、ユーザーの作業を邪魔しないための設計。
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,6 +45,7 @@ use super::required_session_schema;
 use super::store::{BrowserActionKind, FrameKind, FrameRef};
 use super::tools::{browser_protected_resource_scope, browser_resource_ownership};
 
+// 【補足】ツール引数 `action` の取りうる値。parse() で文字列から変換し、as_str() で結果 JSON 用の文字列に戻す。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PointerAction {
     Hover,
@@ -65,6 +80,7 @@ impl PointerAction {
     }
 }
 
+// 【補足】画面上に操作位置を可視化する（engine.visualize_browser_action）ための種類に変換する。
 fn visual_kind(action: PointerAction) -> BrowserVisualActionKind {
     match action {
         PointerAction::Hover => BrowserVisualActionKind::Hover,
@@ -75,6 +91,9 @@ fn visual_kind(action: PointerAction) -> BrowserVisualActionKind {
     }
 }
 
+// 【補足】意味的な要素参照（semantic ref）が、この操作を許可しているかを判定する。
+// scroll だけは Scroll 能力でも Pointer 能力でも可。それ以外（hover/drag 等）は Pointer 能力が必須。
+// 例: スクロール専用の領域に対して右クリックを送る、といった宣言外の操作を防ぐ。
 fn ref_declares_pointer_action(actions: &[BrowserActionKind], action: PointerAction) -> bool {
     match action {
         PointerAction::Scroll => actions
@@ -84,6 +103,10 @@ fn ref_declares_pointer_action(actions: &[BrowserActionKind], action: PointerAct
     }
 }
 
+// 【補足】入力の送り方。
+// - Trusted: CDP Input ドメイン経由。ブラウザーから見て「信頼された（isTrusted=true）」ユーザー入力になる。
+// - DomEvent: JavaScript でイベントを合成（isTrusted=false）。サイトによっては無視されるが、
+//   バックグラウンドのままでも届けられる。呼び出し側が明示的に選んだときだけ使い、自動フォールバックはしない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InputRoute {
     Trusted,
@@ -109,12 +132,16 @@ impl InputRoute {
     }
 }
 
+// 【補足】操作位置の指定方法。ページ参照（ref 文字列）か、ビューポート上の CSS ピクセル座標 (x, y) のどちらか。
+// Rust の enum はデータを持てる（Java の sealed interface + record に近い）。
 #[derive(Debug, Clone, PartialEq)]
 enum Location {
     Ref(String),
     Coordinates(f64, f64),
 }
 
+// 【補足】parse_request() で検証済みのリクエスト。destination は drag のときだけ Some、
+// delta_x / delta_y は scroll のときだけ意味を持つ（それ以外は 0.0）。
 #[derive(Debug, Clone, PartialEq)]
 struct PointerRequest {
     action: PointerAction,
@@ -125,6 +152,9 @@ struct PointerRequest {
     delta_y: f64,
 }
 
+// 【補足】セッション ID を取り出す。`session` 引数がなければ `_session_id`（上位層が注入する値）を使う。
+// ブラウザーのターゲット ID や ref はセッション単位で発行される権限なので、"default" や空文字は拒否する。
+// 戻り値の Err は ToolResult（そのままツール結果として返せるエラー）である点に注意。
 fn explicit_session(args: &Value) -> Result<String, ToolResult> {
     let session = args
         .opt_str("session")
@@ -138,6 +168,8 @@ fn explicit_session(args: &Value) -> Result<String, ToolResult> {
     Ok(session)
 }
 
+// 【補足】x/y のような座標ペアを取り出す。両方なし→None、両方あり→Some((x, y))、片方だけ→エラー。
+// NaN や無限大は CDP に渡すと不正動作の原因になるため is_finite() で弾く。
 fn finite_pair(args: &Value, x_name: &str, y_name: &str) -> Result<Option<(f64, f64)>, String> {
     match (args.opt_f64(x_name), args.opt_f64(y_name)) {
         (None, None) => Ok(None),
@@ -147,6 +179,8 @@ fn finite_pair(args: &Value, x_name: &str, y_name: &str) -> Result<Option<(f64, 
     }
 }
 
+// 【補足】「ref」か「座標ペア」のどちらか一方だけを受け付けて Location に変換する。両方指定はエラー、両方なしは None。
+// 起点（ref / x / y）と、ドラッグ先（destination_ref / to_x / to_y）の両方でこの関数を使い回す。
 fn one_location(
     args: &Value,
     ref_name: &str,
@@ -165,6 +199,13 @@ fn one_location(
     }
 }
 
+// 【補足】ツール引数 JSON を検証して PointerRequest を作る。検証ルール:
+//   1. action は必須。input_route は省略時 "trusted"。
+//   2. 起点（ref か x/y）は必須。
+//   3. dom_event 経路は ref 必須（JS でイベントを発火する対象要素が必要なため）。
+//   4. drag はドラッグ先が必須、drag 以外はドラッグ先を指定してはいけない。
+//   5. delta_x / delta_y は scroll 専用で、少なくとも一方が 0 以外の有限値でなければならない。
+// Err(String) はユーザー向けエラーメッセージで、invoke() で ToolResult::error に変換される。
 fn parse_request(args: &Value) -> Result<PointerRequest, String> {
     let action = PointerAction::parse(
         args.get("action")
@@ -214,6 +255,11 @@ fn parse_request(args: &Value) -> Result<PointerRequest, String> {
     })
 }
 
+// 【補足】store から解決した ref の情報。
+// - external: エージェントが指定した ref 文字列（座標指定のときは空文字）。
+// - backend_node_id: CDP 上の DOM ノード ID（DOM.resolveNode 等に渡す）。
+// - frame: どのフレーム（メイン / 同一プロセス iframe / OOPIF）に属するかと文書の識別情報。
+// - cdp_session: そのフレームに CDP コマンドを送るためのセッション ID。
 struct ResolvedRef {
     external: String,
     backend_node_id: i64,
@@ -221,16 +267,21 @@ struct ResolvedRef {
     cdp_session: String,
 }
 
+// 【補足】2 つの ref が「同じ生きた文書」に属するかを判定する。frame の種類と OOPIF ターゲット ID に加え、
+// 文書の識別情報（フレーム ID＋ローダー ID）まで比べるので、同じ iframe でもナビゲーション後なら別扱いになる。
 fn same_exact_frame(left: &FrameRef, right: &FrameRef) -> bool {
     left.kind == right.kind
         && left.oopif_target_id == right.oopif_target_id
         && left.identity == right.identity
 }
 
+// 【補足】ref が古くなった（ページ側でノードが消えた等）ときの拒否結果を作る小さなヘルパー。
 fn stale(message: impl Into<String>) -> ToolResult {
     BrowserRefusal::new(BrowserRefusalCode::BrowserRefStale, message).to_tool_result()
 }
 
+// 【補足】backend_node_id から、ページ内 JavaScript で扱えるリモートオブジェクト ID（objectId）を得る。
+// dom_event 経路で `Runtime.callFunctionOn` を呼ぶときの `this` として使う。ノードが消えていれば BrowserRefStale。
 async fn resolve_object(
     conn: &CdpConnection,
     cdp_session: &str,
@@ -252,6 +303,10 @@ async fn resolve_object(
         .ok_or_else(|| stale("the ref's node has no live object in the page"))
 }
 
+// 【補足】ref の要素の中心座標（ビューポート座標）を求める。
+//   1. DOM.scrollIntoViewIfNeeded で画面内へスクロール（失敗しても続行するので結果は `let _ =` で捨てる）。
+//   2. DOM.getBoxModel でレイアウト上の矩形（4 頂点）を取得する。
+//   3. quad_center() で 4 頂点の平均を中心点とする。
 async fn point_for_ref(
     conn: &CdpConnection,
     cdp_session: &str,
@@ -275,6 +330,9 @@ async fn point_for_ref(
     quad_center(&model).ok_or_else(|| stale("the ref's node returned an unusable layout box"))
 }
 
+// 【補足】CDP の BoxModel の `content` は [x1,y1,x2,y2,x3,y3,x4,y4] の 8 要素（四角形の 4 頂点）。
+// その平均を中心点として返す。要素数不足や数値でない値があれば None（`?` 演算子で早期 return）。
+// `collect::<Option<Vec<_>>>()` は「全要素が Some なら Some(Vec)、1 つでも None なら None」にまとめる Rust の定番表現。
 fn quad_center(box_model: &Value) -> Option<(f64, f64)> {
     let quad = box_model.get("model")?.get("content")?.as_array()?;
     if quad.len() < 8 {
@@ -291,6 +349,8 @@ fn quad_center(box_model: &Value) -> Option<(f64, f64)> {
     ))
 }
 
+// 【補足】`browser_pointer` ツール本体。def はツール名・説明・入力スキーマ（JSON Schema）などの定義、
+// engine はブラウザー接続・バインディング・ref ストアを管理する共有オブジェクト（engine.rs）。
 pub struct BrowserPointerTool {
     def: ToolDef,
     engine: Arc<BrowserEngine>,
@@ -331,6 +391,10 @@ impl BrowserPointerTool {
         }
     }
 
+    // 【補足】ref 文字列を store で解決し、操作可能かを確認したうえで ResolvedRef を返す。
+    //   1. store.resolve_ref(): セッション・ターゲット・タブの名前空間で ref を引く（無効なら拒否）。
+    //   2. semantic な ref なら、要求 action を宣言しているか確認（していなければ BrowserActionUnavailable）。
+    //   3. engine.frame_session_for_mutation(): フレームの識別情報を再証明し、変更操作用の CDP セッションを得る。
     async fn resolve_ref(
         &self,
         session: &str,
@@ -371,6 +435,10 @@ impl BrowserPointerTool {
         })
     }
 
+    // 【補足】trusted 経路がバックグラウンドのまま実行できないプラットフォーム制約があるかを確認する。
+    // 対象が独立ウィンドウ（cdp_window_id あり）で、プラットフォームアダプターが制約を報告した場合は、
+    // 前面化してまで送ることはせず、dom_event 経路の利用を案内する拒否を返す（detail に代替手段を記載）。
+    // 制約がなければ None（＝続行してよい）。
     fn trusted_background_refusal(&self, validated: &ValidatedTab) -> Option<ToolResult> {
         if validated.record.cdp_window_id.is_some() {
             if let Some(limitation) = self
@@ -399,6 +467,15 @@ impl BrowserPointerTool {
         None
     }
 
+    // 【補足】dom_event 経路: ページ内で JavaScript 関数を実行してイベントを合成する。
+    //   1. 起点要素の objectId を取得し、可能なら位置を可視化する（可視化の失敗は無視）。
+    //   2. action ごとに、発火するイベント列を記述した JS 関数文字列と引数を選ぶ。
+    //      例: right_click は pointerdown → mousedown → mouseup → pointerup → contextmenu の順。
+    //      scroll は wheel イベント後、最も近いスクロール可能な祖先を実際に scrollBy し、動いたかを返す。
+    //      drag は DragEvent 列（dragstart → dragenter → dragover → drop → dragend）を同一文書内で送る。
+    //   3. `Runtime.callFunctionOn` で起点要素を `this` として実行する。
+    //   4. 結果判定: ページ側例外があれば BrowserActionUnavailable。scroll/drag で JS が false を返した場合は
+    //      「届いたことを証明できない」として拒否する（成功を装わない）。
     async fn dom_event(
         &self,
         session: &str,
@@ -476,6 +553,8 @@ impl BrowserPointerTool {
             }
         };
 
+        // 【補足】`returnByValue: true` で JS の戻り値（true/false）を JSON として受け取る。
+        // 下の match のガード条件: 例外がなく、かつ（scroll/drag 以外、または戻り値が false でない）なら成功。
         match conn
             .call(
                 Some(&origin.cdp_session),
@@ -534,6 +613,8 @@ impl BrowserPointerTool {
         }
     }
 
+    // 【補足】成功時の structuredContent を組み立てる。値のない項目は JSON の null になる。
+    // `cond.then_some(v)` は「cond が true なら Some(v)、false なら None」（scroll 以外では delta を null にする）。
     fn success_json(
         &self,
         request: &PointerRequest,
@@ -562,6 +643,14 @@ impl BrowserPointerTool {
         })
     }
 
+    // 【補足】trusted 経路: CDP の Input ドメインで本物に近いマウス入力を送る。
+    //   1. 起点・ドラッグ先の座標を決める（ref なら point_for_ref で要素中心を計算）。
+    //   2. 操作位置を可視化する。
+    //   3. `Emulation.setFocusEmulationEnabled(true)` で、タブを前面化せずに「フォーカスがある」状態を擬似的に作る
+    //      （バックグラウンドタブでも hover 等が正しく処理されるようにするため）。25ms 待って反映させる。
+    //   4. dispatch_trusted() で入力を送り、成否にかかわらずフォーカスエミュレーションを解除する。
+    //   5. 送信失敗なら拒否（合成イベントへの自動フォールバックはしない）。解除失敗なら
+    //      「届いたか不明・自動再試行不可」として拒否する（二重送信を避けるため）。
     async fn trusted(
         &self,
         session: &str,
@@ -681,6 +770,11 @@ impl BrowserPointerTool {
         ))
     }
 
+    // 【補足】action ごとに `Input.dispatchMouseEvent` の列を送る。
+    // - hover: mouseMoved 1 回。right_click: 右ボタンの押下→解放。double_click: clickCount 1 と 2 で押下→解放を 2 回。
+    // - scroll: mouseWheel 1 回。drag: 起点へ移動→押下→8 段階で線形補間しながら移動→ドラッグ先で解放。
+    //   途中の mouseMoved を刻むのは、ページ側の dragover/mousemove ハンドラーが移動を検知できるようにするため。
+    // 途中で 1 つでも失敗すれば `?` で即座に Err を返す。
     async fn dispatch_trusted(
         &self,
         conn: &CdpConnection,
@@ -732,12 +826,18 @@ impl BrowserPointerTool {
     }
 }
 
+// 【補足】共通の Tool トレイト（Java のインターフェースに相当、crate::tool）の実装。
+// `#[async_trait]` はトレイトに async メソッドを書けるようにするマクロ。
 #[async_trait]
 impl Tool for BrowserPointerTool {
     fn def(&self) -> &ToolDef {
         &self.def
     }
 
+    // 【補足】保護リソース（ユーザーのブラウザー等）の所有判定と範囲。"browser_bound_input" アダプター経由の
+    // 呼び出しのときだけ、tools.rs の共通関数でバインド済みブラウザーの所有者（UserOwned / DriverOwned）と
+    // スコープを返す。それ以外は安全側に倒して UserOwned（ユーザー所有）とする。
+    // 【推測】保護リソースへのアクセス可否を判定する上位レイヤー（crate::tool 周辺）が参照する。
     async fn protected_resource_ownership(
         &self,
         adapter_id: &str,
@@ -762,6 +862,8 @@ impl Tool for BrowserPointerTool {
         }
     }
 
+    // 【補足】ツールの入口。ファイル冒頭の「処理の流れ」を参照。
+    // `_mutation` はロックのガードで、関数を抜けるまで保持される（変数名に `_` を付けても `let _ =` と違い即時 drop されない）。
     async fn invoke(&self, args: Value) -> ToolResult {
         let target_id = match args.require_str("target_id") {
             Ok(value) => value,
@@ -837,6 +939,10 @@ impl Tool for BrowserPointerTool {
             _ => None,
         };
 
+        // 【補足】ドラッグの起点と終点が同じ文書にあることを証明できない組み合わせを拒否する:
+        //   - ref 同士: 同じフレーム（識別情報まで一致）かつ同じ CDP セッションであること。
+        //   - 座標起点＋ref 終点: 起点がどのフレームか証明できないので拒否。
+        //   - iframe 内の ref 起点＋座標終点: 座標がどのフレームに当たるか証明できないので拒否（メインフレームなら可）。
         if let (Some(origin), Some(destination)) = (&origin_ref, &destination_ref) {
             if !same_exact_frame(&origin.frame, &destination.frame)
                 || origin.cdp_session != destination.cdp_session
@@ -900,6 +1006,8 @@ impl Tool for BrowserPointerTool {
 mod tests {
     use super::*;
 
+    // 【補足】以下は parse_request() などの純粋関数の単体テスト（CDP 接続不要）。
+    // hover/right_click/double_click が座標起点で解析でき、input_route の既定値が trusted であることを確認する。
     #[test]
     fn parses_every_action_and_coordinate_origin() {
         for action in ["hover", "right_click", "double_click"] {
@@ -914,6 +1022,7 @@ mod tests {
         }
     }
 
+    // 【補足】dom_event 経路で座標だけを指定するとエラーになること（JS の発火対象要素が必要なため）を確認する。
     #[test]
     fn dom_event_requires_a_ref() {
         let error = parse_request(&json!({
@@ -926,6 +1035,7 @@ mod tests {
         assert!(error.contains("requires a ref"), "{error}");
     }
 
+    // 【補足】drag はドラッグ先が必須で、destination_ref と to_x/to_y の両方指定は不可であることを確認する。
     #[test]
     fn drag_requires_exactly_one_destination_shape() {
         assert!(parse_request(&json!({ "action": "drag", "ref": "p1:0" }))
@@ -942,6 +1052,7 @@ mod tests {
         .contains("not both"));
     }
 
+    // 【補足】scroll は delta が 0 だとエラー、delta_y を与えれば正しく解析されることを確認する。
     #[test]
     fn scroll_requires_a_nonzero_finite_delta() {
         assert!(parse_request(&json!({ "action": "scroll", "ref": "p1:0" }))
@@ -956,6 +1067,8 @@ mod tests {
         assert_eq!(parsed.delta_y, 240.0);
     }
 
+    // 【補足】Scroll 能力しか持たない ref では hover/右クリック等を許可せず、Pointer 能力なら scroll も含め許可することを確認する。
+    // 能力宣言の範囲を超えた操作を防ぐ安全性のテスト。
     #[test]
     fn scroll_capability_does_not_authorize_other_pointer_actions() {
         let scroll_only = [BrowserActionKind::Scroll];
@@ -980,6 +1093,7 @@ mod tests {
         ));
     }
 
+    // 【補足】正しい 8 要素の矩形なら中心 (5,10) を返し、要素不足なら None を返すことを確認する。
     #[test]
     fn quad_center_rejects_malformed_models() {
         assert_eq!(
@@ -992,6 +1106,8 @@ mod tests {
         );
     }
 
+    // 【補足】同じメインフレームでも、ローダー ID（＝ナビゲーション後の別文書）が異なれば別フレームと判定されることを確認する。
+    // ナビゲーション前に取得した ref で、新しいページへドラッグしてしまう誤操作を防ぐため。
     #[test]
     fn exact_frame_comparison_includes_document_identity() {
         let first = FrameRef::main_unproven();

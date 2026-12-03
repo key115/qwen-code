@@ -9,8 +9,20 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { isNodeError, runLogger, sessionLogger } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: core の DiagnosticLogger（sessionLogger/runLogger）が書き出す診断ログのうち、
+// 30 日より古いものを削除する。deferredStartupTasks.ts の runStartupCleanup() から 1 日 1 回程度呼ばれる。
+// ログの置き場所（logsRoot 配下）:
+//  - runs/<runId>/        : CLI プロセス 1 回の実行（run）ごとのディレクトリ
+//  - sessions/**/<runId>.jsonl|.log : セッションごとのログ断片（segment）
+//  - latest               : 最新 run を指すシンボリックリンク
+// runId は "2026-01-02T03-04-05-678Z-p1234" のような「開始時刻 + -p<PID>」形式。
+// 現在の run・latest の run・まだ動いているプロセスの run は保護して削除しない。
+
+// 【補足】保持期間 30 日（ミリ秒）。
 const DIAGNOSTIC_LOG_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
+// 【補足】削除結果の集計。failed は deferredStartupTasks.ts でセンチネル更新可否の判定に使われる
+// （1 件でも失敗があれば次回起動時に再実行される）。
 export interface DiagnosticLogCleanupResult {
   disabled: boolean;
   scannedRuns: number;
@@ -21,6 +33,7 @@ export interface DiagnosticLogCleanupResult {
   failed: number;
 }
 
+// 【補足】すべて省略可能。テストではログの場所・現在の runId・現在時刻を差し替えるために使う。
 export interface DiagnosticLogCleanupOptions {
   logsRoot?: string;
   currentRunId?: string;
@@ -68,6 +81,8 @@ function isNotFound(error: unknown): boolean {
   return isNodeError(error) && error.code === 'ENOENT';
 }
 
+// 【補足】ログのルートディレクトリを求める。現在の run ディレクトリ（logsRoot/runs/<runId>）から
+// 2 階層上がった場所がルートになる。
 function resolveLogsRoot(options: DiagnosticLogCleanupOptions): string {
   if (options.logsRoot) {
     return options.logsRoot;
@@ -75,6 +90,7 @@ function resolveLogsRoot(options: DiagnosticLogCleanupOptions): string {
   return path.dirname(path.dirname(sessionLogger.getRunDir()));
 }
 
+// 【補足】`latest` シンボリックリンクのリンク先パスの最後の要素を runId として返す（/ と \\ の両方で分割）。
 async function readLatestRunId(logsRoot: string): Promise<string | undefined> {
   try {
     const target = await fs.readlink(path.join(logsRoot, 'latest'));
@@ -88,6 +104,9 @@ async function readLatestRunId(logsRoot: string): Promise<string | undefined> {
   }
 }
 
+// 【補足】runId の先頭に埋め込まれた開始時刻を Date に変換する。ファイル名に ':' を使えない OS があるため
+// 時刻の区切りが '-' になっている。例: "2026-01-02T03-04-05-678+09-00-p1" → "2026-01-02T03:04:05.678+09:00"。
+// 形式に合わなければ undefined を返し、呼び出し側はディレクトリの更新時刻で代用する。
 function parseRunTimestamp(runId: string): Date | undefined {
   const match = runId.match(
     /^(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})(Z|[+-]\d{2}-\d{2})(?:-|$)/,
@@ -117,6 +136,8 @@ async function readRunTimestamp(
   return (await fs.stat(runDir)).mtime;
 }
 
+// 【補足】runs/ 直下のディレクトリを列挙し、それぞれの日時を求める。調査中に消えた（ENOENT）ものは
+// 別プロセスが既に削除したとみなして失敗に数えない。
 async function listRunEntries(runsDir: string): Promise<RunEntryScanResult> {
   let entries: Array<import('node:fs').Dirent>;
   try {
@@ -162,6 +183,12 @@ async function listRunEntries(runsDir: string): Promise<RunEntryScanResult> {
   return { entries: runs, scanned, failed };
 }
 
+// 【補足】この run/segment を削除してはいけないかを判定する。
+//  1. 現在の run や latest の run なら保護。
+//  2. 名前末尾の -p<PID> から PID を取り出し、`process.kill(pid, 0)` で生存確認する。
+//     シグナル 0 は実際には何も送らず「そのプロセスが存在するか」だけを調べる Unix の慣用句。
+//  3. ESRCH（そのプロセスは存在しない）が返ったときだけ削除可。生存中や判定不能なら保護し、
+//     結果を protectedRunIds にキャッシュして同じ runId を何度も調べないようにする。
 function isRunProtected(runId: string, protectedRunIds: Set<string>): boolean {
   if (protectedRunIds.has(runId)) {
     return true;
@@ -224,6 +251,8 @@ async function deleteRunDirs(
   }
 }
 
+// 【補足】sessions/ 配下を再帰的に辿り、.jsonl/.log ファイルを segment として集める。
+// segment の日時はファイルの更新時刻（最後に書き込まれた時刻）を使う。
 async function listSegmentEntries(
   sessionsDir: string,
 ): Promise<SegmentEntryScanResult> {
@@ -312,6 +341,9 @@ async function deleteSegmentFiles(
   await removeEmptyParents(parentDirs);
 }
 
+// 【補足】segment 削除で空になった親ディレクトリを最大 3 階層まで上に向かって削除する。
+// fs.rmdir は空でないと失敗するので、失敗した時点でそのパスの処理を打ち切る（中身のあるディレクトリは残る）。
+// 深いパスから順に処理するため、パス長の降順でソートしている。
 async function removeEmptyParents(parentDirs: Set<string>): Promise<void> {
   const dirs = [...parentDirs].sort((a, b) => b.length - a.length);
   for (const dir of dirs) {
@@ -327,6 +359,10 @@ async function removeEmptyParents(parentDirs: Set<string>): Promise<void> {
   }
 }
 
+// 【補足】公開関数。手順: 保持期限の算出 → 保護対象 runId の決定 → 古い run ディレクトリ削除 →
+// 古い segment ファイル削除 → 集計。全体を try/catch で囲み、例外を投げずに結果オブジェクトで返す
+// （後片付けの失敗が CLI の起動を妨げないようにするため）。
+// skipped は「走査したが削除も失敗もしなかった（＝期限内または保護中の）」件数。
 export async function cleanupDiagnosticLogs(
   options: DiagnosticLogCleanupOptions = {},
 ): Promise<DiagnosticLogCleanupResult> {

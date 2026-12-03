@@ -5,7 +5,15 @@ import com.alibaba.qwen.code.runtimebroker.protocol.RuntimeProviderKinds;
 
 import java.util.Set;
 
-/** The configured execution backends, independent of classpath discovery. */
+/** The configured execution backends, independent of classpath discovery. （設定で選ばれた実行バックエンドの集合。クラスパス上で何が見つかるかとは無関係に決まる。） */
+// 【補足】このファイルの役割: 設定（ManagedAgentSettings）から、有効にすべきプロビジョナー種別の集合を決める。
+// 判定ルール:
+// 1. Runtime Broker が無効 → 空集合。
+// 2. 主プロビジョナーが ssh-process → SSH ノード設定が必須で、{ssh-process} のみ。
+// 3. SSH ノードが設定されている → 主プロビジョナーは local-process 限定で、{local-process, ssh-process}。
+// 4. それ以外 → {主プロビジョナー} のみ。
+// 矛盾する設定は起動時に IllegalStateException で失敗させ、誤設定のまま動かないようにする。
+// `var` は Java 10 の局所変数型推論（TypeScript の const/let の型推論に近い）。
 public record RuntimeBackendSelection(Set<String> kinds) {
     public RuntimeBackendSelection {
         kinds = Set.copyOf(kinds);

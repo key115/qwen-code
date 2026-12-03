@@ -17,6 +17,13 @@ import {
   type WorkspaceMenuActions,
 } from './WorkspaceMenu';
 
+// 【補足】このファイルの役割: WorkspaceMenu.tsx（サイドバーのワークスペース見出しにある「…」ボタンから開く
+// 操作メニュー。Radix UI の DropdownMenu を使用）の単体テスト。actions に渡された操作だけが決まった順序で
+// 並ぶこと、選択時のコールバック呼び出し、開閉状態の通知、管理（MCP/Skills 等）グループの表示を検証する。
+// 呼び出し元は WorkspaceSection.tsx（ワークスペースごとのセクション見出し）。
+//
+// 【補足】jsdom には PointerEvent やポインターキャプチャ関連 API、scrollIntoView が実装されていないが、
+// Radix UI はこれらを呼ぶ。存在しない場合だけ何もしないダミー（ポリフィル）を入れて、テスト中に例外が出ないようにする。
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 if (!globalThis.PointerEvent) {
   globalThis.PointerEvent = MouseEvent as typeof PointerEvent;
@@ -34,6 +41,7 @@ if (!Element.prototype.scrollIntoView) {
   Element.prototype.scrollIntoView = () => {};
 }
 
+// 【補足】テスト用のワークスペース（信頼済み・削除可能）。
 const workspace: DaemonWorkspaceCapability = {
   id: 'ws-api',
   cwd: '/tmp/qwen-api-service',
@@ -45,6 +53,7 @@ const workspace: DaemonWorkspaceCapability = {
 let root: Root;
 let container: HTMLDivElement;
 
+// 【補足】各テストごとに新しいコンテナと React ルートを用意し、終了時に片付ける。
 beforeEach(() => {
   container = document.createElement('div');
   document.body.appendChild(container);
@@ -58,12 +67,15 @@ afterEach(async () => {
   container.remove();
 });
 
+// 【補足】英語の I18nProvider で包んで描画する（メニュー項目のラベルを英語で検証するため）。
 async function render(node: ReactNode): Promise<void> {
   await act(async () => {
     root.render(<I18nProvider language="en">{node}</I18nProvider>);
   });
 }
 
+// 【補足】実際のマウスクリックと同じ順序（pointerdown → pointerup → click）でイベントを発火する。
+// Radix の DropdownMenu は pointerdown で開くため、click だけでは開かない。
 function click(element: HTMLElement): void {
   element.dispatchEvent(
     new PointerEvent('pointerdown', { bubbles: true, button: 0 }),
@@ -72,6 +84,9 @@ function click(element: HTMLElement): void {
   element.dispatchEvent(new MouseEvent('click', { bubbles: true }));
 }
 
+// 【補足】「Workspace actions」ボタンを押してメニューを開き、表示されたメニュー項目（role="menuitem"）を返す。
+// メニューはポータルで body 直下に描画されるので document.body から探す。
+// `await Promise.resolve()` はマイクロタスクを 1 回進めて、開く処理の後続の state 更新を反映させるため。
 async function open(): Promise<HTMLElement[]> {
   const trigger = container.querySelector<HTMLButtonElement>(
     'button[aria-label="Workspace actions"]',
@@ -86,17 +101,22 @@ async function open(): Promise<HTMLElement[]> {
   );
 }
 
+// 【補足】メニュー項目の表示テキストの配列を返す（並び順の比較用）。
 function labels(items: HTMLElement[]): string[] {
   return items.map((item) => item.textContent ?? '');
 }
 
 describe('WorkspaceMenu', () => {
+  // 【補足】操作が 1 つも無ければメニュー自体（トリガーボタンも含めて）描画しないことを確認する。
   it('renders nothing without actions', async () => {
     expect(hasWorkspaceMenuActions({})).toBe(false);
     await render(<WorkspaceMenu workspace={workspace} actions={{}} />);
     expect(container.innerHTML).toBe('');
   });
 
+  // 【補足】メニュー外のクリック（onPointerDownOutside）と、閉じた後のフォーカス復帰（onCloseAutoFocus）の
+  // コールバックが Radix のメニューへそのまま渡され、それぞれ 1 回呼ばれてメニューが閉じることを確認する。
+  // 呼び出し側（WorkspaceSection.tsx）はこれらで、閉じた後のフォーカス移動などを制御する。
   it('forwards outside-dismissal hooks to the menu content', async () => {
     const onPointerDownOutside = vi.fn();
     const onCloseAutoFocus = vi.fn((event: Event) => event.preventDefault());
@@ -111,6 +131,10 @@ describe('WorkspaceMenu', () => {
     await open();
     // Radix registers its outside-press listener a macrotask after opening
     // (so the opening click cannot dismiss the menu); wait for it.
+    //
+    // 日本語
+    // Radix はメニューを開いてから 1 マクロタスク後に外側クリックのリスナーを登録する
+    // （開くためのクリック自体でメニューが閉じてしまわないように）。その登録を待つ。
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 20));
     });
@@ -123,6 +147,10 @@ describe('WorkspaceMenu', () => {
     expect(onPointerDownOutside).toHaveBeenCalledTimes(1);
     // FocusScope dispatches the close-auto-focus event from a macrotask
     // after the content unmounts.
+    //
+    // 日本語
+    // FocusScope は、内容がアンマウントされた後のマクロタスクで close-auto-focus イベントを発火する。
+    // 【補足】そのため setTimeout で少し待ってから呼び出し回数を検証している。
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 20));
     });
@@ -130,6 +158,8 @@ describe('WorkspaceMenu', () => {
     expect(document.body.querySelector('[role="menu"]')).toBeNull();
   });
 
+  // 【補足】渡した操作だけが固定の順序で並ぶこと、削除項目にはパス付きのアクセシブル名（aria-label）が付くこと、
+  // 削除のような危険な操作の前に区切り線（separator）が 1 本入ることを確認する。
   it('lists only the offered actions, in a fixed order', async () => {
     const actions: WorkspaceMenuActions = {
       copyPath: vi.fn(),
@@ -144,6 +174,8 @@ describe('WorkspaceMenu', () => {
     expect(document.body.querySelectorAll('[role="separator"]').length).toBe(1);
   });
 
+  // 【補足】ローカルで開く操作（フォルダーを開く・ターミナルを開く）が「Copy path」の直後に並び、
+  // それぞれ選択すると対応するコールバックが呼ばれることを確認する。
   it('offers the local-open actions after Copy path and dispatches them', async () => {
     const openFolder = vi.fn();
     const openTerminal = vi.fn();
@@ -167,6 +199,7 @@ describe('WorkspaceMenu', () => {
     });
     expect(openFolder).toHaveBeenCalledTimes(1);
     // Selecting an item closes the menu; reopen for the next one.
+    // （項目を選ぶとメニューが閉じるので、次の項目のために開き直す。）
     const reopened = await open();
     await act(async () => {
       click(reopened[2]!);
@@ -175,6 +208,7 @@ describe('WorkspaceMenu', () => {
     expect(openTerminal).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】「グループ作成」を選ぶとコールバックが呼ばれ、メニューが閉じることを確認する。
   it('opens group creation and closes the menu', async () => {
     const createGroup = vi.fn();
     await render(
@@ -187,6 +221,9 @@ describe('WorkspaceMenu', () => {
     expect(document.body.querySelector('[role="menu"]')).toBeNull();
   });
 
+  // 【補足】管理グループ（MCP・Skills・Extensions・Channels・Settings）が表示され、overview（ランタイム概要）が
+  // あれば MCP は「接続数/設定数」、Skills は有効数のバッジが付くこと、選んだ管理先（'skills'）が
+  // openManagement に渡ることを確認する。'MCP3/4' のようにラベルとバッジの文字が連結して見えるのは textContent のため。
   it('shows the management group with live counts and dispatches its target', async () => {
     const openManagement = vi.fn();
     await render(
@@ -219,6 +256,10 @@ describe('WorkspaceMenu', () => {
     expect(document.body.textContent).toContain('Manage');
     // The count is part of the item's accessible name, like the chips: the
     // badge span carries no aria-hidden (the icon SVG legitimately does).
+    //
+    // 日本語
+    // 件数はチップと同様に項目のアクセシブル名（スクリーンリーダーが読み上げる名前）の一部になる:
+    // バッジの span には aria-hidden が付かない（アイコンの SVG に付くのは正当）。
     expect(items[1]!.querySelector('span[aria-hidden]')).toBeNull();
     expect(items[1]!.textContent).toBe('MCP3/4');
     await act(async () => {
@@ -227,6 +268,7 @@ describe('WorkspaceMenu', () => {
     expect(openManagement).toHaveBeenCalledWith('skills');
   });
 
+  // 【補足】項目を選ぶと対応する操作が実行され、メニューの開閉状態が onOpenChange(true/false) で通知されることを確認する。
   it('invokes the selected action and reports open state changes', async () => {
     const rename = vi.fn();
     const onOpenChange = vi.fn();
@@ -247,6 +289,8 @@ describe('WorkspaceMenu', () => {
     expect(onOpenChange).toHaveBeenLastCalledWith(false);
   });
 
+  // 【補足】開いたままコンポーネントがアンマウントされても onOpenChange(false) が通知されることを確認する。
+  // これが無いと、親側（WorkspaceSection 等）が「メニューが開いている」状態のまま残ってしまう。
   it('signals close when unmounted while open', async () => {
     const onOpenChange = vi.fn();
     await render(
@@ -264,6 +308,7 @@ describe('WorkspaceMenu', () => {
     expect(onOpenChange).toHaveBeenLastCalledWith(false);
   });
 
+  // 【補足】管理セクションが入れ子のグループにならず、1 段の平坦なグループとして描画されることを確認する。
   it('renders the management section as one flat group', async () => {
     await render(
       <WorkspaceMenu
@@ -278,6 +323,8 @@ describe('WorkspaceMenu', () => {
     expect(document.body.textContent).toContain('Manage');
   });
 
+  // 【補足】全操作を渡したとき、ドキュメント化された順序（名前変更 → パス・ローカル操作 → 新規セッション系 →
+  // グループ作成 → 管理 → 再読み込み → 削除）で並ぶことを確認する。
   it('keeps the full action set in its documented order', async () => {
     await render(
       <WorkspaceMenu
@@ -315,6 +362,7 @@ describe('WorkspaceMenu', () => {
     ]);
   });
 
+  // 【補足】disabled 指定時はトリガーボタン自体が無効化されることを確認する。
   it('disables the trigger', async () => {
     await render(
       <WorkspaceMenu
@@ -330,6 +378,8 @@ describe('WorkspaceMenu', () => {
     ).toBe(true);
   });
 
+  // 【補足】未信頼（trusted: false）のワークスペースでは「Trust workspace」項目が出て選ぶと trust が呼ばれること、
+  // 処理中（trustPending）は「Trusting…」表示になり無効化（data-disabled 属性付き）されることを確認する。
   it('offers Trust workspace when provided and disables it while pending', async () => {
     const trust = vi.fn();
     await render(
@@ -357,6 +407,8 @@ describe('WorkspaceMenu', () => {
     expect(pendingItems[0]?.getAttribute('data-disabled')).not.toBeNull();
   });
 
+  // 【補足】managementTargets で表示する管理先を絞り込めること、絞り込んだ結果が空なら管理グループ自体が
+  // 無くなり、他に操作が無ければ hasWorkspaceMenuActions() が false になることを確認する。
   it('filters management entries by managementTargets and drops an empty group', async () => {
     const openManagement = vi.fn();
     await render(
@@ -379,6 +431,8 @@ describe('WorkspaceMenu', () => {
     ).toBe(false);
   });
 
+  // 【補足】タッチ操作向け（touchFriendly）で summary を渡すと、メニュー上部にパス・ブランチ・git の変更概要の
+  // 見出しが表示され、項目がタッチしやすい高さ（Tailwind の min-h-11 = 44px）になることを確認する。
   it('renders a path and git branch summary header when summary and touchFriendly are provided', async () => {
     await render(
       <WorkspaceMenu

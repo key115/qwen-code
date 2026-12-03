@@ -10,6 +10,13 @@ import { ConfigSource } from '@qwen-code/core';
 import { SettingScope } from '../config/settings.js';
 import { getScopeForAgentSource, getScopeForHookSource } from './scopeUtils.js';
 
+// 【補足】このファイルの役割: scopeUtils.ts の単体テスト。エージェント・スキル・フックの取得元（source）から、
+// 有効/無効などの変更を保存する設定スコープ（SettingScope）を決める関数を検証する。
+// 呼び出し元: ui/components/AgentBrowser.tsx、SkillBrowser.tsx、HookDetailView.tsx など。
+// 方針: プロジェクト由来なら Project（フックは Local もそのまま Local）、それ以外はすべて User（グローバル設定）。
+// 誤ったスコープに書くと、例えばプロジェクト固有のスキルの無効化が全プロジェクトに波及してしまう。
+
+// 【補足】エージェント/スキルの取得元（文字列）ごとの対応を網羅的に確認する。取得元不明（undefined）も User。
 describe('getScopeForAgentSource', () => {
   it('returns Project for project source', () => {
     expect(getScopeForAgentSource('project')).toBe(SettingScope.Project);
@@ -36,6 +43,8 @@ describe('getScopeForAgentSource', () => {
   });
 });
 
+// 【補足】フックの取得元（ConfigSource 列挙型）ごとの対応。System や Runtime など
+// ユーザーが直接編集する設定ファイルを持たない取得元も、変更は User スコープに保存する。
 describe('getScopeForHookSource', () => {
   it('returns Project for Project source', () => {
     expect(getScopeForHookSource(ConfigSource.Project)).toBe(

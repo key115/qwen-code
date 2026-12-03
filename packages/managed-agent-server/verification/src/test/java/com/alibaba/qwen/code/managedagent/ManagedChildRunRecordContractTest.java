@@ -1,4 +1,12 @@
 package com.alibaba.qwen.code.managedagent;
+// 【補足】このファイルの役割: 「子の実行（child run）」レコードについて、TypeScript 側（packages/core）と
+// Java 側（ManagedExtensionRecords / ManagedExtensionProjection）が同じ規則を使っているかを
+// 共有フィクスチャ packages/core/src/managed-runtime/contracts/managed-child-run-record-v1.fixtures.json で
+// 突き合わせる契約テスト。
+// - child run には 2 系統ある: バックグラウンド Shell（kind=shell。タスク種別は background_shell）と、
+//   子 Session（kind=child_agent / workflow 等。サブエージェントやワークフローとして起動される別 Session）。
+// - キー一覧・固定キー（後続リビジョンで変えてはいけない項目）・終了理由（stopReason）の語彙を両言語で固定し、
+//   片方だけ変更されたときに検出する。
 
 import com.alibaba.qwen.code.managedagent.contracts.persistence.ManagedExtensionProjection;
 import com.alibaba.qwen.code.managedagent.contracts.persistence.ManagedExtensionRecords;
@@ -21,6 +29,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class ManagedChildRunRecordContractTest {
     private static final ObjectMapper JSON = new ObjectMapper();
 
+    // 【補足】フィクスチャに書かれたキー一覧・固定キー一覧が期待値と完全一致すること、および
+    // 状態（settled=正常終了 / failed=失敗 / cancelled=取消）ごとの許可された stopReason が
+    // Java 側の定数 CHILD_STOP_REASONS / CHILD_AGENT_STOP_REASONS と一致することを確認する。
+    // キーを追加・削除するときは、このテスト・TS 側・フィクスチャを同時に更新する必要がある（意図的なブレーキ）。
     @Test
     void pinsTheKeysAndStopReasonVocabulary() throws IOException {
         JsonNode fixtures = fixtures();
@@ -52,12 +64,17 @@ class ManagedChildRunRecordContractTest {
         }
     }
 
+    // 【補足】JSON 配列（文字列要素）を Java の List<String> に変換する補助メソッド。List.equals で順序込みで比較できるようにする。
     private static List<String> jsonList(JsonNode node) {
         List<String> values = new java.util.ArrayList<>();
         node.forEach(each -> values.add(each.textValue()));
         return values;
     }
 
+    // 【補足】cases の各ケースを検証する。テンプレート名はケースの template（無ければ domain）で選び、
+    // patch を重ねてレコードを作る。有効ケースは (1) タスク種別の投影 (2) require() の成功、
+    // 無効ケースは require() が例外を投げ、そのメッセージにフィクスチャの error 文字列が含まれること、
+    // 最後に isStart() の期待値を確認する。
     @Test
     void validatesTheSharedRecordsAndStarts() throws IOException {
         JsonNode fixtures = fixtures();
@@ -97,6 +114,8 @@ class ManagedChildRunRecordContractTest {
         }
     }
 
+    // 【補足】successors の各ケース: before → after のリビジョン遷移が isSuccessor() で許可／拒否されるかを確認する。
+    // 例えば固定キー（kind や shellId など）を途中で書き換える遷移は拒否されるべき。
     @Test
     void validatesTheSharedSuccessors() throws IOException {
         JsonNode fixtures = fixtures();
@@ -115,6 +134,9 @@ class ManagedChildRunRecordContractTest {
         }
     }
 
+    // 【補足】isChildSessionRun(): kind が子 Session 系（child_agent / workflow）なら true、Shell 系の child_run なら false。
+    // 一覧に無い kind（unregistered）は子 Session 扱いにならず、childRunTaskKind() は InvalidRecordException で
+    // 拒否されることも確認する（未知の種別を黙ってタスクとして扱わないため）。
     @Test
     void classifiesEachChildSessionKindByName() throws IOException {
         JsonNode templates = fixtures().get("templates");
@@ -136,6 +158,7 @@ class ManagedChildRunRecordContractTest {
                 () -> ManagedExtensionRecords.childRunTaskKind(unlisted));
     }
 
+    // 【補足】カレントディレクトリから親へさかのぼり、リポジトリ内の共有フィクスチャを探して読み込む。
     static JsonNode fixtures() throws IOException {
         Path directory = Path.of("").toAbsolutePath();
         while (directory != null) {
@@ -148,6 +171,7 @@ class ManagedChildRunRecordContractTest {
         throw new IOException("Child run contract fixtures not found");
     }
 
+    // 【補足】base を複製して patch を深くマージする（オブジェクトは再帰、他の値は置換）。
     static JsonNode merge(JsonNode base, JsonNode patch) {
         ObjectNode value = base == null || !base.isObject() ? JSON.createObjectNode() : base.deepCopy();
         patch.fields().forEachRemaining(entry -> value.set(entry.getKey(), entry.getValue().isObject()

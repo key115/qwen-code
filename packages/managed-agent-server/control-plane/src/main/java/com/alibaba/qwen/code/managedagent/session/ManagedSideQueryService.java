@@ -23,16 +23,32 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+// 【補足】このファイルの役割: 「サイドクエリ（side query）」の制御。メインの会話ターンとは別に、会話の内容について
+// 横から質問する（btw 質問）や、これまでの要約（recap）を生成する短い問い合わせを、Harness に実行させる。
+// - 呼び出し元: server の api/ManagedSideQueryController（context / create / get / list / cancel）。
+// - 状態の正（source of truth）は DB 側 ManagedSideQueries（persistence 実装）。このクラスはプロセス内で
+//   「実行中のサイドクエリ」を executions に保持し、Harness インスタンスとの接続（SideQueryTarget）を管理する。
+// - 所有権は SQL の「フェンス（fencing）」で守る: claim（instanceId/bootId/generation/token）を持つ実行者だけが
+//   結果を書ける。プロセスが落ちても DB 側で期限切れ処理（reconcileExpired）が中断扱いにする。
+// 全体の流れ:
+//   1. create(): DB に受け付け（admit）→ 新規生成が必要なら dispatch()
+//   2. dispatch(): Harness の実行先を用意し、DB で claim を取得、別スレッドで submit()
+//   3. submit(): 凍結済み入力の情報と、結果を書き戻すための内部 Store API の URL・トークンを Harness に送る
+//   4. reconcile()（1 秒ごと）: 期限切れ・終了・Harness 消失を検出して、中断（interrupt）と解放（release）を行う
 @Service
 public class ManagedSideQueryService {
     private static final Logger LOG = LoggerFactory.getLogger(ManagedSideQueryService.class);
+    // 【補足】期限（deadlineAt）を過ぎてからさらにこの猶予（30 秒）を超えたら、状態照会の結果を待たずに解放する。
     private static final long RELEASE_GRACE_MILLIS = 30_000;
     private final ManagedSideQueries queries;
     private final ManagedAgentSettings settings;
     private final HarnessConnector harness;
     private final ExecutorService executor;
+    // 【補足】クエリ ID → 実行中の情報。HTTP スレッド・実行スレッド・スケジューラから同時に触るので ConcurrentHashMap。
     private final Map<String, Execution> executions = new ConcurrentHashMap<>();
 
+    // 【補足】1 件の実行状態。submitted は「submit() の処理が終わった（成否問わず）」ことを示すフラグで、
+    // reconcile() は submit 完了前の実行には手を出さない。wireClaim() は Harness へ送る claim の JSON 形。
     private record Execution(String tenant, String actor, String session, String query,
             SideQueryTarget target, Claim claim, AtomicBoolean submitted, long deadlineAt) {
         Map<String, Object> wireClaim() {
@@ -49,10 +65,13 @@ public class ManagedSideQueryService {
         this.executor = executor;
     }
 
+    // 【補足】サイドクエリが使えるのは、機能フラグ有効・セッションストア有効・Harness が対応している場合のみ。
     private boolean available() {
         return settings.isSideQueriesEnabled() && settings.getSessionStore().isEnabled() && harness.supportsSideQueries();
     }
 
+    // 【補足】UI 向けに「今サイドクエリを生成できるか」と、できない理由（harness_unavailable / side_queries_disabled 等）を返す。
+    // DB 上は生成可能でもサーバー設定や Harness の状態で不可なら、その理由で上書きする。
     public Context context(String tenant, String actor, String session) {
         var context = queries.context(tenant, actor, session);
         boolean generation = context.generationAvailable() && available();
@@ -65,6 +84,8 @@ public class ManagedSideQueryService {
                 context.latestRecapContentVersion(), context.latestRecapUserTurnCount());
     }
 
+    // 【補足】サイドクエリを作成する。admit() は既存の recap を再利用できればそれを返し（dispatch=false）、
+    // 新規生成が必要なら dispatch=true を返す。最後に DB から最新の状態を読み直して返す。
     public Query create(String tenant, String actor, String session, Create request) {
         var admitted = queries.admit(tenant, actor, session, request, available());
         if (admitted.dispatch()) {
@@ -73,6 +94,8 @@ public class ManagedSideQueryService {
         return queries.get(tenant, actor, session, admitted.query().queryId());
     }
 
+    // 【補足】実行の準備をして、送信処理を executor（別スレッド）に任せる（HTTP 応答を待たせないため）。
+    // 途中で失敗した場合は、作れたところまでの資源（実行登録 or Harness 接続）を片付け、DB 上は中断扱いにする。
     private void dispatch(String tenant, String actor, String session, Query query) {
         SideQueryTarget target = null;
         Execution execution = null;
@@ -94,6 +117,10 @@ public class ManagedSideQueryService {
         }
     }
 
+    // 【補足】Harness にサイドクエリを送信する（executor のスレッドで実行）。
+    // sent フラグの意味: 送信を試みる前に失敗した → Harness は何も知らないので即解放してよい。
+    // 送信を試みた後に例外 → Harness 側で動いているかもしれない（結果不確定）ので、解放せず reconcile() に任せる。
+    // Harness が active=false（既に担当していない）と答えたら所有者喪失として中断・解放する。
     private void submit(Execution execution, long deadlineAt) {
         boolean sent = false;
         try {
@@ -129,6 +156,8 @@ public class ManagedSideQueryService {
         return queries.list(tenant, actor, session, cursor, limit);
     }
 
+    // 【補足】取り消し: まず DB 上で取り消し（これが正）、このプロセスで実行中なら Harness にも中止を伝える。
+    // 中止の通知は別スレッドで行うが、シャットダウン中で executor が受け付けない場合はその場で実行する。
     public Query cancel(String tenant, String actor, String session, String query) {
         Query cancelled = queries.cancel(tenant, actor, session, query);
         var execution = executions.get(query);
@@ -151,6 +180,10 @@ public class ManagedSideQueryService {
         }
     }
 
+    // 【補足】1 秒ごとの後始末。DB 側の期限切れ処理を行った後、実行中の各クエリについて:
+    //   1. 期限 + 猶予を過ぎていれば無条件に解放
+    //   2. DB の状態を読み、終了済み（terminal）なら Harness に中止を通知。権限喪失（ManagedAgentException）なら中断扱い
+    //   3. Harness に状態を照会し、active=false なら（未終了なら中断にしてから）解放
     @Scheduled(scheduler = "managedAgentScheduler", fixedDelay = 1000)
     public void reconcile() {
         try {
@@ -213,6 +246,7 @@ public class ManagedSideQueryService {
         }
     }
 
+    // 【補足】DB 上でクエリを中断状態にする（フェンス）。既に存在しない（404）なら何もしない。失敗はログのみ。
     private void interrupt(String tenant, String session, String query, String reason) {
         try {
             queries.interrupt(tenant, session, query, reason);
@@ -225,12 +259,15 @@ public class ManagedSideQueryService {
         }
     }
 
+    // 【補足】実行登録を外し Harness 接続を閉じる。remove(key, value) は「その値が登録されている場合だけ」消すので、
+    // 複数スレッドから同時に呼ばれても close() は 1 回だけになる。
     private void release(Execution execution) {
         if (executions.remove(execution.query(), execution)) {
             execution.target().close();
         }
     }
 
+    // 【補足】アプリ終了時（Spring の @PreDestroy）に、実行中のサイドクエリをすべて中断・中止・解放する。
     @PreDestroy
     public void close() {
         for (var execution : executions.values()) {

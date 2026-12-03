@@ -5,6 +5,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: toolConfirmationUtils.ts の単体テスト。
+// ツール実行前の承認（confirmation）UI の振り分けに使う小さな判定関数を検証する。
+// - isOwnUITool: AskUserQuestion（ユーザーへの質問）と ExitPlanMode（プラン承認）は、一般的な
+//   「許可しますか？」ダイアログではなく専用 UI を持つツールかどうか
+//   （呼び出し元: components/PendingToolConfirmationQueue.tsx、permissions/PermissionQueue.tsx など）
+// - getConfirmationTitle: 承認ダイアログの見出し文言
+// - isCompletedAskUserTool: AskUserQuestion ツールが完了状態（成功・失敗・キャンセル）か
+
 import { describe, it, expect } from 'vitest';
 import {
   isOwnUITool,
@@ -33,6 +41,7 @@ describe('isOwnUITool', () => {
   });
 });
 
+// 【補足】`{ type: ... } as SerializableConfirmationDetails` は、テストに不要な他のフィールドを省略するための型アサーション。
 describe('getConfirmationTitle', () => {
   it('returns "Answer Questions" for AskUser', () => {
     expect(
@@ -56,11 +65,14 @@ describe('getConfirmationTitle', () => {
     ).toBe('Permission Required');
   });
 
+  // 【補足】詳細情報が無い（undefined）場合も、汎用の見出しにフォールバックすること。
   it('returns "Permission Required" for undefined', () => {
     expect(getConfirmationTitle(undefined)).toBe('Permission Required');
   });
 });
 
+// 【補足】第 1 引数はツールの表示名（ASK_USER_DISPLAY_NAME）、第 2 引数は状態文字列。
+// 終了状態（Success/Error/Canceled）だけを完了とみなし、実行中・待機中は未完了とする。
 describe('isCompletedAskUserTool', () => {
   it('returns false for non-AskUser tools', () => {
     expect(isCompletedAskUserTool('other-tool', 'Success')).toBe(false);

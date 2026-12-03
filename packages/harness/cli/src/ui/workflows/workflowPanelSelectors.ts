@@ -311,6 +311,9 @@ function isWorkflowAgentEvent(item: WorkflowProgressItem): item is AgentEvent {
   return item.type === 'workflow_agent';
 }
 
+// 【補足】core のエージェントイベントを UI ビューに変換する。状態は done/error/skipped 以外を
+// すべて 'running' として扱う（retry 中も実行中扱い）。`(() => {...})()` は即時実行関数で、
+// switch の結果を const に代入するための書き方。
 function agentEventToView(event: AgentEvent): WorkflowAgentView {
   const status = (() => {
     switch (event.state) {
@@ -363,6 +366,8 @@ function agentEventToView(event: AgentEvent): WorkflowAgentView {
   };
 }
 
+// 【補足】フェーズの状態を所属エージェントから導出する。優先順位:
+// 1 つでも error → 'error' / エージェント 0 件 → 'pending' / 全員 done か skipped → 'done' / それ以外 → 'running'。
 function derivePhaseStatus(
   agents: WorkflowAgentView[],
 ): WorkflowPhaseView['status'] {

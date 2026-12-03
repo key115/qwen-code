@@ -12,6 +12,14 @@ import {
   type SerializableConfirmationDetails,
 } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: プランモード（コードを変更せず計画だけ立てるモード）の終了確認
+// （exit_plan_mode ツールの承認要求）に、計画ファイルの本文 planContent を埋め込む。
+// core 側の確認詳細にはファイルパス planPath しか入っていないことがあるが、SDK/リモートの
+// クライアントはローカルファイルを読めないため、送信前にここで本文を読み込んで添付する。
+// 主な呼び出し元: ui/session/localTuiSessionAdapter.ts。
+// 処理: exit_plan_mode 以外・既に本文あり・パスなし → そのまま返す。読めたら planContent を足した
+// コピーを返す。読み込み失敗はデバッグログに残すだけで元の details を返す（承認フロー自体は止めない）。
+// 型引数 `T extends ... | undefined` により、渡した型と同じ型で返る（呼び出し側でキャスト不要）。
 export function withExitPlanContent<
   T extends SerializableConfirmationDetails | undefined,
 >(details: T, source = 'cli'): T {
@@ -54,6 +62,7 @@ export function withExitPlanContent<
   }
 }
 
+// 【補足】details が exit_plan_mode の確認で、空でない planContent を既に持っていればそれを返す。
 function getExitPlanContent(
   details: SerializableConfirmationDetails | { title?: string } | undefined,
 ): string | undefined {

@@ -28,8 +28,19 @@ import { getSdkPermissionMode } from '../session/permissionMode.js';
 
 import { formatAuthenticationErrorMessage } from './errors.js';
 
+// 【補足】このファイルの役割: 非対話モード（`qwen -p "..."` や SDK 経由の stream-json モード）の出力まわりの共通処理。
+// - stream-json の最初に送る system/init メッセージ（利用可能なツール・MCP サーバー・スラッシュコマンド・
+//   スキル・対応機能一覧など）の組み立て（buildStreamJsonInitMessage）。
+// - 結果メッセージ（type: 'result'）からの終了コード決定とテキスト出力。
+// - 認証失敗など、モデルを呼ばずに返す「合成（synthetic）」の応答メッセージの生成。
+// 主な呼び出し元: headless/headlessSession.ts、session-startup.ts（パッケージ直下）。
+
+// 【補足】init メッセージ用にスラッシュコマンド一覧の準備を待つ上限時間（5 秒）。超えたら現時点の一覧で妥協する。
 const COMMAND_CATALOG_STARTUP_WAIT_MS = 5000;
 
+// 【補足】この CLI が対応しているプロトコル拡張機能の一覧。init メッセージの capabilities として SDK に通知し、
+// SDK 側はこれを見て「この CLI では割り込み受領通知や goal 機能が使えるか」などを判断する（機能ネゴシエーション）。
+// `as const` により配列が読み取り専用のリテラル型のタプルになる。
 export const WIRE_PROTOCOL_CAPABILITIES = [
   'interrupt_receipt_v1',
   'interrupt_cancel_queued_v1',
@@ -53,6 +64,7 @@ export const WIRE_PROTOCOL_CAPABILITIES = [
   'async_user_interaction_v1',
 ] as const;
 
+// 【補足】result メッセージの errors 配列を "; " 区切りの 1 つの文字列にする。errors が無ければ 'Unknown error'。
 export function extractResultErrors(msg: SDKMessage): string {
   const errors =
     'errors' in msg && Array.isArray(msg.errors)
@@ -61,6 +73,7 @@ export function extractResultErrors(msg: SDKMessage): string {
   return errors.join('; ');
 }
 
+// 【補足】result メッセージなら is_error に応じて 1/0 を、それ以外のメッセージなら undefined を返す。
 export function getHeadlessResultExitCode(msg: SDKMessage): number | undefined {
   if (msg.type !== 'result') {
     return undefined;
@@ -74,6 +87,10 @@ export function getHeadlessResultExitCode(msg: SDKMessage): number | undefined {
  */
 // stream-json の結果メッセージに基づいて `process.exitCode` を設定する。
 // stream-json の各利用側で共通となる終了コードの決定処理をまとめる。
+// 【補足】process.exitCode を設定するだけで即終了はしない（Node は処理が終わった時点でこのコードで終了する）。
+// 中断（'Operation aborted'）を 130 にしているのは、Ctrl-C（SIGINT）による終了コード 128+2 の慣例に合わせるため。
+// 【注意: 実装との差異】getHeadlessResultExitCode() は result メッセージなら必ず数値を返すため、
+// else if 側（result かつ success 以外）には実際には到達しない【推測】。
 export function setStreamJsonResultExitCode(msg: SDKMessage): void {
   const exitCode = getHeadlessResultExitCode(msg);
   if (typeof exitCode === 'number') {
@@ -84,6 +101,8 @@ export function setStreamJsonResultExitCode(msg: SDKMessage): void {
   }
 }
 
+// 【補足】`-p` のテキスト出力モードで、最終結果を stdout に書く。成功なら結果テキスト（末尾に改行を補う）、
+// 実行中エラー・最大ターン数到達ならエラー文を書き、終了コードを 1 にする。
 export function writeHeadlessTextResult(
   msg: Extract<SDKMessage, { type: 'result' }>,
   stdout: NodeJS.WriteStream,
@@ -108,11 +127,16 @@ export function writeHeadlessTextResult(
   }
 }
 
+// 【補足】呼び出し元の中断シグナルと 5 秒のタイムアウトのどちらかが発火したら中断される AbortSignal を作る。
+// AbortSignal.any() は複数のシグナルを OR で合成する（Java の CompletableFuture.anyOf に近い発想）。
 function commandCatalogStartupSignal(signal?: AbortSignal): AbortSignal {
   const timeoutSignal = AbortSignal.timeout(COMMAND_CATALOG_STARTUP_WAIT_MS);
   return signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 }
 
+// 【補足】init メッセージに載せるスラッシュコマンド一覧のためのサービスを作る。
+// 準備完了を待つ版を試し、タイムアウトや失敗時は「今ある分だけ」のベストエフォート版に切り替える。
+// ただし呼び出し元自身が中断した場合は、そのまま例外を投げ直して処理を止める。
 async function createCommandServiceForProtocolMetadata(
   config: Config,
   signal?: AbortSignal,
@@ -139,6 +163,9 @@ async function createCommandServiceForProtocolMetadata(
   }
 }
 
+// 【補足】stream-json セッション開始時に SDK へ送る system/init メッセージを組み立てる。
+// MCP サーバーは接続状態を載せ、OAuth 認証が必要で未接続のものは 'needs-auth' とする。
+// hiddenToolName は SDK に見せたくない内部用ツールを一覧から除くための指定。
 export async function buildStreamJsonInitMessage(
   config: Config,
   signal?: AbortSignal,
@@ -203,6 +230,9 @@ export async function buildStreamJsonInitMessage(
   } as SDKMessage;
 }
 
+// 【補足】モデルを実際には呼ばずに、エラー文を「アシスタントの発言」の形にした合成メッセージを作る。
+// 認証失敗時などに、SDK クライアントが通常の応答と同じ形で受け取れるようにするため。
+// usage 等は Anthropic 互換の SDK メッセージ形式に合わせた 0/null のダミー値。
 export function buildSyntheticAssistantErrorMessage(
   config: Config,
   message: string,
@@ -245,6 +275,8 @@ export function buildSyntheticAssistantErrorMessage(
   } as SDKMessage;
 }
 
+// 【補足】エラーを表す合成の result メッセージを作る。subtype は 'success' だが is_error: true で失敗を表す
+// （SDK 側の互換性のための形）。error_code / terminal_reason は値があるときだけ付ける。
 export function buildSyntheticErrorResultMessage(
   config: Config,
   error: unknown,

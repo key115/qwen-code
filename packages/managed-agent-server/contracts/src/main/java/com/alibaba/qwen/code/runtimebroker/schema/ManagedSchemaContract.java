@@ -2,7 +2,13 @@ package com.alibaba.qwen.code.runtimebroker.schema;
 
 import java.util.Set;
 
-/** Closed persistence domains of the fresh Managed Agent schema. */
+/** Closed persistence domains of the fresh Managed Agent schema. （新しい Managed Agent スキーマの、閉じた（列挙済みで追加を許さない）永続化ドメイン定義。） */
+// 【補足】このファイルの役割: DB スキーマに関する「許される値の一覧」を 1 か所で定義する。
+// - TABLES: Managed Agent が使うテーブル名の全集合（スキーマ検証やテナント削除などで網羅性を確認する用途【推測】）。
+// - 各 enum: DB の種別列（operation の種類、受領記録の名前空間など）に入る値。name() の文字列がそのまま
+//   キー計算（ManagedSchemaKeys.operationKey / receiptKey）や DB の値に使われるため、定数名を変更すると
+//   既存データとの互換性が壊れる点に注意。
+// 新しいテーブルや種別を追加する場合は、対応するマイグレーションと合わせてここも更新する。
 public final class ManagedSchemaContract {
     public static final Set<String> TABLES =
             Set.of(
@@ -59,6 +65,8 @@ public final class ManagedSchemaContract {
 
     private ManagedSchemaContract() {}
 
+    // 【補足】永続的な非同期操作（ma_operation）の種類。Session のクローズ・アーカイブ・削除、
+    // 子 Session の開始/終了、出力のアップロード、Workspace の復旧・移行・廃止などが含まれる。
     public enum OperationKind {
         CLOSE,
         ARCHIVE,
@@ -91,6 +99,8 @@ public final class ManagedSchemaContract {
         CANCEL
     }
 
+    // 【補足】リクエスト受領記録（ma_request_receipt）の名前空間。冪等性キー（idempotency key）は
+    // 名前空間＋スコープ（ReceiptScope）ごとに独立して扱われ、同じキーの再送を同一リクエストと判定する。
     public enum ReceiptNamespace {
         SESSION_COMMAND,
         SESSION_CREATE_MODE,
@@ -115,6 +125,7 @@ public final class ManagedSchemaContract {
         CHANNEL
     }
 
+    // 【補足】操作に付随する作業単位（ma_operation_work）の種類。
     public enum WorkKind {
         SESSION,
         RESOURCE,
@@ -123,6 +134,7 @@ public final class ManagedSchemaContract {
         RECOVERY_EVIDENCE
     }
 
+    // 【補足】リソース参照（ma_resource_ref）の所有者の種類。所有者が消えたリソースを GC（回収）する判定に使う【推測】。
     public enum ResourceOwnerKind {
         JOURNAL,
         NATIVE_SNAPSHOT,
@@ -150,6 +162,8 @@ public final class ManagedSchemaContract {
         HARNESS
     }
 
+    // 【補足】テナント単位のガード（ma_tenant_guard）の対象領域。他の enum と違い、DB に入る値は
+    // name() ではなく小文字の value で固定している。
     public enum GuardDomain {
         RUNTIME_PLACEMENT("runtime_placement"),
         OUTPUT_PUBLICATION("output_publication");

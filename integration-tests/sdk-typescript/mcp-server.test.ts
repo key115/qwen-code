@@ -53,8 +53,9 @@ const MCP_ADD_TOOL = 'mcp__test-math-server__add';
 const MCP_MULTIPLY_TOOL = 'mcp__test-math-server__multiply';
 
 // 【補足】ツール呼び出しブロックから「実際に呼ばれたツール名」を取り出す。
-// モデルが汎用の 'tool_call' ツール（別のツールを名前指定で呼び出すための中継ツール）を使った場合は、
-// 本当の対象ツール名が input.name に入っているので、そちらを返す【推測】。それ以外は block.name をそのまま返す。
+// MCP ツールは遅延（deferred）ツールとして扱われ、モデルは 'tool_call'（別のツールを名前指定で呼び出す中継ツール）
+// 経由で呼ぶことがある。その場合、本当の対象ツール名は input.name に入っているので、そちらを返す
+// （詳しくは sdk-mcp-server.test.ts の冒頭説明を参照）。それ以外は block.name をそのまま返す。
 function getInvokedToolName(block: ToolUseBlock): string {
   if (
     block.name !== 'tool_call' ||

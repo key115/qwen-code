@@ -16,6 +16,15 @@
 //! 通知する Chromium と同じである。そのため、イベントの振り分けと OOPIF への
 //! 接続の流れを、スリープやポーリングなしで決まった順序でテストできる。
 
+// 【補足】このファイルの役割: テスト専用（mod.rs で `#[cfg(test)]` 指定）の偽 CDP サーバー。
+// 本物の Chrome を起動せずに、cdp_ws.rs の WebSocket トランスポートや engine.rs のアタッチ処理を検証するために使う。
+// 主な利用箇所: v2_tests.rs（OOPIF・iframe を含むスナップショットのテスト）や cdp_ws.rs のテスト。
+// 使い方の流れ:
+//   1) テストが「コマンド（MockCall）→ 応答（MockReply）」を決めるハンドラー関数を用意する
+//   2) `MockCdpServer::start(handler)` でループバックの空きポートにサーバーを立てる
+//   3) `ws_url()` で得た URL にテスト対象のコードを接続させる
+//   4) サーバーは受信コマンドごとにハンドラーを呼び、イベント → 応答の順で送り返す
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -51,6 +60,7 @@ pub(crate) struct MockReply {
 }
 
 impl MockReply {
+    // 【補足】成功応答（`{"id":..,"result":..}`）を返す場合のヘルパー。
     pub fn ok(result: Value) -> Self {
         Self {
             events: Vec::new(),
@@ -58,6 +68,7 @@ impl MockReply {
         }
     }
 
+    // 【補足】CDP のエラー応答（`{"id":..,"error":{"code","message"}}`）を返す場合のヘルパー。
     pub fn err(code: i64, message: &str) -> Self {
         Self {
             events: Vec::new(),
@@ -72,12 +83,15 @@ impl MockReply {
         Self::err(-32601, &format!("'{method}' wasn't found"))
     }
 
+    // 【補足】応答の前に送るイベントを付け加えるビルダー風メソッド（self を消費して返す）。
     pub fn with_events(mut self, events: Vec<MockEvent>) -> Self {
         self.events = events;
         self
     }
 }
 
+// 【補足】ハンドラーの型。`Arc<dyn Fn(...)>` は「スレッド間で共有できる関数オブジェクト」
+// （Java の `Function<MockCall, MockReply>` を共有参照で持つイメージ）。Send + Sync は別スレッドから呼べることを示す。
 pub(crate) type MockHandler = Arc<dyn Fn(&MockCall) -> MockReply + Send + Sync>;
 
 /// A running mock endpoint. Dropping it aborts the accept loop.
@@ -89,6 +103,13 @@ pub(crate) struct MockCdpServer {
 }
 
 impl MockCdpServer {
+    // 【補足】サーバーを起動する。ポート 0 を指定して OS に空きポートを割り当てさせ、テストの並行実行で衝突しないようにする。
+    // 処理の流れ:
+    //   1) accept ループを tokio タスク（軽量な非同期タスク）として起動
+    //   2) 接続ごとに別タスクで WebSocket ハンドシェイクを行う
+    //   3) テキストメッセージを JSON として解析し、`id` を持つもの（＝コマンド）だけを処理。それ以外は無視
+    //   4) ハンドラーの結果に従い、イベントを先に送ってから、同じ id・同じ sessionId で応答を送る
+    // 送信失敗（クライアント切断）時はそのタスクを終了する。
     pub async fn start(handler: MockHandler) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -154,11 +175,14 @@ impl MockCdpServer {
         Self { addr, accept_task }
     }
 
+    // 【補足】接続先 URL を返す。本物の Chrome のブラウザー用エンドポイントと同じ形のパスにしている。
     pub fn ws_url(&self) -> String {
-        format!("ws://127.0.0.1:{}/devtools/browser/mock", self.addr.port())
+        format!("ws://127.0.0.1:{}/devtools/browser/mock", self.addr.port()) // パス部分は任意（サーバーは見ない）
     }
 }
 
+// 【補足】Drop は Java の close()/finalizer に相当するが、スコープを抜けた時点で確実に呼ばれる（RAII）。
+// テスト終了時に accept ループのタスクを止め、ポートやタスクが残らないようにする。
 impl Drop for MockCdpServer {
     fn drop(&mut self) {
         self.accept_task.abort();

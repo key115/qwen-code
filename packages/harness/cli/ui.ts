@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `@qwen-code/cli/ui` として公開される UI 用の入口（package.json の exports で定義）。
+// 製品側のコードが CLI の TUI（Ink + React で描画するターミナル UI）の中で画面部品を描くときに使う
+// コンポーネント・フック（use〜 で始まる React の関数）・コンテキスト・ユーティリティをまとめて再エクスポートする。
+// パッケージ直下（`@qwen-code/cli`）から分けているのは、UI を使わない利用者が Ink/React を読み込まずに済むようにするため。
+// ここに並ぶ名前が製品コードとの公開契約になるので、削除・改名は外部に影響する。
+
 export {
   AgentDetailView,
   type AgentDetailViewProps,
@@ -24,6 +30,10 @@ export {
 // UI surface for product code that renders inside the CLI's TUI providers.
 // Kept separate from the package root so importing `@qwen-code/cli` never
 // loads Ink or React.
+//
+// 日本語
+// CLI の TUI プロバイダー（React のコンテキスト提供コンポーネント）の内側で描画する製品コード向けの UI 公開面。
+// パッケージ直下と分けておくことで、`@qwen-code/cli` を import しても Ink や React が読み込まれないようにしている。
 export { Box, Newline, Text, useInput, useStdin, useStdout } from 'ink';
 export {
   BaseTabDialog,
@@ -173,6 +183,7 @@ export {
   runExitCleanupWithTimeout,
 } from './src/utils/cleanup.js';
 // Startup operations available to product-owned sessions.
+// 製品側が管理するセッションから利用できる起動時処理（認証試行後・設定初期化後に実行するもの）。
 export {
   runAfterAuthAttemptStartup,
   runAfterConfigInitializedStartup,
@@ -233,6 +244,7 @@ export {
 } from './src/changelog/releaseNotesDialog.js';
 
 // Shared plugin pages and data-driven views for product-owned browser composition.
+// 製品側が独自にプラグインブラウザ画面を組み立てるための、共通のプラグイン関連ページとデータ駆動のビュー。
 export {
   usePluginBrowserState,
   PluginBrowserHelp,

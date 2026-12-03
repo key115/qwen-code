@@ -72,12 +72,25 @@ import java.util.stream.IntStream;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: Managed Agent Server の永続化層（ManagedAgentStore, JdbcManagedSessionStore,
+// エージェント定義ストアなど）を、本物の MySQL に対して検証する大規模な結合テスト（IT）。
+// H2 の MySQL 互換モードでは再現できない、MySQL 固有の挙動に依存する性質をまとめて確認している:
+// - 照合順序 utf8mb4_bin による大文字・小文字の区別、末尾空白（PAD SPACE）の扱い
+// - DATETIME の秒未満精度と接続タイムゾーン（connectionTimeZone）、JVM タイムゾーンの影響
+// - InnoDB の行ロック・ギャップロックによる待機やデッドロック、EXPLAIN による実行計画（インデックス使用）
+// - 別 JVM プロセス（*ProcessFixtureMain）を起動して、プロセス障害・引き継ぎ・再送を再現するシナリオ
+// 接続情報はシステムプロパティ mysql.url / mysql.user / mysql.password（Maven の mysql-integration プロファイルが設定）。
+// @TestMethodOrder + @Order で一部テストの実行順を固定している（JUnit 5 は既定では順序不定）。
+// 各テストは Flyway で db/managed-schema のマイグレーションを適用してから使う。
 @TestMethodOrder(MethodOrderer.OrderAnnotation.class)
 class ManagedAgentMySqlIT {
     private com.alibaba.qwen.code.managedagent.persistence.IsolatedManagedSchemaMySqlTestDatabase
             database;
     private String originalUrl;
 
+    // 【補足】各テストの前に、テスト専用の MySQL データベース（スキーマ）を新規作成し、
+    // システムプロパティ mysql.url をその URL に差し替える。以降 dataSource() はこの隔離 DB に接続する。
+    // テスト後（removeDatabase）は元の URL に戻し、DB を削除する。並行・再実行時のデータ干渉を防ぐため。
     @org.junit.jupiter.api.BeforeEach
     void isolateDatabase() {
         originalUrl = System.getProperty("mysql.url");
@@ -96,6 +109,8 @@ class ManagedAgentMySqlIT {
         }
     }
 
+    // 【補足】「最新ターン」の検索が、同じシーケンス番号を持つ別ストリーム（TASK / SESSION）のイベントを取り違えないことを、
+    // ManagedTurnQueryTest の共通検証ロジックを MySQL 上で再実行して確認する。
     @ParameterizedTest
     @ValueSource(strings = {"TASK", "SESSION"})
     void latestTurnIgnoresOtherStreamsWithTheSameSequence(String streamKind) {
@@ -106,6 +121,10 @@ class ManagedAgentMySqlIT {
                 new ObjectMapper(), streamKind);
     }
 
+    // 【補足】同じ冪等キーでのセッション作成を 2 スレッドから同時に行っても、作られるセッションは 1 つで、
+    // 片方は新規・片方は再送（replayed）になることを確認する（一意制約による競合解決が MySQL で正しく働くか）。
+    // また actor は大文字小文字を区別し（"Actor" と "actor" は別人）、別人が同じキーを使うと
+    // 他人のセッションの存在を漏らさず session_not_found になる。
     @Test
     void concurrentUnboundCreatesReplayForTheirOwnerOnMySql() throws Exception {
         var source = dataSource();
@@ -136,6 +155,8 @@ class ManagedAgentMySqlIT {
                         error -> assertThat(error.getCode()).isEqualTo("session_not_found"));
     }
 
+    // 【補足】ワークスペースセッション作成時に、最初のターンへ「モデル ID・モデルリビジョン・承認モード・承認リビジョン」を
+    // 1 トランザクションで凍結（スナップショット）することを、モデルカタログの各モデル × 各承認モードで確認する。
     @ParameterizedTest
     @ValueSource(strings = {"default", "auto-edit", "yolo"})
     @Order(0)
@@ -197,6 +218,12 @@ class ManagedAgentMySqlIT {
                     null,
                     null);
 
+    // 【補足】MySQL 上でストアの主要機能を一通り動かす総合テスト（スモークテスト）。主な流れ:
+    // 1. 冪等キーの衝突: 同じキーで「未バインド作成」と「ワークスペース作成」を行うと idempotency_conflict。
+    // 2. イベント投影: テキスト差分（"hel" + "lo"）、ツール呼び出し、ターン完了のイベントを追加し、
+    //    materializeNextBatch でメッセージ（"hello"）とツール呼び出し項目に具体化されること、再生ウィンドウ（replay window）の更新。
+    // 3. JdbcManagedSessionStore を 2 インスタンス作り、別プロセスのように振る舞わせて
+    //    書き込み権（writer）の取得・競合・ジャーナルのコミットと再送・封印（seal）後の再取得を確認する。
     @Test
     @Order(1)
     void initializesAndExercisesStoresOnMySql() throws IOException {
@@ -529,6 +556,10 @@ class ManagedAgentMySqlIT {
                                         .isEqualTo("managed_session_writer_conflict"));
     }
 
+    // 【補足】書き込み権のリース期限（lease deadline）が、DB に秒未満の精度で保存され、アプリ側で計算した期限と
+    // 完全一致することを、接続タイムゾーン（LOCAL, UTC, +08:00, Asia/Shanghai）を変えて確認する。
+    // 取得・再送・更新・引き継ぎ（takeover）・封印後の再取得の各場面で検査する。
+    // 精度の切り捨てやタイムゾーン変換のずれがあると、リースが早く切れたり延びたりして、二重書き込みの原因になる。
     @ParameterizedTest
     @ValueSource(strings = {"LOCAL", "UTC", "+08:00", "Asia/Shanghai"})
     @Order(2)
@@ -673,6 +704,7 @@ class ManagedAgentMySqlIT {
         assertLeaseDeadline(jdbc, tenant, session, afterSeal);
     }
 
+    // 【補足】ヘルパー: DB に保存されたリース期限が、付与結果（WriterGrant.leaseUntil）と厳密に等しいことを確認する。
     private static void assertLeaseDeadline(
             JdbcTemplate jdbc, String tenant, String session, WriterGrant grant) {
         Long persisted =
@@ -685,6 +717,14 @@ class ManagedAgentMySqlIT {
         assertThat(persisted).isEqualTo(grant.leaseUntil());
     }
 
+    // 【補足】別 JVM プロセスを使った障害復旧シナリオ（ManagedSessionStoreProcessFixtureMain が各動作を実行する）:
+    // 1. commit-and-crash: 書き込み権を取ってコミットした直後にプロセスが異常終了する。
+    // 2. リース期限切れを待つ（awaitLeaseExpiry）。
+    // 3. takeover: 別プロセスが書き込み権を引き継ぐ。
+    // 4. replay: 以前のコミットの再送が同じ結果を返す。
+    // 5. stale-write: 古い書き込み権でのコミットは拒否される。
+    // 6. restore: 引き継いだ側がセッションを復元できる。
+    // 各プロセスは成功時に D1_PROCESS_*_OK を出力し、それを assertProcess で確認する。
     @Test
     @Order(3)
     void independentProcessesRecoverACommittedSessionAfterOwnerLoss() throws Exception {
@@ -717,6 +757,9 @@ class ManagedAgentMySqlIT {
                 .isEqualTo(1);
     }
 
+    // 【補足】大文字・小文字だけが異なるテナント ID（"case-xxxx" と "CASE-XXXX"）が完全に別テナントとして扱われ、
+    // 互いのセッションが見えないことを確認する。MySQL の既定照合順序（大文字小文字を区別しない）だと
+    // 同一視されてテナント分離が破れるため、utf8mb4_bin が効いていることの確認になる。
     @Test
     @Order(4)
     void isolatesTenantsThatDifferOnlyByCase() {
@@ -775,6 +818,8 @@ class ManagedAgentMySqlIT {
                 .containsExactly(upper.sessionId());
     }
 
+    // 【補足】別プロセスでセッション作成後に異常終了させ（終了コード 23）、既定ワークスペースが変わった後で
+    // 別プロセスから同じ冪等キーで再送しても、最初に束縛（binding）された元のワークスペースで応答することを確認する。
     @Test
     @Order(5)
     void replaysOriginalWorkspaceBindingAcrossJvmAfterDefaultChanges() throws Exception {
@@ -870,6 +915,8 @@ class ManagedAgentMySqlIT {
         }
     }
 
+    // 【補足】ワークスペース ID・actor・冪等キーがすべて大文字小文字を区別して扱われること、
+    // 同じキーでも actor が違えば別の要求として扱われることを MySQL 上で確認する。
     @Test
     @Order(6)
     void workspaceActorAndCommandKeysStayCaseSensitiveOnMySql() {
@@ -994,6 +1041,8 @@ class ManagedAgentMySqlIT {
         }
     }
 
+    // 【補足】Runtime Broker（ランタイムの割り当て・管理を行う部品）の JDBC リポジトリ群が、Flyway で作った本番スキーマ上でも
+    // 共通の契約テスト（JdbcRepositoryContract）を満たすことを確認する。
     @Test
     @Order(7)
     void runtimeBrokerRepositoriesKeepTheirContractOnFlywaySchema() throws Exception {
@@ -1012,6 +1061,11 @@ class ManagedAgentMySqlIT {
                 "f-" + UUID.randomUUID().toString().replace("-", "").substring(0, 6));
     }
 
+    // 【補足】拡張レコード（モニター実行などのタスク記録）のジャーナル投影の検証。
+    // 1. 共通フィクスチャ（ManagedExtensionProjectionContractTest）のリビジョン列を順にコミットし、タスク一覧へ投影されること。
+    // 2. 拒否されたコミットはリソース行も含めてロールバックされ、同じコマンド ID で再送すると新規として処理されること。
+    // 3. 500 件のレコードがあるセッションで EXPLAIN を取り、初回リビジョンの確認がインデックスを使い全件走査しないこと。
+    // 【推測】Stage H は設計上の段階名。
     @Test
     @Order(8)
     void projectsStageHRecordsAndRollsBackARefusedOne() throws Exception {
@@ -1148,6 +1202,8 @@ class ManagedAgentMySqlIT {
                 .containsExactly("idx_ma_record_operation");
     }
 
+    // 【補足】セッション削除が始まった（DELETING）後は、レコードのコミット自体は成功しても、
+    // ジャーナルには新しい行を書かないことを確認する（削除対象に新しい履歴を追加しない）。
     @Test
     @Order(9)
     void journalsNothingAfterTheSessionIsDeleted() throws Exception {
@@ -1334,6 +1390,9 @@ class ManagedAgentMySqlIT {
         assertThat(events).endsWith("session.deleted").doesNotContain("task.updated");
     }
 
+    // 【補足】レコードのコミットとセッション削除の受付が、セッション行のロックで正しく直列化されることを確認する。
+    // 別接続でレコード行をロックしてコミットを待たせ、その間に削除を試みると、削除はコミットの完了を待つ。
+    // コミットが本当にロック待ちで止まっていることは、MySQL のプロセス一覧（実行中ステートメントの経過時間）で確かめる。
     @Test
     @Order(9)
     void serializesDeletionBehindTheRecordCommit() throws Exception {
@@ -1490,6 +1549,8 @@ class ManagedAgentMySqlIT {
         assertThat(agents.requireSession(tenant, session).status()).isEqualTo("DELETING");
     }
 
+    // 【補足】セッション操作（クローズなど）の受付（admit）→ 処理権の取得（claim）→ 完了（complete）の流れを MySQL 上で確認する。
+    // 同じ操作の重複受付、ワーカー間の取り合い、書き込み権のリースとの待ち合わせなどを扱う。
     @Test
     @Order(10)
     void admitsClaimsAndCompletesSessionOperationsOnMySql() throws InterruptedException {
@@ -1708,6 +1769,8 @@ class ManagedAgentMySqlIT {
         assertThat(journals.hasLiveWriter(tenant, leaseSessionId)).isFalse();
     }
 
+    // 【補足】ターン一覧が新しい順にページングされることを確認する。ターン ID の比較はバイナリ照合順序（バイト列比較）で行われ、
+    // utf8mb4_bin の PAD SPACE（末尾空白を無視する）挙動により SQL では同一視される値を、Java 側で拒否することも確認する。
     @Test
     @Order(11)
     void pagesTurnsNewestFirstOnMySql() {
@@ -1800,6 +1863,10 @@ class ManagedAgentMySqlIT {
                 .isEmpty();
     }
 
+    // 【補足】別テナントのセッションに対する「最初の書き込み権取得」（INSERT IGNORE INTO ma_session_head）を
+    // 2 スレッドで同時に行っても、InnoDB のギャップロックでデッドロックしないことの回帰テスト。
+    // JdbcTemplate のサブクラスで INSERT 直前に両スレッドを待ち合わせ、同時実行を確実に起こしている。
+    // 他テストの行がギャップに影響しないよう、専用のデータベース（first_writer_...）を作って使う。
     @Test
     @Order(12)
     void firstWriterAcquisitionsForDifferentTenantsDoNotDeadlock() throws Exception {
@@ -1881,6 +1948,8 @@ class ManagedAgentMySqlIT {
         }
     }
 
+    // 【補足】JVM のタイムゾーン（-Duser.timezone）を UTC / Asia/Tokyo に変えた別プロセスで、出力保持（retention）の時計と
+    // 書き込みガードが DB 時刻基準で動き、JVM のタイムゾーンに影響されないことを確認する（O4_RETENTION_CLOCK_OK を期待）。
     @ParameterizedTest
     @ValueSource(strings = {"UTC", "Asia/Tokyo"})
     @Order(12)
@@ -1920,6 +1989,7 @@ class ManagedAgentMySqlIT {
         }
     }
 
+    // 【補足】ヘルパー: 指定テーブルのテナント・セッション内の行数を数える。ma_public_event はタスクストリーム（TASK）のみ数える。
     private static int count(JdbcTemplate jdbc, String table, String tenant, String session) {
         Integer rows =
                 jdbc.queryForObject(
@@ -1935,6 +2005,8 @@ class ManagedAgentMySqlIT {
         return rows == null ? 0 : rows;
     }
 
+    // 【補足】元のワークスペースを保持していた側が、現在の実行権限（authority）を持たなくても復旧できることを、
+    // 共通の契約テスト WorkspaceRecoveryContract（通常復旧・運用者による準備・共有実行）で MySQL 上で確認する。
     @Test
     @Order(11)
     void originalWorkspaceHoldersRecoverWithoutCurrentAuthority() throws Exception {
@@ -1964,6 +2036,8 @@ class ManagedAgentMySqlIT {
                 source, jdbc, store, authority);
     }
 
+    // 【補足】フック（Hook）実行の受付が、セッションの過去の Hook レコードを全件読まずに（インデックスだけで）行われることを、
+    // ストアが実際に発行した SQL の EXPLAIN（実行計画）で確認する。履歴が増えても受付が遅くならないことの保証。
     @Test
     @Order(12)
     void admitsHookExecutionsWithoutReadingTheirHistoryOnMySql() throws Exception {
@@ -2057,6 +2131,7 @@ class ManagedAgentMySqlIT {
         }
     }
 
+    // 【補足】エージェント定義も、大文字小文字だけが異なるテナント間で分離されていることを確認する。
     @Test
     @Order(13)
     void isolatesDefinitionTenantsByCaseOnMySql() {
@@ -2108,6 +2183,7 @@ class ManagedAgentMySqlIT {
         assertThat(otherReplay.definition()).isEqualTo(otherCreated.definition());
     }
 
+    // 【補足】エージェント定義の作成・更新の冪等キーが大文字小文字を区別することを確認する。
     @Test
     @Order(13)
     void keepsDefinitionCommandKeysCaseSensitiveOnMySql() {
@@ -2141,6 +2217,10 @@ class ManagedAgentMySqlIT {
         assertThat(replaySecond.definition()).isEqualTo(second.definition());
     }
 
+    // 【補足】エージェント定義の同時更新で、後から来た側（loser）が 409 agent_revision_conflict になることを確認する。
+    // 手順: loser のトランザクションが最新リビジョン（1）を読んだ直後に、別接続の winner が更新をコミットするよう
+    // JdbcTemplate の query をフックして割り込ませる。その後、loser の冪等キーが「使用済み」として残らず、
+    // 再試行可能（retryable）であることも確認する。
     @Test
     @Order(13)
     void reportsDefinitionRevisionConflictsAndLeavesTheKeyRetryableOnMySql() {
@@ -2261,6 +2341,7 @@ class ManagedAgentMySqlIT {
         assertThat(store.latest(tenant, agentId).orElseThrow().revision()).isEqualTo(3);
     }
 
+    // 【補足】ヘルパー: WorkspaceCreationProcessFixtureMain を別 JVM で起動する。接続情報や動作は W0_* 環境変数で渡す。
     private static Process startWorkspaceProcess(String action, String tenant, String sessionId)
             throws IOException {
         String java =
@@ -2288,6 +2369,7 @@ class ManagedAgentMySqlIT {
         return builder.start();
     }
 
+    // 【補足】ヘルパー: 別プロセス用の固定テナント・セッションの行を、参照の依存順（ref → resource → journal → head）に削除する。
     private static void cleanupProcessFixture(JdbcTemplate jdbc) {
         Object[] scope = {
             ManagedSessionStoreProcessFixtureMain.TENANT,
@@ -2303,6 +2385,8 @@ class ManagedAgentMySqlIT {
                 "DELETE FROM ma_session_head" + " WHERE tenant_id = ? AND session_id = ?", scope);
     }
 
+    // 【補足】ヘルパー: 異常終了したプロセスの書き込みリースが、DB 時刻（SQL_NOW）で期限切れになるまで最大 10 秒ポーリングする。
+    // アプリ側の時計ではなく DB の時刻で判定するのは、本番の引き継ぎ判定と同じ基準にするため。
     private static void awaitLeaseExpiry(JdbcTemplate jdbc) throws InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
         while (System.nanoTime() < deadline) {
@@ -2320,6 +2404,8 @@ class ManagedAgentMySqlIT {
         throw new AssertionError("the crashed writer lease did not expire");
     }
 
+    // 【補足】ヘルパー: ManagedSessionStoreProcessFixtureMain を別 JVM で起動する。実行する動作は D1_PROCESS_ACTION で指定する。
+    // クラスパスは surefire/failsafe が設定するものを優先し、無ければ現在の java.class.path を使う。
     private static Process startStoreProcess(String action) throws IOException {
         String java =
                 Path.of(System.getProperty("java.home"), "bin", isWindows() ? "java.exe" : "java")
@@ -2342,6 +2428,7 @@ class ManagedAgentMySqlIT {
         return builder.start();
     }
 
+    // 【補足】ヘルパー: 子プロセスの終了を待ち、終了コードと出力中の目印文字列（marker）を確認する。
     private static void assertProcess(Process process, int exitCode, String marker)
             throws Exception {
         boolean finished = process.waitFor(30, TimeUnit.SECONDS);
@@ -2357,6 +2444,10 @@ class ManagedAgentMySqlIT {
         }
     }
 
+    // 【補足】スキル（skills: エージェントに渡す手順書）をリソースとして公開し、
+    // 同じ内容の再公開は同一結果（冪等）、別インスタンスのストアからも同じ内容・ダイジェストで読めることを確認する。
+    // 保存済みバイト列を書き換えると managed_session_resource_corrupt で拒否される（改ざん検知）。
+    // スキル名に中国語（评审）を含め、マルチバイト文字の往復も確認している。
     @Test
     void publishesAndReadsStaticSkillResourcesAcrossStoreInstances() throws IOException {
         DriverManagerDataSource source = dataSource();
@@ -2391,6 +2482,7 @@ class ManagedAgentMySqlIT {
         return System.getProperty("os.name", "").toLowerCase().contains("win");
     }
 
+    // 【補足】ヘルパー: システムプロパティの接続情報で MySQL への DataSource を作る（BeforeEach で隔離 DB の URL に差し替え済み）。
     private static DriverManagerDataSource dataSource() {
         return new DriverManagerDataSource(
                 required("mysql.url"),
@@ -2398,6 +2490,7 @@ class ManagedAgentMySqlIT {
                 System.getProperty("mysql.password", ""));
     }
 
+    // 【補足】ヘルパー: Supplier（引数なしで値を返す関数）を 1 トランザクション内で実行して結果を返す。<T> はジェネリクスの型パラメータ。
     private static <T> T inTransaction(TransactionTemplate transactions, Supplier<T> operation) {
         return transactions.execute(status -> operation.get());
     }
@@ -2413,6 +2506,7 @@ class ManagedAgentMySqlIT {
         }
     }
 
+    // 【補足】ヘルパー: 必須のシステムプロパティを読み、未設定なら即座に失敗させる（設定漏れを分かりやすくするため）。
     private static String required(String name) {
         String value = System.getProperty(name);
         if (value == null || value.isBlank()) {

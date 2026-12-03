@@ -13,6 +13,13 @@
 //! 受け付ける範囲だけである。ここから安全なクライアントメソッドを生成する。
 //! 各プラットフォームが実行時に提供する、より広いスキーマは引き続き個別に管理する。
 
+// 【補足】このファイルの役割: デスクトップ操作系 MCP ツール（画面取得、ウィンドウ状態、クリック、ドラッグ、
+// スクロール、文字入力、キー操作、クリップボードなど 19 個）の契約を定義する。
+// - contracts(): lib.rs の manifest() から呼ばれ、マニフェストに追加される。
+// - 各ツールは下の contract::<入力型, 出力型>() ヘルパーで作り、原則 PortableSubset（3 OS 共通の狭いスキーマ）。
+//   clipboard_read/clipboard_write/paste/select_text だけは CanonicalRuntime（実行時スキーマそのもの）に上書きしている。
+// - list_windows はマニフェストに載せず、実行時専用のスキーマと検証関数だけをここで提供する（lib.rs から利用）。
+// - 説明文（英語の文字列）は MCP の tools/list で LLM に見せる文面なので変更してはいけない。
 use crate::{
     ActionResult, ClickInput, ClipboardReadInput, ClipboardReadOutput, ClipboardWriteInput,
     ClipboardWriteOutput, CursorAction, CursorPositionOutput, CursorSemantics, DesktopStateOutput,
@@ -49,6 +56,8 @@ pub fn contracts() -> Vec<ToolContract> {
     ]
 }
 
+// 【補足】list_windows の z_index の説明文（LLM・クライアント向け）。訳: 「値が大きいほど手前にある。
+// null は重なり順を観測できないことを意味し、呼び出し側は配列の並び順から順序を推測したり null を 0 とみなしたりしてはならない」。
 const Z_INDEX_DESCRIPTION: &str = "Higher values are closer to the front. Null means the provider cannot observe stacking order; callers must not infer an order from array position or treat null as zero.";
 
 // Keep this schema deliberately narrow: platform window records have additive
@@ -83,6 +92,9 @@ pub(crate) fn list_windows_success_output_schema() -> serde_json::Value {
     })
 }
 
+// 【補足】list_windows の成功結果を検証する（lib.rs の validate_success_output から呼ばれる）。
+// windows が配列であり、各要素に z_index があって整数か null であることだけを確認し、他のフィールドは自由に許す。
+// `?` で Err を即座に返し、format! の {index} はエラー位置（何番目のウィンドウか）を示す。
 pub(crate) fn validate_list_windows_output(value: serde_json::Value) -> Result<(), String> {
     let windows = value
         .get("windows")
@@ -101,6 +113,8 @@ pub(crate) fn validate_list_windows_output(value: serde_json::Value) -> Result<(
     Ok(())
 }
 
+// 【補足】クリップボードの読み取り。内容（平文テキスト）はプライバシー上機微なので、テレメトリに残さないと説明している。
+// 同じ読み取りでも内容が変わりうるので idempotent: false。
 fn clipboard_read() -> ToolContract {
     let mut contract = contract::<ClipboardReadInput, ClipboardReadOutput>(
         "clipboard_read",
@@ -118,6 +132,8 @@ fn clipboard_read() -> ToolContract {
     contract
 }
 
+// 【補足】クリップボードへの書き込み（テキスト／画像ファイル／ファイル URL のいずれか 1 つ）。
+// 既存のクリップボード内容を置き換えるので destructive: true。
 fn clipboard_write() -> ToolContract {
     let mut contract = contract::<ClipboardWriteInput, ClipboardWriteOutput>(
         "clipboard_write",
@@ -135,6 +151,9 @@ fn clipboard_write() -> ToolContract {
     contract
 }
 
+// 【補足】ToolContract を組み立てる共通ヘルパー（cursor_tools.rs の同名関数とほぼ同じだが、
+// こちらは注釈とカーソル演出の種別を呼び出し側が指定でき、schema_mode は PortableSubset が既定）。
+// assert_eq! で入力型のツール名と name の一致を確認し、取り違えを防ぐ。
 fn contract<I: ToolInput, O: ToolOutput>(
     name: &str,
     description: &str,
@@ -158,6 +177,10 @@ fn contract<I: ToolInput, O: ToolOutput>(
     }
 }
 
+// 【補足】ここから下は各ツールの契約。引数は「ツール名」「説明（LLM 向けの英語文）」「機能トークン」
+// 「MCP 注釈（read_only/destructive/idempotent/open_world）」「カーソル演出の種別」。
+// 例: get_desktop_state はメイン画面全体をネイティブ解像度でキャプチャする読み取り専用ツール。
+// 観測のたびに結果が変わるため idempotent は false。
 fn get_desktop_state() -> ToolContract {
     contract::<GetDesktopStateInput, DesktopStateOutput>(
         "get_desktop_state",
@@ -238,6 +261,8 @@ fn get_cursor_position() -> ToolContract {
 }
 
 fn move_cursor() -> ToolContract {
+    // 【補足】ここから下の操作系ツールの成功結果はすべて共通の ActionResult 型（outputs.rs）。
+    // lib.rs の ACTION_RESULT_TOOLS と対応している。
     contract::<MoveCursorInput, ActionResult>(
         "move_cursor",
         "Move the real OS pointer in get_desktop_state coordinates.",
@@ -267,6 +292,8 @@ fn set_window_frame() -> ToolContract {
     )
 }
 
+// 【補足】メニューのパス（例: ["File", "Save As…"]）を 1 階層ずつ実際の UI と照合して最後の項目を実行する。
+// 見つからない・曖昧・無効などの場合は安全側に失敗し、画面座標によるクリックへ代替しない（fail closed）。
 fn invoke_menu() -> ToolContract {
     contract::<InvokeMenuInput, ActionResult>(
         "invoke_menu",
@@ -346,6 +373,7 @@ fn set_value() -> ToolContract {
     )
 }
 
+// 【補足】paste と select_text は macOS 専用。共通ヘルパーで作った後に platforms と schema_mode を上書きしている。
 fn paste() -> ToolContract {
     let mut tool = contract::<PasteInput, ActionResult>(
         "paste",

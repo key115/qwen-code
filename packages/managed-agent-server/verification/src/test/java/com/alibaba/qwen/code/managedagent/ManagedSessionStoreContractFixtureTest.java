@@ -1,4 +1,10 @@
 package com.alibaba.qwen.code.managedagent;
+// 【補足】このファイルの役割: Managed Session ストア API（Hosted Harness＝TypeScript 側がサーバー＝Java 側へ Session の
+// 状態を書き込む内部 HTTP API）の契約を、共有フィクスチャ
+// packages/core/src/managed-runtime/contracts/managed-session-store-v1.fixtures.json と突き合わせる契約テスト。
+// - ヘッダー名・各種上限値・イベント種別・エラー分類（HTTP ステータス＋エラーコード）・genesis トランザクションのバイト列が、
+//   Java 側の定数（ManagedSessionStoreModels など）と完全一致することを確認する。
+// - どちらかの言語だけ値を変えると、本番で Harness の書き込みがサーバーに拒否されるため、このテストで早期に検出する。
 
 import com.alibaba.qwen.code.managedagent.api.TenantContextFilter;
 import com.alibaba.qwen.code.managedagent.contracts.persistence.ManagedExtensionRecords;
@@ -25,8 +31,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ManagedSessionStoreContractFixtureTest {
     private static final ObjectMapper JSON = new ObjectMapper();
+    // 【補足】クラス読み込み時に共有フィクスチャの場所を一度だけ探しておく（static フィールドの初期化）。
     private static final Path FIXTURE = findFixture();
 
+    // 【補足】契約バージョンが 1 であること、ヘッダー（テナント ID と Writer トークン）と上限値の「キー集合」が期待どおりで、
+    // 各値が Java 側の定数と一致することを確認する。キー集合も比較するので、フィクスチャに新しいキーが追加されたのに
+    // Java 側が対応していない場合も検出できる。
     @Test
     void consumesSharedHeadersAndLimits() throws IOException {
         JsonNode contract = read();
@@ -75,6 +85,12 @@ class ManagedSessionStoreContractFixtureTest {
                 contract.required("eventKinds"));
     }
 
+    // 【補足】バイト列の完全一致を確認する:
+    // 1. 各リソースの UTF-8 文字列から、Base64・バイト長・SHA-256 ダイジェストを Java で再計算してフィクスチャと一致させる。
+    // 2. genesis（Session 作成時の最初の）トランザクション: 要約（レコード数 2、イベント 0、operation=session.create、
+    //    各種ダイジェストは無し）がレコード本体と矛盾しないこと。
+    // 3. レコードを Jackson で 1 行ずつ JSON 化して改行で連結した JSON Lines が、フィクスチャのバイト列・長さ・ダイジェストと
+    //    一致すること（＝TS 側と Java 側で JSON のシリアライズ結果がバイト単位で同じ）。
     @Test
     void reconstructsSharedExactBytesAndDigests() throws IOException {
         JsonNode contract = read();
@@ -136,6 +152,9 @@ class ManagedSessionStoreContractFixtureTest {
                         .required("contentDigest").textValue());
     }
 
+    // 【補足】エラー分類の対応表（名前 → HTTP ステータス＋エラーコード）を Java 側で組み立て、フィクスチャと完全一致させる。
+    // Harness はこのコードを見て再試行するか諦めるかを決めるため、両言語でずれてはならない。
+    // LinkedHashMap は挿入順を保つ Map（Java 標準）。
     @Test
     void consumesSharedErrorClassifications() throws IOException {
         Map<String, ExpectedError> expected = new LinkedHashMap<>();
@@ -190,6 +209,7 @@ class ManagedSessionStoreContractFixtureTest {
         return JSON.readTree(FIXTURE.toFile());
     }
 
+    // 【補足】JSON オブジェクトのフィールドを順序付き Map に変換する（キー集合の比較用）。
     private static Map<String, JsonNode> fieldNames(JsonNode object) {
         Map<String, JsonNode> fields = new LinkedHashMap<>();
         object.properties().forEach(field -> fields.put(field.getKey(),
@@ -197,6 +217,7 @@ class ManagedSessionStoreContractFixtureTest {
         return fields;
     }
 
+    // 【補足】user.dir から最大 6 階層さかのぼって共有フィクスチャを探す。見つからなければ AssertionError。
     private static Path findFixture() {
         Path current = Path.of(System.getProperty("user.dir"))
                 .toAbsolutePath();
@@ -222,6 +243,7 @@ class ManagedSessionStoreContractFixtureTest {
         }
     }
 
+    // 【補足】期待するエラー（HTTP ステータスとエラーコード）の組。record は Java 16+ の不変データクラス。
     private record ExpectedError(int status, String code) {
     }
 }

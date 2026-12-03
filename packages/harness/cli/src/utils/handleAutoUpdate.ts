@@ -15,6 +15,14 @@ import {
   TransientMessageType,
 } from './events.js';
 
+// 【補足】このファイルの役割: CLI の新バージョン確認・自動更新の進捗イベント（updateEventEmitter）を、
+// TUI の表示状態に結び付ける。主な呼び出し元: ui/AppContainer.tsx（React の useEffect 内で登録し、
+// 戻り値の解除関数をクリーンアップで呼ぶ想定）。
+// - update-received: 更新情報を受信 → 更新中ならスピナー表示用に status='updating' を設定。
+// - update-failed  : 失敗 → 直前の情報に失敗状態とメッセージを書き込む。
+// - update-success : 成功 → 更新情報を消し、成功の一時メッセージを 10 秒表示。
+// - update-info    : 情報メッセージ → 会話履歴に INFO 行として追加。
+// setUpdateInfo は React の state setter で、値そのもの、または「前の値を受け取って新しい値を返す関数」を渡せる。
 export function setUpdateHandler(
   addItem: (item: Omit<HistoryItem, 'id'>, timestamp: number) => void,
   setUpdateInfo: (

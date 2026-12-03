@@ -11,9 +11,17 @@
 //! ツールがこれらの情報を送るのは、動作を視覚的に伝えるためであり、送信は
 //! ベストエフォートとする。認可、ディスパッチ、入力の送達、ツールの結果には影響しない。
 
+// 【補足】このファイルの役割: エージェントカーソル（AI が今どんな操作をしているかを画面上で見せる仮想カーソル）の
+// 「演出の語彙」を定義する。ツール呼び出し（名前 + 引数）を、クリック・ドラッグ・入力などの少数の動作種別に分類し、
+// カーソルのアニメーション（1 回再生／ループ／押しっぱなし）や対象（AX 要素・ピクセル座標・ブラウザ等）を決める。
+// - classify_cursor_semantics(): crates/cua-driver-core/src/cursor_events.rs から呼ばれ、カーソル表示用イベントを作る。
+// - CursorSemantics は lib.rs の ToolContract.cursor_semantics としてマニフェストにも載る。
+// あくまで見た目のための情報で、ツールの実行可否や結果には一切影響しない（上の //! 参照）。
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+// 【補足】CursorAction: カーソル演出の動作種別（12 種類）。JSON では snake_case の文字列（"click" など）になる。
+// #[default] 付きの Idle が Default::default() の値（Java の enum には既定値の概念がないので補足）。
 #[derive(
     Debug,
     Clone,
@@ -47,6 +55,8 @@ pub enum CursorAction {
 }
 
 impl CursorAction {
+    // 【補足】全種別の一覧。テスト canonical_vocabulary_is_complete_and_unique で漏れ・重複がないことを確認している。
+    // Rust の enum には Java の values() に相当する標準機能がないため、手で列挙している。
     pub const ALL: [Self; 12] = [
         Self::Idle,
         Self::Observe,
@@ -62,6 +72,7 @@ impl CursorAction {
         Self::System,
     ];
 
+    // 【補足】ワイヤー形式（JSON）と同じ文字列表現を返す。`const fn` はコンパイル時にも評価できる関数。
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Idle => "idle",
@@ -79,6 +90,9 @@ impl CursorAction {
         }
     }
 
+    // 【補足】動作種別ごとのアニメーション再生方式:
+    //   Idle → Resting（静止）/ 観測・スクロール・転送・録画 → Loop（繰り返し）/
+    //   ドラッグ・文字入力 → Held（操作中は保持）/ クリック・キー・移動・アプリ・システム → OneShot（1 回だけ再生）
     pub const fn playback(self) -> CursorPlayback {
         match self {
             Self::Idle => CursorPlayback::Resting,
@@ -90,6 +104,7 @@ impl CursorAction {
         }
     }
 
+    // 【補足】アニメーション 1 回分の長さ（秒）。Idle は 4 秒、Click は 0.67 秒、その他は 1.6 秒。
     pub const fn duration_secs(self) -> f64 {
         match self {
             Self::Idle => 4.0,
@@ -108,6 +123,7 @@ impl CursorAction {
     }
 }
 
+// 【補足】CursorPlayback: アニメーションの再生方式（上の playback() の戻り値）。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum CursorPlayback {
@@ -117,6 +133,8 @@ pub enum CursorPlayback {
     Loop,
 }
 
+// 【補足】CursorDelivery: 入力の届け方。Background はウィンドウを前面に出さずに裏で操作、
+// Foreground は実際にウィンドウを前面にしてマウス・キー入力を送る。カーソルの見せ方を変えるのに使う。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum CursorDelivery {
@@ -133,6 +151,8 @@ impl CursorDelivery {
     }
 }
 
+// 【補足】CursorTarget: 操作対象の種類。Ax = アクセシビリティ（AX）要素、Pixel = 画面座標、
+// Browser = ブラウザ操作、Desktop = デスクトップ／ウィンドウ全体。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum CursorTarget {
@@ -142,6 +162,8 @@ pub enum CursorTarget {
     Desktop,
 }
 
+// 【補足】CursorReducedMotion: OS の「視差効果を減らす（reduce motion）」設定への追従方法。
+// Auto = OS 設定に従う（既定）、On = 常に動きを減らす、Off = 減らさない。
 #[derive(
     Debug,
     Clone,
@@ -162,6 +184,8 @@ pub enum CursorReducedMotion {
     Off,
 }
 
+// 【補足】CursorThemeSelection: 選択されたカーソルテーマ（theme_id）と reduced_motion の組。
+// #[serde(default)] により JSON で reduced_motion を省略すると Auto になる。uniffi::Record は他言語に構造体として公開する指定。
 #[derive(
     Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq, uniffi::Record,
 )]
@@ -182,6 +206,8 @@ impl CursorTarget {
     }
 }
 
+// 【補足】CursorSemantics: 1 回のツール呼び出しに対するカーソル演出情報。
+// delivery / target は判別できない場合 None で、その場合 JSON にキー自体を出さない（skip_serializing_if）。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq, Hash)]
 pub struct CursorSemantics {
     pub action: CursorAction,
@@ -213,6 +239,14 @@ impl CursorSemantics {
 /// それを使って変換する。未知のツールとカーソル管理用の
 /// ツールには、誤解を招く合図を作らず `None` を返す。
 pub fn classify_cursor_semantics(name: &str, args: &Value) -> Option<CursorSemantics> {
+    // 【補足】分類の手順:
+    //   1. ツール名から動作種別（action）を決める。カーソル設定系ツールと未知のツールは None を返して終了
+    //      （カーソル設定を変える操作でカーソル自身がアニメーションしないように）
+    //   2. 対象（target）を決める: browser_* → Browser、ウィンドウ枠変更・メニュー → Desktop、
+    //      引数に element_index / element_token（AX 要素の指定）があれば Ax、x/y 座標があれば Pixel、それ以外は Desktop
+    //   3. 届け方（delivery）を決める: delivery_mode または delivery の文字列、無ければ真偽値の background から判断。
+    //      どれも無い／未知の値なら None
+    // `match` は Java の switch 式に相当し、`|` で複数の文字列をまとめて 1 つの分岐にしている。
     let action = match name {
         "get_desktop_state"
         | "get_window_state"
@@ -312,11 +346,13 @@ pub fn classify_cursor_semantics(name: &str, args: &Value) -> Option<CursorSeman
     })
 }
 
+// 【補足】テスト: 動作種別の語彙と、ツール呼び出しの分類結果を検証する。
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
+    // 【補足】12 種類すべての文字列表現が重複なく揃っていること（ALL への追加漏れや文字列の重複を検出）。
     #[test]
     fn canonical_vocabulary_is_complete_and_unique() {
         let mut names = std::collections::BTreeSet::new();
@@ -326,6 +362,9 @@ mod tests {
         assert_eq!(names.len(), 12);
     }
 
+    // 【補足】引数から対象と届け方が正しく判定されること。
+    // 例: AX 要素 + background → Ax/Background、browser_click は座標があっても Browser、
+    // set_window_frame は x/y を含んでも Desktop（名前による判定が座標判定より優先される）。
     #[test]
     fn classifier_uses_resolved_target_and_delivery() {
         assert_eq!(
@@ -371,6 +410,7 @@ mod tests {
         );
     }
 
+    // 【補足】カーソル設定系ツールは演出対象外（None）であること。
     #[test]
     fn cursor_configuration_does_not_animate_itself() {
         assert_eq!(

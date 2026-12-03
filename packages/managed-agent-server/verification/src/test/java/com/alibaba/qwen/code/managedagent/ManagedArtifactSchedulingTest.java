@@ -1,4 +1,10 @@
 package com.alibaba.qwen.code.managedagent;
+// 【補足】このファイルの役割: ManagedArtifactConfiguration が登録する定期実行タスク（@Scheduled 相当）の
+// スレッド割り当てを検証するテスト。特に MessageMaterializer（公開イベントをメッセージ単位にまとめる定期処理）が、
+// 他の遅いタスク（ツール結果の公開データ読み出し＝ManagedToolResultProjector など）に巻き込まれて止まらないことを確認する。
+// - Spring のスケジューラーは既定ではスレッド 1 本を共有するため、1 つのタスクが長時間ブロックすると
+//   他の全タスクが止まる。そこで各処理に専用のスケジューラー（スレッドプール）を割り当てる設計になっている。
+// - 各テストは最小限の Spring コンテキスト（AnnotationConfigApplicationContext）を手で組み立てて実際にタイマーを動かす。
 
 import com.alibaba.qwen.code.managedagent.config.ManagedAgentProperties;
 import com.alibaba.qwen.code.managedagent.config.ManagedArtifactConfiguration;
@@ -32,10 +38,18 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class ManagedArtifactSchedulingTest {
+    // 【補足】@EnableScheduling を有効にするだけの空の設定クラス。コンテキストに登録すると @Scheduled が動き出す。
     @Configuration
     @EnableScheduling
     static class SchedulingHarness {}
 
+    // 【補足】ツール結果の投影処理が「元の公開データの読み出し（readResource）」で止まっている間も、
+    // MessageMaterializer は動き続けることを検証する。
+    // 1. 公開データストアを Mockito の spy 相当（spiedInstance + defaultAnswer）で包み、readResource が呼ばれたら
+    //    entered を解除して release まで最大 5 秒ブロックさせる（遅いストレージの再現）。
+    // 2. 投影待ちの操作（TOOL_RESULT_PROJECTION）を PENDING に戻して、投影タスクがすぐ readResource に到達するようにする。
+    // 3. AgentStateStore をモックにし、MessageMaterializer が materializeNextBatch を呼んだ回数を数える。
+    // 4. コンテキストを起動し、投影がブロックした後 450ms の間に materialized の回数が増えていれば合格。
     @Test
     void slowOriginalPublicationReadDoesNotStallMessageMaterializer() throws Exception {
         var fixture = ToolPublicationStoreTest.apiFixture();
@@ -108,6 +122,8 @@ class ManagedArtifactSchedulingTest {
         }
     }
 
+    // 【補足】ThreadPoolTaskScheduler をモックにして、scheduleWithFixedDelay に設定値（events.materializeInterval＝10ms）が
+    // そのまま渡されることを verify で確認する。
     @Test
     void messageMaterializerTaskSchedulesAtTheTypedInterval() {
         // The typed property, not a hardcoded constant, is the cadence:
@@ -134,6 +150,9 @@ class ManagedArtifactSchedulingTest {
     // 別の長時間実行の @Scheduled タスクで Spring Boot 共有の単一スレッドスケジューラーを占有する。
     // その間もマテリアライズ処理が専用プールで繰り返し動く必要がある。公開とプレビューの保留テスト
     // では、遅いタスクは別の専用スケジューラーにいるため、このケースは検証できない。
+    // 【補足】手順: DefaultPoolHog（既定の共有スケジューラー上で動く @Scheduled タスク）が共有スレッドを占有した状態で
+    // 500ms 待ち、その間も materialize の回数が増えること、かつ実行スレッド名が専用プールの接頭辞
+    // "message-materialize-" で始まることを確認する。
     @Test
     void materializerKeepsPassingWhileTheSharedDefaultPoolIsParked()
             throws Exception {
@@ -188,6 +207,9 @@ class ManagedArtifactSchedulingTest {
         }
     }
 
+    // 【補足】共有スケジューラーを占有するためのテスト用 Bean。50ms 間隔で起動され、parked を解除した後
+    // release されるまで（最大 30 秒）スレッドを握り続ける。ラッチは static volatile にして、
+    // Spring が生成するインスタンスとテストコードの間で共有・可視化している。
     static class DefaultPoolHog {
         static volatile CountDownLatch parked;
         static volatile CountDownLatch release;

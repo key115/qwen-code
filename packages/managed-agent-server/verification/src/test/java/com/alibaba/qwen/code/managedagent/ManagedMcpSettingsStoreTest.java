@@ -1,4 +1,11 @@
 package com.alibaba.qwen.code.managedagent;
+// 【補足】このファイルの役割: Session ごとの MCP サーバー設定（hosted-mcp-settings。どの MCP サーバーを
+// 有効／無効／削除済みにしたか）の保存と読み出し（ManagedMcpSettings）を、Spring Boot＋H2 で検証するテスト。
+// - 設定は config_install ドメインのレコードとして Session ジャーナルに追記され、ManagedMcpSettings.find() が
+//   索引（ma_session_record）と本体（ma_resource）を突き合わせて最新の設定を返す。
+// - 読み出し時に本体の改ざん・不整合（長さ・ダイジェスト・スコープ違い）を検出すること、
+//   書き込み時にプランモードや実行中 Turn と衝突しないことも確認する。
+// ManagedMcpSettingsMySqlIT がこのクラスを継承し、同じテストを MySQL で実行する。
 
 import com.alibaba.qwen.code.managedagent.contracts.persistence.ManagedExtensionRecords;
 import com.alibaba.qwen.code.managedagent.contracts.session.AgentStateStore;
@@ -48,6 +55,14 @@ class ManagedMcpSettingsStoreTest {
     @Qualifier("managedAgentTransactionManager")
     @Autowired private PlatformTransactionManager transactionManager;
 
+    // 【補足】一連の流れを検証する:
+    // 1. 設定（docs サーバー enabled）をコミット → find() で同じ内容が読める。
+    // 2. disabled に更新 → 新しく作った JdbcTemplate でも読める（キャッシュに頼らず DB から読む）。他テナントからは null。
+    // 3. 診断用の読み出し（diagnosticConfigRef / readRecordResource）も同じ内容を返し、他テナントからは空。
+    // 4. hasMcpServers(): 無効化されていても Shell プロファイルの Session は「MCP の後始末義務がある」ので true。
+    //    エージェント定義が見つからない場合は例外、READ プロファイルでは false。
+    // 5. 古い前提（revision 2 を first から作る）の書き込みは拒否され、設定は disabled のまま。
+    // 6. 本体のバイト列を壊すと find() が例外を投げる（壊れたデータを黙って返さない）。
     @Test
     void settingsSurviveReaderRecreationAndDisabledSelectionsRetainTheMcpOwnerObligation() throws Exception {
         String id = UUID.randomUUID().toString();
@@ -91,6 +106,9 @@ class ManagedMcpSettingsStoreTest {
         assertThatThrownBy(() -> ManagedMcpSettings.find(jdbc, "tenant", id)).isInstanceOf(RuntimeException.class);
     }
 
+    // 【補足】@ValueSource の文字列ごとに 1 回ずつ実行するパラメータ化テスト。
+    // 索引行のテナント／Session／ドメイン／レコード ID のどれか 1 つでも正規の値と違えば、find() は null
+    // （設定なし）を返すことを確認する。別の行を誤って読まないための厳密なキー一致の検証。
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"tenant", "session", "domain", "id"})
     void findRequiresTheCanonicalRecordKeyAndAllRawScopeFields(String mismatch) throws Exception {
@@ -114,6 +132,8 @@ class ManagedMcpSettingsStoreTest {
         assertThat(ManagedMcpSettings.find(jdbc, "tenant", id)).isNull();
     }
 
+    // 【補足】索引は正しいが、指す本体が欠落・スコープ違い・長さ／ダイジェスト不一致・リビジョン不一致の場合は、
+    // null ではなく InvalidRecordException で失敗することを確認する（データ破損を「設定なし」と誤認しないため）。
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"missing", "tenant", "session", "workspace", "length", "digest", "revision"})
     void canonicalLookupStillRejectsCorruptOrUnjoinedSettingsResources(String corruption) throws Exception {
@@ -147,6 +167,7 @@ class ManagedMcpSettingsStoreTest {
                 .isInstanceOf(ManagedExtensionRecords.InvalidRecordException.class);
     }
 
+    // 【補足】MCP 設定（従来経路）では、リビジョンを重ねてもリソース参照行（ma_resource_ref）は 1 行のまま置き換わることを確認する。
     @Test
     void legacySettingsRevisionsReplaceTheirProjectionRowInsteadOfAccumulating() throws Exception {
         String id = UUID.randomUUID().toString();
@@ -172,6 +193,9 @@ class ManagedMcpSettingsStoreTest {
                 Integer.class, id)).isEqualTo(1);
     }
 
+    // 【補足】削除済みサーバーの「墓標（tombstone、state=removed の記録）」の保持数に上限があることを確認する。
+    // 有効 32 件＋削除済み 64 件（64KiB 未満）は保存・読み出しでき、そこへ削除済みを 1 件足すと require() が拒否する。
+    // 墓標が無制限に増えて設定レコードが肥大化するのを防ぐため。
     @Test
     void boundsRetainedTombstonesAtThePersistenceBoundary() throws Exception {
         String id = UUID.randomUUID().toString();
@@ -194,6 +218,9 @@ class ManagedMcpSettingsStoreTest {
                 .isInstanceOf(ManagedExtensionRecords.InvalidRecordException.class);
     }
 
+    // 【補足】(1) サーバー定義に起動コマンド（command。秘匿され得る「レシピ」）を含む設定はコミットできない。
+    // (2) previousRecordRef のダイジェストが前のレコードと一致しない（前任が壊れている）設定もコミットできない。
+    // どちらの場合も保存済みの設定は変わらない。
     @Test
     void recipesAndBrokenPredecessorsCannotCommitAnOverride() throws Exception {
         String id = UUID.randomUUID().toString();
@@ -217,6 +244,11 @@ class ManagedMcpSettingsStoreTest {
         assertThat(ManagedMcpSettings.find(jdbc, "tenant", id)).isEqualTo(json.readTree(first.toString()));
     }
 
+    // 【補足】ロック待ちと「勝者の結果を読む」ことの検証:
+    // 1. 別トランザクションで ma_session 行を SELECT ... FOR UPDATE でロックし、プランモードを有効にする。
+    // 2. そのロック中に仮想スレッド（Java 21 の virtual thread）で設定のコミットを開始 → 100ms では終わらない（ロック待ち）。
+    // 3. ロック側がコミットした後、待っていたコミットはプランモード有効を読み取り unsupported_feature で拒否される。
+    // 古い値で判定して通してしまう（lost update）ことがないことを確かめている。
     @Test
     void intentWaitsForThePlanAdmissionRowLockAndReadsItsCommittedWinner() throws Exception {
         String id = UUID.randomUUID().toString();
@@ -251,6 +283,9 @@ class ManagedMcpSettingsStoreTest {
         assertThat(ManagedMcpSettings.find(jdbc, "tenant", id)).isNull();
     }
 
+    // 【補足】コミット直前に再確認される条件: プランモード有効なら unsupported_feature、
+    // 受付済み（ACCEPTED）の Turn があれば turn_active で拒否。Turn が COMPLETED になればコミットできる。
+    // Turn 実行中に MCP 設定が変わると、モデルが使えるツールが途中で変わってしまうため。
     @Test
     void settingsIntentRechecksPlanAndTurnAdmissionBeforeItCommits() throws Exception {
         String id = UUID.randomUUID().toString();
@@ -274,6 +309,7 @@ class ManagedMcpSettingsStoreTest {
         assertThat(ManagedMcpSettings.find(jdbc, "tenant", id)).isEqualTo(json.readTree(first.toString()));
     }
 
+    // 【補足】ジャーナルを開いて Session を作り、公開（PUBLIC）のワークスペース Shell Session の列値に書き換える。
     private ExtensionRecordJournal publicJournal(String id) {
         var journal = new ExtensionRecordJournal(store, "tenant", "workspace", id).open();
         jdbc.update("UPDATE ma_session SET session_kind='PUBLIC', agent_id='qwen-code', workspace_id=?,"
@@ -285,6 +321,8 @@ class ManagedMcpSettingsStoreTest {
         return journal;
     }
 
+    // 【補足】docs サーバー 1 件の MCP 設定レコードを作る。revision 1 は add コマンド（サーバー定義付き）、
+    // それ以外は disable コマンドで、previous があれば previousRecordRef にそのハッシュ参照を入れる。
     private ObjectNode settings(long revision, String state, JsonNode previous) throws Exception {
         String operation = UUID.randomUUID().toString();
         ObjectNode result = json.createObjectNode().put("kind", "hosted-mcp-settings").put("schemaVersion", 1)
@@ -307,6 +345,8 @@ class ManagedMcpSettingsStoreTest {
         return result;
     }
 
+    // 【補足】有効系 live 件＋削除済み removed 件のサーバーを持つ設定を作る（上限検証用）。
+    // serverRevision の 9_007_199_254_740_990 は JavaScript の安全な整数上限（2^53-1）付近の値で、ID も最大長 128 文字にして最大サイズを作る。
     private ObjectNode settingsWithServers(int live, int removed) {
         String operation = UUID.randomUUID().toString();
         ObjectNode result = json.createObjectNode().put("kind", "hosted-mcp-settings").put("schemaVersion", 1)

@@ -4,6 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: hosted-workspace-tool-turn.ts の HostedWorkspaceToolTurn（マネージド実行で
+// モデルが 1 ターンに出したツール呼び出しバッチを検証・承認・フック実行・永続化・Runtime へのディスパッチ
+// まで行うクラス）の振る舞いを網羅的に検証する単体テスト（vitest）。
+// テストの組み立て方:
+// 1. Session（会話の永続記録）は openManagedSession() で一時ディレクトリ上に本物を作る（ローカル JSONL ジャーナル）。
+// 2. リモートの Runtime（ワークスペースでツールを実際に動かす側）への窓口 Broker は vi.mock でモック化し、
+//    各テストが broker.prepare / execute / acquire などの戻り値を差し替えて「Runtime がこう答えたら」を再現する。
+// 3. commit コールバックは assistant / tool_result メッセージを Session に書き込む関数で、失敗注入にも使う。
+// 頻出用語: recovery-blocked＝結果を証明できないので推測せず HostedToolRecoveryRequiredError で止めて回復待ちにする、
+// re-drive / replay＝再起動後に同じターンを再実行しても副作用を二重に起こさない（exactly-once）こと、
+// Action＝ユーザーへの承認リクエスト（action.changed イベント）、Hook＝PreToolUse 等のユーザー定義フック、
+// profile＝'hosted-workspace-files/1' のような「そのセッションで宣言・許可するツール集合」の版名。
+// 関連: hosted-tool-approval.ts（承認）、hosted-hook-session.ts（フック）、hosted-skill-catalog.ts（Skill）。
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -121,6 +134,9 @@ import {
   WORKSPACE_CAPABILITY_DIGEST,
 } from './managed-workspace-activation.js';
 
+// 【補足】vi.hoisted() は vi.mock() より先に評価される（vi.mock はファイル先頭に巻き上げられるため）。
+// Broker の各メソッドを vi.fn() として 1 か所に集め、モッククラスと各テストの両方から同じ関数を参照できるようにする。
+// Java でいえば、テスト全体で共有する Mockito の mock インスタンスに相当する。
 const broker = vi.hoisted(() => ({
   capabilityDigest:
     'sha256:7df3981fa14b397fe09f6ba84ed0c096c71902394da667bf47f3b315866e7f91',
@@ -150,10 +166,17 @@ const broker = vi.hoisted(() => ({
 // child_run's shell kind and monitor_run are enabled by the H3 enablement
 // slice (#13856); a case that needs a gate shut closes it here, per test,
 // per the same harness the core suites use.
+//
+// 日本語
+// child_run の shell 種別と monitor_run は H3 有効化スライス（#13856）で有効になっている。
+// ゲートを閉じた状態が必要なケースは、コア側のテストと同じ仕組みに従い、ここでテストごとに閉じる。
+// 【補足】afterEach で必ず true に戻すので、あるテストで閉じても他のテストには漏れない。
 const enablement = vi.hoisted(() => ({
   childRun: true,
   monitorRun: true,
 }));
+// 【補足】HostedWorkspaceBroker クラスを、上の broker オブジェクトの vi.fn() に委譲する偽物に置き換える。
+// importOriginal で本物のモジュールを読み込み、HostedWorkspaceBrokerRejection などのクラスは本物のまま使う。
 vi.mock('./hosted-workspace-broker.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./hosted-workspace-broker.js')>()),
   HostedWorkspaceBroker: class {
@@ -161,6 +184,10 @@ vi.mock('./hosted-workspace-broker.js', async (importOriginal) => ({
     readonly capabilityDigest = broker.capabilityDigest;
     // Like the real client: the claim is recorded before the acquire
     // request leaves, so a lost reply still names it.
+    //
+    // 日本語
+    // 本物のクライアントと同じく、acquire リクエストを送る前に claim（マウント取得の申請 ID）を記録する。
+    // そうすれば応答が失われても、どの claim だったかを名指しできる。
     private claim?: string;
     mountClaim = () => this.claim;
     toolMeasurements = broker.toolMeasurements;
@@ -202,6 +229,10 @@ vi.mock(
       // #13856: the production gates admit monitor_run and the shell kind;
       // a test that needs either shut closes it per test, never the other
       // way around.
+      //
+      // 日本語
+      // #13856: 本番のゲートは monitor_run と shell 種別を受け入れる。どちらかを閉じたいテストは
+      // テストごとに閉じる（逆に「普段閉じていて開ける」運用にはしない）。
       assertManagedSessionDomainEnabled: (
         domain: Parameters<typeof actual.assertManagedSessionDomainEnabled>[0],
       ) => {
@@ -214,6 +245,10 @@ vi.mock(
       },
       // H4b: record commits gate per kind; the admission mock above keeps
       // its plain-domain meaning, this one carries the commit side.
+      //
+      // 日本語
+      // H4b: レコードのコミットは種別ごとにゲートされる。上の受け付け（admission）側のモックは
+      // ドメイン単位の意味のまま残し、こちらはコミット側を担当する。
       assertManagedSessionChildRunKindEnabled: (kind: string) => {
         if (kind === 'shell' && !enablement.childRun) {
           throw new actual.ManagedSessionRecordError(
@@ -225,16 +260,26 @@ vi.mock(
     };
   },
 );
+// 【補足】各テストで beforeEach が作り直す共有状態。root は一時ディレクトリ、session は本物の ManagedSession、
+// harness は Session 実行権の管理ハンドル、turn がテスト対象、commit はメッセージ書き込み関数。
 let root: string;
 let session: ManagedSession;
 let harness: ReturnType<typeof createManagedHarnessHandle>;
 let turn: HostedWorkspaceToolTurn;
 let commit: ConstructorParameters<typeof HostedWorkspaceToolTurn>[4];
+// 【補足】messageFitsInline は「このメッセージが Session Store にインライン保存できるサイズか」を答える関数。
+// 既定は true で、サイズ超過時の挙動を試すテストだけが false を返すよう差し替える。
 const messageFitsInline = vi.fn<
   ConstructorParameters<typeof HostedWorkspaceToolTurn>[5]
 >(() => true);
 let waiters: HostedApprovalWaiters;
 let expectWritesStopped: boolean;
+// 【補足】テスト用に HostedWorkspaceToolTurn を組み立てるヘルパー。
+// - shell: true なら Shell ツール用のオプション（resources / assertWritable）を渡す
+// - approval: 承認モード（default / auto-edit / auto / yolo 等）とタイムアウト・権限ルール
+// - hooks / skills: フックセッションと Skill カタログ（省略時は無し）
+// - planMode: 'public' は公開 Plan モード、'member' はチームメンバー用 Plan モード
+// コンストラクタ引数が多い（位置引数で 10 個）ので、ほとんどのテストはこのヘルパー経由で生成する。
 function createTurn(
   shell = false,
   approval?: {
@@ -280,6 +325,8 @@ function createTurn(
     },
   );
 }
+// 【補足】既定のツール呼び出しバッチ: call-0 が read_file、call-1 が edit（どちらも file.txt 対象）。
+// parts はモデル応答に含まれる functionCall パート（@google/genai の Part 型）で、calls と 1 対 1 に対応する。
 const calls = ['read_file', 'edit'].map((name, index) => ({
   name,
   callId: `call-${index}`,
@@ -294,6 +341,8 @@ const parts: Part[] = calls.map((call) => ({
   functionCall: { id: call.callId, name: call.name, args: call.args },
 }));
 
+// 【補足】各テストの前に、モックをリセットして一時ディレクトリ上に新しい Session を作り、
+// Broker の既定応答（prepare は乱数 ID、execute は 'original result' の成功）を設定してから turn を作る。
 beforeEach(async () => {
   vi.resetAllMocks();
   broker.capabilityDigest = WORKSPACE_CAPABILITY_DIGEST;
@@ -386,19 +435,23 @@ beforeEach(async () => {
   waiters = new HostedApprovalWaiters();
   turn = createTurn();
 });
+// 【補足】各テストの後片付け: 閉じたゲートを戻し、turn と Session を閉じて一時ディレクトリを消す。
 afterEach(async () => {
   // Restores the production default a case closed on purpose.
+  // （訳）テストが意図的に閉じた本番既定値を元に戻す。
   enablement.childRun = true;
   enablement.monitorRun = true;
   await turn?.close();
   vi.restoreAllMocks();
   // A Session whose writes stopped cannot record its own close.
+  // （訳）書き込みが停止した Session は自分の close を記録できない（なので close が reject されることを期待する）。
   if (expectWritesStopped)
     await expect(session.close()).rejects.toThrow(/writes stopped/);
   else await session?.close();
   await rm(root, { recursive: true, force: true });
 });
 
+// 【補足】テスト用の公開済み静的 Skill カタログ（'review' という Skill を 1 つだけ持つ）。
 const publishedSkills = () =>
   new HostedSkillCatalog([
     {
@@ -409,6 +462,9 @@ const publishedSkills = () =>
     },
   ]);
 
+// 【補足】公開済み Skill の読み込みは Runtime を使わず、承認（Action）も作らずに Session へ永続化されることを、
+// Plan モード 3 種類それぞれで検証する。さらに finish() 後に作り直した turn で resumeCommittedResults() しても
+// Broker.acquire が呼ばれない（＝再実行でも Runtime を使わない）ことを確認する。
 it.each(['none', 'public', 'member'] as const)(
   'loads a published static Skill durably without Runtime execution or approval (Plan: %s)',
   async (planMode) => {
@@ -461,6 +517,9 @@ it.each(['none', 'public', 'member'] as const)(
   },
 );
 
+// 【補足】複数 Skill の出力合計がツール出力予算（setToolOutputBudget）を超える場合、モデルに渡す切り詰め後の
+// テキストがそのまま永続化されることを検証する。再生（replay）時に切り捨てた本文が復活すると、
+// モデルが見た内容と記録が食い違うため。診断情報（delivery: 'partial'）も記録されることを確認する。
 it('persists the model-facing Skill batch budget so replay cannot restore discarded text', async () => {
   await enableManagedExecutionDiagnostics(session);
   const body = 'FIRST_MARKER' + 'x'.repeat(400 * 1024) + 'LAST_MARKER';
@@ -532,6 +591,9 @@ it('persists the model-facing Skill batch budget so replay cannot restore discar
   ]);
 });
 
+// 【補足】Plan モード・メンバー Plan・不正引数・resident プロファイルの各理由でバッチが拒否されたとき、
+// 拒否の受け付け記録（refusal admission）が診断に残り、巻き添えで実行されなかった呼び出しは
+// 結果不明（unknown）として扱われることを検証する。
 it.each(['plan', 'member', 'invalid', 'resident'] as const)(
   'records the refusal admission and leaves collateral calls unknown (%s)',
   async (reason) => {
@@ -589,6 +651,8 @@ it.each(['plan', 'member', 'invalid', 'resident'] as const)(
   },
 );
 
+// 【補足】同じバッチの別呼び出しに不正 Unicode（孤立サロゲート）がある場合でも、フック（PreToolUse）による
+// 拒否の分類（policy / invalid / collateral）が正しく保たれることを検証する。
 it.each(['policy', 'invalid', 'collateral'] as const)(
   'keeps Hook refusal classification when a sibling has invalid Unicode (%s)',
   async (reason) => {
@@ -648,6 +712,8 @@ it.each(['policy', 'invalid', 'collateral'] as const)(
   },
 );
 
+// 【補足】read 系の診断に、実行時点のワークスペース cwd（readWorkspaceContext の結果）から解決したパスが
+// 記録されることを検証する。cwd 情報が無い場合（null）はパスも null になる。
 it.each([
   [{ cwdRelative: 'docs', contextRevision: '7' }, 'docs/file.txt'],
   [null, null],
@@ -687,6 +753,8 @@ it.each([
   },
 );
 
+// 【補足】Runtime が計測した実行メトリクス（tool.measured イベント）は、モデルへの結果配信（tool_result の
+// コミット）が失敗する前に永続化されることを検証する。配信失敗時にも計測が失われないようにするため。
 it('persists frozen executor measurements before model result delivery fails', async () => {
   await enableManagedExecutionDiagnostics(session);
   broker.capabilityDigest = MEASURED_WORKSPACE_CAPABILITY_DIGEST;
@@ -742,6 +810,8 @@ it('persists frozen executor measurements before model result delivery fails', a
   ).toBeUndefined();
 });
 
+// 【補足】Skill と Workspace ツール（write_file 等）が混在したバッチは、承認フックやディスパッチより前に
+// 丸ごと拒否されることを検証する（Skill の読み込みと副作用のある書き込みを同一バッチで扱わない設計）。
 it('refuses a mixed Skill and Workspace batch before approval Hooks or tool dispatch', async () => {
   const fire = vi.fn<HostedHookSession['fire']>().mockResolvedValue(undefined);
   turn = createTurn(
@@ -786,6 +856,8 @@ it('refuses a mixed Skill and Workspace batch before approval Hooks or tool disp
   ).toBe(false);
 });
 
+// 【補足】未知の Skill 名や不正な引数の Skill 呼び出しは、何も実行せずに「モデルが直せる」エラーとして
+// 永続化されることを検証する。
 it.each([{ skill: 'unknown' }, { skill: 'review', args: '--post' }])(
   'persists a correctable Skill refusal without executing anything: %j',
   async (args) => {
@@ -810,6 +882,8 @@ it.each([{ skill: 'unknown' }, { skill: 'review', args: '--post' }])(
   },
 );
 
+// 【補足】大きな Skill 本文を含む手動バッチで、0 件または 1 件の結果だけコミットされた状態から回復しても、
+// 元の出力予算内で同じ結果が再現されることを検証する。
 it.each([0, 1])(
   'recovers a large manual Skill batch after %i results committed within its original budget',
   async (committedResults) => {
@@ -875,6 +949,7 @@ it.each([0, 1])(
   },
 );
 
+// 【補足】Skill の呼び出し制限（model_invocable / user_invocable）とバッチ全体の拒否が、回復時にも保持されることを検証する。
 it.each([
   { model_invocable: false, isClientInitiated: false },
   { user_invocable: false, isClientInitiated: true },
@@ -933,6 +1008,8 @@ it.each([
   },
 );
 
+// 【補足】assistant メッセージはコミット済みだが tool_result がまだの状態から回復したとき、
+// 元の Skill 本文を再構築して結果をコミットできることを検証する。
 it('recovers the original Skill body after the assistant commits but its result does not', async () => {
   await enableManagedExecutionDiagnostics(session);
   const skills = publishedSkills();
@@ -994,6 +1071,7 @@ it('recovers the original Skill body after the assistant commits but its result 
   expect(evidence.observations[0].skill?.pin).toMatch(/^[0-9a-f]{64}$/);
 });
 
+// 【補足】Skill 混在バッチの拒否結果がコミットされる前に中断しても、回復時に同じ拒否が再現されることを検証する。
 it('preserves a mixed-batch Skill refusal when its result was not committed', async () => {
   const skills = publishedSkills();
   const originalCommit = commit;
@@ -1044,6 +1122,8 @@ it('preserves a mixed-batch Skill refusal when its result was not committed', as
   expect(broker.execute).not.toHaveBeenCalled();
 });
 
+// 【補足】静的 Skill に対して PreToolUse フックが deny / ask を返した場合、その判断が保持され、
+// 承認リクエスト（Action）は作られないことを検証する。
 it.each(['deny', 'ask'] as const)(
   'preserves a PreToolUse %s for a static Skill without creating an Action',
   async (permissionDecision) => {
@@ -1086,6 +1166,7 @@ it.each(['deny', 'ask'] as const)(
   },
 );
 
+// 【補足】PreToolUse の updatedInput で別の Skill が選ばれた場合、新たな承認なしでその Skill が読み込まれることを検証する。
 it('loads the Skill selected by PreToolUse updatedInput without a new approval', async () => {
   const skills = new HostedSkillCatalog([
     {
@@ -1130,6 +1211,9 @@ it('loads the Skill selected by PreToolUse updatedInput without a new approval',
   expect(broker.execute).not.toHaveBeenCalled();
 });
 
+// 【補足】永続化の順序を検証: 最初のディスパッチ前にバッチ全体（assistant メッセージ）をコミットし、
+// 各呼び出しの結果は解決（モデルへ返す）前に受領記録（receipt）としてコミットする。
+// この順序が崩れるとクラッシュ後に「実行したのに記録が無い」状態が生じる。
 it('commits the whole batch before the first dispatch and each receipt before resolving it', async () => {
   const original = harness.resolveAwaitRuntime.bind(harness);
   vi.spyOn(harness, 'resolveAwaitRuntime').mockImplementation(
@@ -1176,10 +1260,16 @@ it('commits the whole batch before the first dispatch and each receipt before re
   expect(broker.release).toHaveBeenCalledOnce();
 });
 
+// 【補足】Broker が release を 409 runtime_session_held（バックグラウンド実行が Runtime を保持中）で断っても、
+// ターンは正常に完了し、Runtime の後始末は Session の close 時に持ち越されることを検証する。
 it('settles the turn over a held Runtime and owes it to the close (#13856)', async () => {
   // The broker refuses the routine release with the designed hold: a live
   // background run keeps its Runtime, the turn settles clean, and the
   // Session's close owes the drain.
+  //
+  // 日本語
+  // Broker は通常の release を「保持（hold）」という設計どおりの理由で拒否する: 生きているバックグラウンド実行が
+  // Runtime を保持し続けるので、ターン自体はきれいに完了し、その後の排出（drain）は Session の close が引き受ける。
   broker.release.mockRejectedValueOnce(
     new HostedWorkspaceBrokerRejection(409, 'runtime_session_held'),
   );
@@ -1189,6 +1279,7 @@ it('settles the turn over a held Runtime and owes it to the close (#13856)', asy
   expect(turn.runtimeHeld).toBe(true);
 });
 
+// 【補足】既知の制約（R27-1）の固定テスト: フック付きターンでは Runtime が保持されても heldRuntimeTurns に登録されない。
 it('never registers a held Runtime for a Hook-configured turn (R27-1 known gap)', async () => {
   // Every producer of session.heldRuntimeTurns keys on runtimeHeld, and a
   // Hook turn cannot set it: finish() skips broker.release() when hooks are
@@ -1198,6 +1289,14 @@ it('never registers a held Runtime for a Hook-configured turn (R27-1 known gap)'
   // keeps that drain from being mistaken for a fix of the Hook shape; lifting
   // it needs a keep-READY drain, which the terminal release here cannot be
   // (a deterministic owner would get a RELEASED tombstone, R13-1/R14-1).
+  //
+  // 日本語
+  // session.heldRuntimeTurns を作る処理はすべて runtimeHeld を鍵にしているが、フック付きターンはそれを立てられない:
+  // フックが設定されていると finish() は broker.release() を呼ばないため、`held` を設定する 409 runtime_session_held の
+  // catch が実行されない。したがって v2 の close の drain はこの形に届かず、detach は依然として recovery-required で止まる。
+  // この「生成側の事実」を固定しておくことで、drain をフック形の修正と誤解しないようにする。これを解消するには
+  // READY を維持する drain が必要だが、ここでの終端 release はそれになれない
+  // （決定的な所有者は RELEASED の墓標を受け取ってしまう。R13-1/R14-1）。
   turn = createTurn(
     false,
     undefined,
@@ -1213,9 +1312,14 @@ it('never registers a held Runtime for a Hook-configured turn (R27-1 known gap)'
   expect(turn.runtimeHeld).toBe(false);
 });
 
+// 【補足】busy 拒否時に「正直さの契約（honesty contract）」＝証明できない結果を成功扱いしないこと、が守られるかを検証する。
 it('keeps the honesty contract for a busy refusal (#13856)', async () => {
   // The unproven busy refusal keeps its exact old meaning: the turn cannot
   // prove its outcome, so the Session parks — only the held arm is soft.
+  //
+  // 日本語
+  // 証明できない busy 拒否は従来の意味をそのまま保つ: ターンは結果を証明できないので Session は停止（park）する。
+  // 柔らかく扱うのは「保持（held）」の場合だけ。
   broker.release.mockRejectedValueOnce(
     new HostedWorkspaceBrokerRejection(409, 'runtime_session_busy'),
   );
@@ -1227,6 +1331,10 @@ it('keeps the honesty contract for a busy refusal (#13856)', async () => {
   expect(turn.runtimeHeld).toBe(false);
 });
 
+// 【補足】Shell 実行の受領（receipt）シナリオを組み立てて検証する共通ヘルパー。mode で Broker 側の異常を再現する:
+// normal＝正常 / abandoned・mismatched＝放棄や不一致の応答 / truncated・large＝出力の切り詰め / sentinel＝
+// 切り詰め文言を含む本物の出力 / lost-admission・lost-reserve＝受け付けや予約の応答喪失。
+// どの場合でも「元の Shell 公開（publication）だけを使い、再生結果が元と一致し、tool.receipt が 1 件だけ」を確認する。
 async function shellReceiptScenario(
   mode:
     | 'normal'
@@ -1515,6 +1623,8 @@ async function shellReceiptScenario(
   ).toHaveLength(1);
 }
 
+// 【補足】Full Access（yolo モード）の Shell は通常の承認 Action を作らずに、永続的な結果記録と再生時の受領確認まで
+// 進むことを検証する（foregroundOnly＝フォアグラウンド専用レーンでも同じ）。
 it.each([false, true])(
   'runs Full Access Shell without ordinary Actions through durable result and replay acceptance (foreground-only: %s)',
   async (foregroundOnly) => {
@@ -1523,6 +1633,8 @@ it.each([false, true])(
   },
 );
 
+// 【補足】Broker 側で各種の異常（上の shellReceiptScenario の mode 参照）が起きても、元の Shell 公開（publication）
+// だけが使われ、二重公開や別の出力への差し替えが起きないことを検証する。
 it.each([
   'normal',
   'abandoned',
@@ -1537,10 +1649,13 @@ it.each([
   (mode) => shellReceiptScenario(mode),
 );
 
+// 【補足】SSH 接続のフォアグラウンド Shell 出力が、元のキャプチャと ACK（受領確認）を通じて公開されることを検証する。
 it('publishes foreground SSH Shell output through its original capture and ACK', async () => {
   await shellReceiptScenario('normal', true);
 });
 
+// 【補足】「確実に開始されなかった（not_started が証明済み）」Shell にも永続的な受領記録が残ることを検証する。
+// 記録が無いと、再起動後に「実行されたかもしれない」として回復待ちになってしまう。
 it('records a durable receipt for a proven unstarted Shell', async () => {
   const call = {
     ...calls[0],
@@ -1618,6 +1733,8 @@ it('records a durable receipt for a proven unstarted Shell', async () => {
   expect(broker.acknowledgeV3).not.toHaveBeenCalled();
 });
 
+// 【補足】バッチ内の後続呼び出しの予約（grant reserve）が失敗したとき、先に予約済みで未開始と証明できる
+// 予約を close_not_started で閉じることを検証する（予約の取りこぼしで容量が詰まるのを防ぐ）。
 it('closes proven unstarted reservations after a later batch reservation fails', async () => {
   const shellCalls = [0, 1].map((index) => ({
     ...calls[index],
@@ -1704,6 +1821,9 @@ it('closes proven unstarted reservations after a later batch reservation fails',
   expect(broker.executeV3).not.toHaveBeenCalled();
 });
 
+// 【補足】入力・意図（intent）・待機チェックポイント・結果のいずれの永続化に失敗しても、勝手に「完了」扱いを
+// でっち上げず HostedToolRecoveryRequiredError で止まり、Runtime も release しないことを検証する。
+// spyOn で各段階の書き込みだけを失敗させている。
 it.each(['input', 'intent', 'wait', 'result'] as const)(
   'blocks without inventing settlement after %s persistence failure',
   async (point) => {
@@ -1745,6 +1865,8 @@ it.each(['input', 'intent', 'wait', 'result'] as const)(
   },
 );
 
+// 【補足】複数バッチにまたがっても、ディスパッチ前に必ず tool.intent イベントで正確な入力（argsRef）を
+// 固定してから Broker.execute が呼ばれることを検証する。再実行時に同じ入力であることを保証するため。
 it('anchors every exact input through an intent before dispatch across multiple batches', async () => {
   const seen: string[] = [];
   broker.execute.mockImplementation(async (id, payloadJson) => {
@@ -1784,6 +1906,8 @@ it('anchors every exact input through an intent before dispatch across multiple 
   expect(new Set(seen).size).toBe(4);
 });
 
+// 【補足】Runtime の結果が不明（execute が例外）なら、その結果を消費せず、残りのバッチも続行せず、
+// 未実行分をキャンセルして await_runtime のチェックポイントで止まることを検証する。
 it('does not consume an unknown outcome or continue a partly executed batch', async () => {
   broker.execute.mockRejectedValueOnce(new Error('unknown'));
   await expect(
@@ -1803,6 +1927,7 @@ it('does not consume an unknown outcome or continue a partly executed batch', as
   ).toHaveLength(0);
 });
 
+// 【補足】プロファイルが許可していない呼び出し（Shell、出力切り詰め、引数不完全）は Runtime 取得や予約の前に拒否されることを検証する。
 it('refuses unsupported profile calls before acquiring or reserving work', async () => {
   for (const call of [
     { ...calls[0], name: 'run_shell_command' },
@@ -1810,6 +1935,10 @@ it('refuses unsupported profile calls before acquiring or reserving work', async
     // Arguments that arrived unterminated are refused even when the output
     // token limit was not what cut them: this profile writes to a remote
     // Workspace with no undo backup (#12970).
+    //
+    // 日本語
+    // 引数が途中で途切れて届いた場合は、出力トークン上限が原因でなくても拒否する: このプロファイルは
+    // 取り消し用バックアップ（undo backup）の無いリモート Workspace に書き込むため（#12970）。
     { ...calls[0], hadIncompleteArguments: true },
   ]) {
     await expect(
@@ -1820,6 +1949,7 @@ it('refuses unsupported profile calls before acquiring or reserving work', async
   expect(broker.prepare).not.toHaveBeenCalled();
 });
 
+// 【補足】file_path が不正（未指定・空・空白・数値など）な場合、ディスパッチせずにモデルが修正可能なエラーとして永続化することを検証する。
 it.each(['read_file', 'write_file', 'edit'])(
   'persists correctable file_path errors for %s without dispatch',
   async (name) => {
@@ -1872,6 +2002,7 @@ it.each(['read_file', 'write_file', 'edit'])(
   },
 );
 
+// 【補足】前後の空白除去や正規化をした有効なファイルパスが、そのまま保持されてディスパッチされることを検証する。
 it('preserves trimmed and normalized valid file paths', async () => {
   const call = { ...calls[0], args: { file_path: ' ./dir//file.txt ' } };
   await turn.execute(
@@ -1886,6 +2017,7 @@ it('preserves trimmed and normalized valid file paths', async () => {
   await turn.finish();
 });
 
+// 【補足】web_fetch の不正な引数（http、認証情報入り URL、空プロンプト、未対応フィールド）は Runtime 取得前に拒否されることを検証する。
 it.each([
   { url: 'http://example.com', prompt: 'Read' },
   { url: 'https://user:secret@example.com', prompt: 'Read' },
@@ -1909,6 +2041,7 @@ it.each([
   },
 );
 
+// 【補足】default / auto-edit モードでは web_fetch に承認が必要で、承認画面には実際の接続先が示され、結果が永続化されることを検証する。
 it.each(['default', 'auto-edit'] as const)(
   'requires %s web_fetch approval with the actual destination and persists the result',
   async (mode) => {
@@ -1957,6 +2090,7 @@ it.each(['default', 'auto-edit'] as const)(
   },
 );
 
+// 【補足】承認で拒否された web_fetch はディスパッチされないことを検証する。
 it('does not dispatch a denied web_fetch', async () => {
   turn = createTurn(false, { mode: 'default' });
   const call = {
@@ -1977,6 +2111,8 @@ it('does not dispatch a denied web_fetch', async () => {
   expect(broker.prepare).not.toHaveBeenCalled();
 });
 
+// 【補足】resident プロファイル（常駐 Workspace）では Runtime のウォームアップ完了を待たずに、ファイル系 3 ツールだけを宣言することを検証する。
+// warm() は永遠に解決しない Promise にしてあり、待ってしまえばテストがタイムアウトする。
 it('declares only resident file tools without waiting for runtime warmup', async () => {
   broker.capabilityDigest = RESIDENT_WORKSPACE_CAPABILITY_DIGEST;
   broker.warm.mockReturnValueOnce(new Promise(() => {}));
@@ -1997,6 +2133,7 @@ it('declares only resident file tools without waiting for runtime warmup', async
   expect(broker.acquire).not.toHaveBeenCalled();
 });
 
+// 【補足】能力（capability）の解決に失敗したら、通常ツールを勝手に宣言せずエラーにすることを検証する。
 it('refuses unresolved capability instead of advertising ordinary tools', async () => {
   broker.resolveCapabilities.mockRejectedValueOnce(
     new Error('scope unavailable'),
@@ -2007,6 +2144,7 @@ it('refuses unresolved capability instead of advertising ordinary tools', async 
   expect(broker.acquire).not.toHaveBeenCalled();
 });
 
+// 【補足】各プロファイルのツール宣言が、能力の問い合わせやウォームアップの結果に左右されないことを検証する。
 it.each([
   'hosted-workspace-shell/1',
   'hosted-workspace-files/2',
@@ -2038,6 +2176,7 @@ it.each([
   },
 );
 
+// 【補足】loop_wakeup と cron 系ツール（cron_list / cron_delete）は shell/3 で宣言され、shell/1 には無いことを検証する。
 it('declares loop_wakeup and the cron union on shell/3 but not on shell/1', async () => {
   const mk = (profile: string) =>
     new HostedWorkspaceToolTurn(
@@ -2064,6 +2203,10 @@ it('declares loop_wakeup and the cron union on shell/3 but not on shell/1', asyn
   ).map((tool) => tool.name);
   // The revision is its /1 counterpart plus the loop surface — nothing the
   // twin declares (todo_write, glob, the file tools) may be dropped.
+  //
+  // 日本語
+  // この版（shell/3）は /1 版にループ関連ツールを足したもの。/1 が宣言するもの（todo_write、glob、ファイル系ツール）を
+  // 1 つも落としてはいけない。
   expect([...shell3].sort()).toEqual(
     [...shell1, 'loop_wakeup', 'cron_list', 'cron_delete'].sort(),
   );
@@ -2073,6 +2216,7 @@ it('declares loop_wakeup and the cron union on shell/3 but not on shell/1', asyn
   expect(shell1).not.toContain('cron_delete');
 });
 
+// 【補足】ループ用 Shell 版 shell/3 でも公開 Plan モードが使えることを検証する。
 it('admits public Plan mode on the loop Shell revision shell/3', async () => {
   const mk = (profile: string) =>
     new HostedWorkspaceToolTurn(
@@ -2091,6 +2235,7 @@ it('admits public Plan mode on the loop Shell revision shell/3', async () => {
   expect(() => mk('hosted-workspace-shell/1')).not.toThrow();
 });
 
+// 【補足】ループ用 Shell 版 shell/3 で ask_user_question（ユーザーへの質問ツール）が使えることを検証する。
 it('admits ask_user_question on the loop Shell revision shell/3', async () => {
   const mk = (profile: string) =>
     new HostedWorkspaceToolTurn(
@@ -2116,6 +2261,7 @@ it('admits ask_user_question on the loop Shell revision shell/3', async () => {
   }
 });
 
+// 【補足】shell/3 で cron_list と cron_delete がループの処理経路（funnel）を端から端まで通ることを検証する。
 it('cron_list and cron_delete drive the loop funnel end to end on shell/3', async () => {
   const gateKey = 'QWEN_MANAGED_AGENT_LOOP_ENABLED';
   const gateBefore = process.env[gateKey];
@@ -2171,6 +2317,10 @@ it('cron_list and cron_delete drive the loop funnel end to end on shell/3', asyn
     ]);
     // A committed journal wakeup is durable, not session-only; the rendered
     // line must agree with loop_wakeup's survives-a-restart description.
+    //
+    // 日本語
+    // コミット済みのジャーナル上の wakeup は永続的で、セッション限りのものではない。表示する行は、
+    // loop_wakeup の説明にある「再起動後も残る」という記述と一致していなければならない。
     const listCall = {
       ...calls[0],
       callId: 'call-cron-list-text',
@@ -2191,11 +2341,16 @@ it('cron_list and cron_delete drive the loop funnel end to end on shell/3', asyn
     expect(wakeKick).toHaveBeenCalledTimes(2);
     expect((await drive('cron_list', {}))?.['wakeups']).toEqual([]);
     // An unknown id answers not-cancelled rather than throwing.
+    // （訳）未知の ID は例外にせず「キャンセルされなかった」と答える。
     const missing = await drive('cron_delete', { id: 'loop:does-not-exist' });
     expect(missing?.['cancelled']).toBe(false);
     // A padded id is trimmed to the exact wakeup id before cancel (D4): the
     // funnel matches by exact id, so an untrimmed dispatch would silently
     // answer not-cancelled.
+    //
+    // 日本語
+    // 前後に空白が付いた ID はキャンセル前に正確な wakeup ID へトリムする（D4）。処理経路は ID の完全一致で
+    // 照合するので、トリムせずに渡すと黙って「キャンセルされなかった」と答えてしまう。
     const arm2 = await drive('loop_wakeup', {
       delaySeconds: 60,
       prompt: '/loop padded id',
@@ -2210,6 +2365,7 @@ it('cron_list and cron_delete drive the loop funnel end to end on shell/3', asyn
   }
 });
 
+// 【補足】shell/4 では cron_create / cron_list / cron_delete が自動化（automation）の統合経路を通って動くことを検証する。
 it('cron_create/list/delete drive the automation union on shell/4', async () => {
   const gateKey = 'QWEN_MANAGED_AGENT_LOOP_ENABLED';
   const gateBefore = process.env[gateKey];
@@ -2289,6 +2445,10 @@ it('cron_create/list/delete drive the automation union on shell/4', async () => 
     expect(created).toHaveLength(1);
     // The key is scoped to the Session + turn + call identity (a bounded hash),
     // not the bare model call id, so two Sessions cannot collide on it.
+    //
+    // 日本語
+    // 冪等キー（idempotency key）は Session + ターン + 呼び出しの識別子でスコープした有界ハッシュであり、
+    // モデルの呼び出し ID そのものではない。これで 2 つの Session がキーで衝突しない。
     const scopedKey = (callId: string, verb: string) =>
       'loop:' +
       createHash('sha256')
@@ -2301,6 +2461,7 @@ it('cron_create/list/delete drive the automation union on shell/4', async () => 
     expect(created[0]?.key).toBe(scopedKey('call-cron_create', 'create'));
     expect(created[0]?.key).not.toBe('loop:call-cron_create:create');
     // The union lists the definition plus a pending wakeup.
+    // （訳）一覧にはスケジュール定義と保留中の wakeup の両方が載る。
     await drive('loop_wakeup', { delaySeconds: 60, prompt: '/loop tick' });
     const listed = await drive('cron_list', {});
     expect(
@@ -2308,12 +2469,14 @@ it('cron_create/list/delete drive the automation union on shell/4', async () => 
     ).toEqual(['asch_x']);
     expect((listed?.['wakeups'] as unknown[]).length).toBe(1);
     // A definition id routes to the ledger retire, not the wakeup cancel.
+    // （訳）定義の ID は wakeup のキャンセルではなく、台帳（ledger）側の廃止処理に回される。
     const del = await drive('cron_delete', { id: 'asch_x' });
     expect(del?.['retired']).toBe(true);
     expect(retired).toEqual([
       { id: 'asch_x', key: scopedKey('call-cron_delete', 'retire') },
     ]);
     // A one-shot is refused with a typed tool error, not a store call.
+    // （訳）一回限り（one-shot）の指定はストアを呼ばず、型付きのツールエラーで拒否する。
     const oneShot = await drive('cron_create', {
       cron: '*/5 * * * *',
       prompt: '/loop once',
@@ -2327,6 +2490,7 @@ it('cron_create/list/delete drive the automation union on shell/4', async () => 
   }
 });
 
+// 【補足】cron_create は対話的な承認ダイアログではなく、スケジュール設定時（arm-time）の審査で判断されることを検証する。
 it('cron_create rides its arm-time review, not the interactive approval dialog', async () => {
   const automation = {
     id: 'asch_y',
@@ -2363,6 +2527,10 @@ it('cron_create rides its arm-time review, not the interactive approval dialog',
   );
   // A blocking auto-approval classifier would refuse an ordinary tool; the
   // schedule's arm-time review is its single classification, so it is exempt.
+  //
+  // 日本語
+  // ブロックする自動承認分類器（classifier）は通常のツールなら拒否するところだが、スケジュールの arm-time 審査が
+  // 唯一の分類なので、cron_create はその分類器の対象外になる。
   turn.setPermissionClassifier(async () => ({
     shouldBlock: true,
     reason: 'would block an ordinary tool',
@@ -2393,6 +2561,7 @@ it('cron_create rides its arm-time review, not the interactive approval dialog',
   );
 });
 
+// 【補足】files/4 と team-lead/2 プロファイルで cron_create が宣言され、実際に動作することを検証する。
 it.each(['hosted-workspace-files/4', 'hosted-workspace-team-lead/2'])(
   'declares and drives cron_create on %s',
   async (profile) => {
@@ -2462,6 +2631,7 @@ it.each(['hosted-workspace-files/4', 'hosted-workspace-team-lead/2'])(
   },
 );
 
+// 【補足】定義数が上限（32 件）で目標文が大きくても、cron_list の結果がインライン保存の上限に収まることを検証する。
 it('cron_list stays within the inline bound at full capacity with large goals', async () => {
   const goal = 'g'.repeat(4096);
   const definitions = Array.from({ length: 32 }, (_, i) => ({
@@ -2491,6 +2661,10 @@ it('cron_list stays within the inline bound at full capacity with large goals', 
   // A near-cap wakeup beside the 32 definitions: its prompt is admitted up
   // to LOOP_PROMPT_MAX_CHARS, and CJK encodes at 3 bytes per character, so
   // carrying it whole in the text and the payload overran the inline bound.
+  //
+  // 日本語
+  // 32 件の定義の横に、上限近い wakeup を置く: そのプロンプトは LOOP_PROMPT_MAX_CHARS まで許容され、
+  // CJK 文字は 1 文字 3 バイトで符号化されるので、テキストとペイロードの両方に丸ごと載せるとインライン上限を超えていた。
   const loops = {
     list: async () => [
       {
@@ -2529,6 +2703,11 @@ it('cron_list stays within the inline bound at full capacity with large goals', 
   // mock would be consumed by an earlier small call and never check the
   // cron_list tool_result): carrying each 4 KiB goal in the text or the payload
   // would exceed the bound at full capacity.
+  //
+  // 日本語
+  // この実行中のすべてのメッセージに本物のインライン上限を適用する（一度きりのモックだと、先に呼ばれた小さな
+  // 呼び出しで消費されて cron_list の tool_result を検査しない）。4 KiB の目標文をテキストやペイロードに
+  // そのまま載せると、上限件数のときに上限を超えてしまう。
   messageFitsInline.mockImplementation(
     (_type, parts) =>
       Buffer.byteLength(JSON.stringify(parts), 'utf8') <= 64 * 1024,
@@ -2552,6 +2731,7 @@ it('cron_list stays within the inline bound at full capacity with large goals', 
     expect(listed).toHaveLength(32);
     for (const definition of listed) {
       // The goal travels as a byte-bounded label slice, never the full 4 KiB.
+      // （訳）目標文はバイト数で制限したラベル断片として渡し、4 KiB 全文は決して載せない。
       const label = definition['goal'] as string;
       expect(label.length).toBeGreaterThan(0);
       expect(Buffer.byteLength(label, 'utf8')).toBeLessThanOrEqual(256);
@@ -2566,6 +2746,10 @@ it('cron_list stays within the inline bound at full capacity with large goals', 
     // The text line carries the slice too, not the whole prompt: with the
     // payload already bounded, a full-prompt text alone can stay under the
     // inline bound, so the bound check cannot pin it — assert the cut direct.
+    //
+    // 日本語
+    // テキスト行にも全文ではなく断片を載せる: ペイロードはすでに制限済みなので、全文を載せたテキストだけなら
+    // インライン上限に収まってしまうこともあり、上限チェックでは検出できない。だから切り詰めを直接アサートする。
     const text = committedTexts.join('\n');
     expect(text).toContain('中'.repeat(85));
     expect(text).not.toContain('中'.repeat(86));
@@ -2575,6 +2759,7 @@ it('cron_list stays within the inline bound at full capacity with large goals', 
   }
 });
 
+// 【補足】同じ cron 式のスケジュールがラベルで区別でき、ラベルの切り詰めがコードポイント単位で行われることを検証する。
 it('cron_list labels distinguish same-cron schedules and cut on code points', async () => {
   const definitions = [
     {
@@ -2593,6 +2778,10 @@ it('cron_list labels distinguish same-cron schedules and cut on code points', as
       timezone: 'UTC',
       // A CJK goal over the slice bound: the cut must land on a code-point
       // boundary, never mid-sequence (U+FFFD would re-encode over the bound).
+      //
+      // 日本語
+      // 断片上限を超える CJK の目標文: 切り詰めはコードポイントの境界でなければならず、マルチバイト列の途中で切ってはならない
+      // （U+FFFD 置換文字になると再エンコード時に上限を超える）。
       goal: '夜'.repeat(200),
       state: 'active',
       enabled: true,
@@ -2660,6 +2849,11 @@ it('cron_list labels distinguish same-cron schedules and cut on code points', as
     // the rendered text (functionResponse.response.output), not the whole
     // committed parts: the definitions payload also carries id/goal and would
     // satisfy these assertions even if the text template dropped the label.
+    //
+    // 日本語
+    // テキスト行にも同じラベルが載るので、2 つのスケジュールが同じ cron 式でも「CI の監視を止めて」の対象が特定できる。
+    // コミット済み parts 全体ではなく、表示用テキスト（functionResponse.response.output）だけを読む:
+    // 定義のペイロードにも id / goal が入っているので、テンプレートがラベルを落としてもアサーションが通ってしまうため。
     const text = committed
       .flatMap(
         (parts) =>
@@ -2678,6 +2872,7 @@ it('cron_list labels distinguish same-cron schedules and cut on code points', as
   }
 });
 
+// 【補足】ファイル専用プロファイルでのゲート対象 cron_create は、分類器にかける前に拒否されることを検証する。
 it('a gated cron_create on a files-only profile is refused before the classifier', async () => {
   const store = {
     automationsCreate: async () => {
@@ -2740,6 +2935,7 @@ it('a gated cron_create on a files-only profile is refused before the classifier
   expect(classified).toBe(0);
 });
 
+// 【補足】一回限り指定の拒否メッセージが、loop_wakeup を宣言しているプロファイルでだけそれを名指しすることを検証する。
 it('the one-shot refusal names loop_wakeup only where the profile declares it', async () => {
   const store = {
     automationsCreate: async () => {
@@ -2804,6 +3000,7 @@ it('the one-shot refusal names loop_wakeup only where the profile declares it', 
   }
 });
 
+// 【補足】cron ツール群の宣言文が、そのプロファイルで宣言している作成ツールだけを名指しすることを検証する。
 it('the cron union declarations name only the creators the profile declares', async () => {
   const store = {
     automationsCreate: async () => {
@@ -2820,6 +3017,10 @@ it('the cron union declarations name only the creators the profile declares', as
   };
   // [profile, hasLoopWakeup, hasCronCreate]: files/4 and team-lead/2 carry the
   // trio without loop_wakeup; shell/3 keeps list/delete without cron_create.
+  //
+  // 日本語
+  // [プロファイル, loop_wakeup の有無, cron_create の有無]: files/4 と team-lead/2 は loop_wakeup 無しで 3 点セットを持ち、
+  // shell/3 は cron_create 無しで list / delete を持つ。
   for (const [profile, hasLoopWakeup, hasCronCreate] of [
     ['hosted-workspace-shell/4', true, true],
     ['hosted-workspace-files/4', false, true],
@@ -2856,6 +3057,11 @@ it('the cron union declarations name only the creators the profile declares', as
     // naming one steers the model into a refused call that fails the turn.
     // cron_list names both creators; cron_delete's id names both, while its
     // summary only describes the wakeup concept ("loop wakeup", not the tool).
+    //
+    // 日本語
+    // 宣言文は Session が宣言していないツールを決して名指ししてはならない: 名指しするとモデルが拒否される呼び出しを
+    // してターンが失敗する。cron_list は両方の作成ツールを名指しする。cron_delete の id 説明は両方を名指しするが、
+    // 概要文は wakeup という概念（"loop wakeup"、ツール名ではない）だけを説明する。
     expect(list!.description?.includes('loop_wakeup')).toBe(hasLoopWakeup);
     expect(list!.description?.includes('cron_create')).toBe(hasCronCreate);
     expect(del!.description?.includes('loop wakeup')).toBe(hasLoopWakeup);
@@ -2864,6 +3070,9 @@ it('the cron union declarations name only the creators the profile declares', as
     );
     // The summary describes the wakeup concept and never names the tool
     // token, on any profile — the id description carries the creator names.
+    //
+    // 日本語
+    // 概要文は wakeup の概念を説明し、どのプロファイルでもツール名トークンは出さない。作成ツールの名前は id の説明が担う。
     expect(del!.description?.includes('loop_wakeup')).toBe(false);
     expect(delId?.includes('loop_wakeup')).toBe(hasLoopWakeup);
     expect(delId?.includes('cron_create')).toBe(hasCronCreate);
@@ -2871,15 +3080,25 @@ it('the cron union declarations name only the creators the profile declares', as
     // profile (the public actor-scoped route creates them without consulting
     // the CLI tool profile), so the schedule half is always described — even
     // on shell/3, which lacks cron_create but can still hold live schedules.
+    //
+    // 日本語
+    // 処理側はプロファイルで絞り込まない: スケジュールはどのプロファイルにも存在しうる（公開のアクター単位ルートは
+    // CLI のツールプロファイルを見ずに作成する）ので、スケジュール部分は常に説明する。cron_create を持たない shell/3 でも、
+    // 生きているスケジュールを持ちうる。
     expect(list!.description).toMatch(/cron schedules/);
     expect(delId).toMatch(/schedule id/);
   }
 });
 
+// 【補足】cron 説明文を組み立てるヘルパー関数（cronListDescription など）を、真偽値の全組み合わせで直接検証する。
 it('the cron description helpers name only the declared creators in every corner', () => {
   // Directly pin the composed helpers across the full boolean space, including
   // the (false, false) corner no current profile produces: a profile added to
   // declaresCronTools() alone must not be handed text naming a tool it lacks.
+  //
+  // 日本語
+  // 組み立て済みヘルパーを真偽値の全空間で直接固定する。現在どのプロファイルも作らない (false, false) の隅も含む:
+  // declaresCronTools() にだけ追加されたプロファイルに、持っていないツール名を含む文を渡してはならないため。
   for (const hasCronCreate of [false, true]) {
     for (const hasLoopWakeup of [false, true]) {
       const list = cronListDescription(hasCronCreate, hasLoopWakeup);
@@ -2890,19 +3109,28 @@ it('the cron description helpers name only the declared creators in every corner
       expect(del.includes('loop wakeup')).toBe(hasLoopWakeup);
       // The cancellation note names "a wakeup", not "loop wakeup", so it
       // needs its own pin — the concept phrase alone misses a leaked note.
+      //
+      // 日本語
+      // キャンセルの注記は "loop wakeup" ではなく "a wakeup" と書くので、専用の固定が必要 — 概念フレーズのチェックだけでは
+      // 注記からの漏れを見逃す。
       expect(del.includes('cannot be cancelled')).toBe(hasLoopWakeup);
       // The summary never names the tool token, even where wakeups exist;
       // a leak there steers narrow profiles into a refused call.
+      //
+      // 日本語
+      // 概要文は wakeup が存在する場合でもツール名トークンを出さない。そこから漏れると、狭いプロファイルが拒否される呼び出しに誘導される。
       expect(del.includes('loop_wakeup')).toBe(false);
       expect(delId.includes('cron_create')).toBe(hasCronCreate);
       expect(delId.includes('loop_wakeup')).toBe(hasLoopWakeup);
       // Schedules are always listable/retirable regardless of profile.
+      // （訳）スケジュールはプロファイルに関係なく常に一覧・廃止できる。
       expect(list).toMatch(/cron schedules/);
       expect(delId).toMatch(/schedule id/);
     }
   }
 });
 
+// 【補足】cron_create でストアが 429 / 502 / 503（結果不明）を返したとき、tool_result をコミットせず再実行（re-drive）可能なままにすることを検証する。
 it.each([429, 502, 503])(
   'a cron_create store %s stays re-drivable and commits no tool_result',
   async (status) => {
@@ -2956,6 +3184,10 @@ it.each([429, 502, 503])(
       // (pending) turn error rather than a terminal tool_result: no tool_result
       // is committed, so the re-drive reuses the derived key instead of minting
       // a second schedule.
+      //
+      // 日本語
+      // 結果不明のストア失敗は、終端の tool_result ではなく、回復を待たせる（pending）ターンエラーとして伝播する:
+      // tool_result はコミットされないので、再実行時は導出済みのキーを再利用し、2 つ目のスケジュールを作らない。
       await expect(
         turn.execute(
           [call],
@@ -2979,6 +3211,7 @@ it.each([429, 502, 503])(
   },
 );
 
+// 【補足】cron_list でストアが 429 / 502 / 503 を返した場合も、tool_result をコミットせず再実行可能なままにすることを検証する。
 it.each([429, 502, 503])(
   'a cron_list store %s stays re-drivable and commits no tool_result',
   async (status) => {
@@ -3041,6 +3274,7 @@ it.each([429, 502, 503])(
   },
 );
 
+// 【補足】cron_delete でストアが 429 / 502 / 503 を返した場合も、tool_result をコミットせず再実行可能なままにすることを検証する。
 it.each([429, 502, 503])(
   'a cron_delete store %s stays re-drivable and commits no tool_result',
   async (status) => {
@@ -3113,6 +3347,7 @@ it.each([429, 502, 503])(
   },
 );
 
+// 【補足】cron_create でストアが確定的な 4xx を返した場合は、終端のツールエラーとして決着させることを検証する。
 it('a definitive cron_create store 4xx settles as a terminal tool error', async () => {
   const store = {
     automationsCreate: async () => {
@@ -3167,29 +3402,41 @@ it('a definitive cron_create store 4xx settles as a terminal tool error', async 
   expect(response?.['executionStatus']).not.toBe('success');
   // The terminal answer must carry the store's refusal text: an empty
   // tool_result would leave the model without the reason it can act on.
+  //
+  // 日本語
+  // 終端の回答にはストアの拒否理由を含めなければならない: 空の tool_result では、モデルが対処に使える理由が分からない。
   expect(response?.['error']).toBe('capacity');
 });
 
+// 【補足】cron の冪等 ID（cronExecutionId）が Session・ターン・呼び出しの 3 つでスコープされていることを検証する。
 it('scopes the cron idempotency identity to Session, turn and call', () => {
   // A re-drive of the same call reuses the identity.
+  // （訳）同じ呼び出しの再実行は同じ ID を再利用する。
   expect(cronExecutionId('session-a', 'turn-1', 'call_qwen_1')).toBe(
     cronExecutionId('session-a', 'turn-1', 'call_qwen_1'),
   );
   // Two Sessions in a tenant sharing a model call id must not collide: the
   // control plane's idempotency scope is tenant + key, not Session + key.
+  //
+  // 日本語
+  // 同じテナント内の 2 つの Session がモデルの呼び出し ID を共有しても衝突してはならない:
+  // コントロールプレーンの冪等スコープは「テナント + キー」であり「Session + キー」ではないため。
   expect(cronExecutionId('session-a', 'turn-1', 'call_qwen_1')).not.toBe(
     cronExecutionId('session-b', 'turn-1', 'call_qwen_1'),
   );
   // A different turn with the same call id is a different execution.
+  // （訳）同じ呼び出し ID でもターンが違えば別の実行として扱う。
   expect(cronExecutionId('session-a', 'turn-1', 'call_qwen_1')).not.toBe(
     cronExecutionId('session-a', 'turn-2', 'call_qwen_1'),
   );
   // The derived key stays within the 1-128 printable-ASCII idempotency bound.
+  // （訳）導出したキーは、冪等キーの制約である 1〜128 文字の印字可能 ASCII に収まる。
   const key = `loop:${cronExecutionId('session-a', 'turn-1', 'call_qwen_1')}:create`;
   expect(key.length).toBeLessThanOrEqual(128);
   expect(key).toMatch(/^loop:[0-9a-f]{64}:create$/u);
 });
 
+// 【補足】loop_wakeup だけのバッチは Runtime のマウントを取得しないことを検証する。
 it('a lone loop_wakeup batch acquires no Runtime mount', async () => {
   const gateKey = 'QWEN_MANAGED_AGENT_LOOP_ENABLED';
   const gateBefore = process.env[gateKey];
@@ -3231,6 +3478,9 @@ it('a lone loop_wakeup batch acquires no Runtime mount', async () => {
     );
     // The arm only appends to the journal; it must not reserve a Runtime or
     // take a mount a child could need.
+    //
+    // 日本語
+    // 設定（arm）はジャーナルに追記するだけ。Runtime を予約したり、子エージェントが必要とするかもしれないマウントを取ったりしてはならない。
     expect(broker.acquire).not.toHaveBeenCalled();
   } finally {
     if (gateBefore === undefined) delete process.env[gateKey];
@@ -3238,6 +3488,7 @@ it('a lone loop_wakeup batch acquires no Runtime mount', async () => {
   }
 });
 
+// 【補足】auto モードの arm は、承認経路ではなく処理経路（funnel）で 1 回だけ分類されることを検証する。
 it('an auto-mode arm is classified once by the funnel, not the approval path', async () => {
   const gateKey = 'QWEN_MANAGED_AGENT_LOOP_ENABLED';
   const gateBefore = process.env[gateKey];
@@ -3293,6 +3544,9 @@ it('an auto-mode arm is classified once by the funnel, not the approval path', a
     );
     // The funnel admission review is the single classification; the approval
     // path must not run the generic classifier on the same arm.
+    //
+    // 日本語
+    // funnel の受け付け審査が唯一の分類。承認経路が同じ arm に汎用分類器をもう一度かけてはならない。
     expect(approvalClassifier).not.toHaveBeenCalled();
     expect(funnelClassify).toHaveBeenCalledTimes(1);
   } finally {
@@ -3301,6 +3555,7 @@ it('an auto-mode arm is classified once by the funnel, not the approval path', a
   }
 });
 
+// 【補足】能力解決の新ルートが 404（旧サーバー）を返したら、既存のウォーム済み能力をそのまま使うことを検証する。
 it.each([WORKSPACE_CAPABILITY_DIGEST, RESIDENT_WORKSPACE_CAPABILITY_DIGEST])(
   'uses the existing warm capability after a legacy route 404 (%s)',
   async (digest) => {
@@ -3324,6 +3579,7 @@ it.each([WORKSPACE_CAPABILITY_DIGEST, RESIDENT_WORKSPACE_CAPABILITY_DIGEST])(
   },
 );
 
+// 【補足】能力解決が 403 / 503 で失敗した場合は、ウォーム済みメタデータに格下げして続行せず、エラーにすることを検証する。
 it.each([403, 503])(
   'does not downgrade a capability HTTP %s to completed warm metadata',
   async (status) => {
@@ -3336,6 +3592,8 @@ it.each([403, 503])(
   },
 );
 
+// 【補足】resident プロファイルで公開 Plan モードが有効な間は Plan の制約（書き込み不可）を保ち、
+// Plan 終了後にファイル変更ツールが戻ることを検証する【推測】。
 it('preserves resident public Plan approval before restoring file mutations', async () => {
   broker.capabilityDigest = RESIDENT_WORKSPACE_CAPABILITY_DIGEST;
   const active = vi
@@ -3390,6 +3648,7 @@ it('preserves resident public Plan approval before restoring file mutations', as
   expect(broker.execute).toHaveBeenCalledOnce();
 });
 
+// 【補足】resident プロファイルが扱えないツール（web_fetch、Shell、glob 等）は、Runtime 取得や準備の前に拒否が記録されることを検証する。
 it.each(['web_fetch', 'run_shell_command', 'glob', 'todo_write', 'skill'])(
   'records a resident %s refusal before acquiring or preparing any work',
   async (name) => {
@@ -3420,6 +3679,7 @@ it.each(['web_fetch', 'run_shell_command', 'glob', 'todo_write', 'skill'])(
   },
 );
 
+// 【補足】統合 Shell・ファイル検索・読み取り専用プロファイルで glob が提供されることを検証する。
 it('offers glob under the unified Shell, file-search and read profiles', async () => {
   const signal = new AbortController().signal;
   const advertised = async (profile?: string, shell = false) =>
@@ -3463,6 +3723,9 @@ it('offers glob under the unified Shell, file-search and read profiles', async (
   ).resolves.toEqual(shellTools);
   // #13753 I3: the read profile declares its two read tools, whatever
   // lane the Session has.
+  //
+  // 日本語
+  // #13753 I3: 読み取りプロファイルは、Session のレーンに関係なく 2 つの読み取りツールを宣言する。
   await expect(advertised('hosted-workspace-read/1')).resolves.toEqual([
     'read_file',
     'glob',
@@ -3473,6 +3736,7 @@ it('offers glob under the unified Shell, file-search and read profiles', async (
   ]);
 });
 
+// 【補足】外部ファイルレーンでは Skill カタログがターン内容として受け付けられることを検証する。
 it('admits the skill catalog on the external files lane as turn content', async () => {
   broker.warm.mockClear();
   const skills = publishedSkills();
@@ -3502,6 +3766,10 @@ it('admits the skill catalog on the external files lane as turn content', async 
   expect(declared).toContainEqual(skills.declaration());
   // The catalog is served from the pinned definition, so a Skill call resolves
   // without touching the Broker; only the declaration makes it reachable.
+  //
+  // 日本語
+  // カタログは固定済み定義（pinned definition）から提供されるので、Skill 呼び出しは Broker に触れずに解決する。
+  // 宣言があることだけが、それを呼び出し可能にする。
   const call = { ...calls[0], name: 'skill', args: { skill: 'review' } };
   const responses = await turn.execute(
     [call],
@@ -3517,6 +3785,7 @@ it('admits the skill catalog on the external files lane as turn content', async 
   expect(broker.execute).not.toHaveBeenCalled();
 });
 
+// 【補足】外部 Shell レーンのツール宣言が「ファイル系ツール・フォアグラウンド Shell・glob」であることを検証する。
 it('declares the external Shell tool set: file tools, foreground Shell and glob', async () => {
   const publication = {
     owner: {} as HttpToolPublicationOwner,
@@ -3547,12 +3816,17 @@ it('declares the external Shell tool set: file tools, foreground Shell and glob'
     properties?: Record<string, unknown>;
   };
   // The lane's drain proves foreground captures only: no background switch.
+  // （訳）このレーンの排出（drain）はフォアグラウンドのキャプチャしか証明しないので、バックグラウンド切り替えは無い。
   expect(schema.properties?.['is_background']).toBeUndefined();
 });
 
+// 【補足】外部ファイル用ターンで、まだ閉じているレーンを要求すると、Broker をウォームする前に拒否されることを検証する。
 it('refuses a still-closed lane on an external files Turn before warming the Broker', () => {
   // Skills became turn content on this lane; the other optional lanes stay
   // closed, so the refusal arm must still fire for them.
+  //
+  // 日本語
+  // このレーンでは Skill はターン内容になった。他のオプションのレーンは閉じたままなので、拒否の分岐はそれらに対して引き続き発動しなければならない。
   broker.warm.mockClear();
   expect(
     () =>
@@ -3575,6 +3849,7 @@ it('refuses a still-closed lane on an external files Turn before warming the Bro
   expect(broker.warm).not.toHaveBeenCalled();
 });
 
+// 【補足】公開（publication）設定の無い外部 Shell ターンは作成時に拒否されることを検証する。
 it('refuses an external Shell Turn without its publication', async () => {
   const build = (
     publication?: { owner: HttpToolPublicationOwner; captureBytes: number },
@@ -3597,11 +3872,18 @@ it('refuses an external Shell Turn without its publication', async () => {
     );
   // Deleting the Shell arm of the closedLane ternary (testing presence, not
   // which member) lets the no-publication construction through: red here.
+  //
+  // 日本語
+  // closedLane 三項演算子の Shell 分岐を消すと（どのメンバーかでなく有無だけを見るようになり）、
+  // 公開無しの構築が通ってしまう: その場合ここで失敗する。
   expect(() => build()).toThrow(
     'External Shell profile requires a publication and no other lanes.',
   );
   // Skills are turn content on this lane; every other optional lane stays
   // closed, so the shared lane list must still refuse them.
+  //
+  // 日本語
+  // このレーンでは Skill はターン内容。他のオプションのレーンはすべて閉じたままなので、共通のレーン一覧はそれらを拒否しなければならない。
   expect(() =>
     build(
       { owner: {} as HttpToolPublicationOwner, captureBytes: 4096 },
@@ -3620,6 +3902,7 @@ it('refuses an external Shell Turn without its publication', async () => {
   expect(declared.map((tool) => tool.name)).toContain('skill');
 });
 
+// 【補足】外部ファイルツールだけが、通常のキャプチャ制御付きで正確にディスパッチされることを検証する。
 it('dispatches exactly the external file tools with ordinary capture controls', async () => {
   turn = new HostedWorkspaceToolTurn(
     { baseUrl: 'http://127.0.0.1:1', token: 'test' },
@@ -3678,6 +3961,7 @@ it('dispatches exactly the external file tools with ordinary capture controls', 
   });
 });
 
+// 【補足】外部ファイルレーンでは、ファイル系以外のツール（Shell、monitor、agent、skill 等）が拒否されることを検証する。
 it.each([
   'web_fetch',
   'run_shell_command',
@@ -3716,6 +4000,7 @@ it.each([
   expect(broker.execute).not.toHaveBeenCalled();
 });
 
+// 【補足】通常の Hosted プロファイル全般で、read_file の PDF ページ指定（pages 引数）が宣言されることを検証する。
 it.each([
   undefined,
   'hosted-workspace-files/1',
@@ -3763,6 +4048,7 @@ it.each([
   );
 });
 
+// 【補足】resident プロファイルの宣言には PDF ページ指定を含めないことを検証する。
 it('keeps PDF pages out of resident declarations', async () => {
   broker.capabilityDigest = RESIDENT_WORKSPACE_CAPABILITY_DIGEST;
   turn = createTurn();
@@ -3778,6 +4064,7 @@ it('keeps PDF pages out of resident declarations', async () => {
   );
 });
 
+// 【補足】PDF ページ指定付きの read_file が、元の入力と宣言を永続化したうえでディスパッチされることを検証する。
 it('dispatches PDF pages with the original input and declaration persisted', async () => {
   const call = {
     ...calls[0],
@@ -3812,6 +4099,7 @@ it('dispatches PDF pages with the original input and declaration persisted', asy
   await turn.finish();
 });
 
+// 【補足】保留中の read の再開には、現在の read_file 宣言が必要であることを検証する（legacy＝旧版の宣言でも同様）。
 it.each([false, true])(
   'requires the current read_file declaration for pending reads (legacy: %s)',
   async (legacy) => {
@@ -3923,6 +4211,11 @@ it.each([false, true])(
 // S5 (#18149): a Hooks plan resumes only on a Hooks Session, and only while
 // the journal still holds exactly the Hook results the plan recorded. An
 // occurrence with a record but no result reads as undefined.
+//
+// 日本語
+// S5（#18149）: フックの計画は、フック付きの Session でのみ、かつジャーナルが計画に記録されたフック結果を
+// そのまま保持している間だけ再開できる。記録はあるが結果が無い発生（occurrence）は undefined として読まれる。
+// 【補足】上の条件を満たさない保存済みフックバッチ（フック無し Session、結果無し、結果が異なる）は再開を断ることを検証する。
 it.each([
   ['a Session without Hooks', false, [] as const],
   ['an occurrence with no result', true, undefined],
@@ -3972,6 +4265,7 @@ it.each([
 });
 
 // #13753 I3: the read profile's two tools dispatch like any profile's.
+// （訳）#13753 I3: 読み取りプロファイルの 2 つのツールは、他のプロファイルと同じようにディスパッチされる。
 it('dispatches read_file and glob on the read profile', async () => {
   turn = new HostedWorkspaceToolTurn(
     { baseUrl: 'http://127.0.0.1:1', token: 'test' },
@@ -4013,6 +4307,9 @@ it('dispatches read_file and glob on the read profile', async () => {
 
 // #13753 I3: every tool that writes, and every other tool, is refused on
 // the read profile before the Broker is acquired.
+//
+// 日本語
+// #13753 I3: 書き込みをするツールも、それ以外のツールもすべて、読み取りプロファイルでは Broker を取得する前に拒否される。
 it.each([
   ['web_fetch', { url: 'https://example.com/docs', prompt: 'Summarize' }],
   ['write_file', { file_path: 'a.txt', content: 'x' }],
@@ -4048,6 +4345,8 @@ it.each([
 });
 
 // Native glob follows the Session profile; namespaced MCP tools still ask.
+// （訳）ネイティブの glob は Session のプロファイルに従う。名前空間付きの MCP ツールは引き続き承認を求める。
+// 【補足】各プロファイル・モードでネイティブ glob が事前承認（承認不要）されることを検証する。
 it.each([
   ['hosted-workspace-files/1', 'default'],
   ['hosted-workspace-files/1', 'auto-edit'],
@@ -4105,6 +4404,7 @@ it.each([
   },
 );
 
+// 【補足】通常のファイルプロファイルでも、MCP 経由の glob は実行前に承認を求めることを検証する。
 it('asks before an MCP glob on the ordinary file profile', async () => {
   const name = `mcp_${'a'.repeat(32)}`;
   const mcp = {
@@ -4156,6 +4456,7 @@ it('asks before an MCP glob on the ordinary file profile', async () => {
   await turn.finish();
 });
 
+// 【補足】profile だけを指定してターンを作るヘルパー（検索系プロファイルのテスト用）。
 function createSearchTurn(profile = 'hosted-workspace-files/1') {
   return new HostedWorkspaceToolTurn(
     { baseUrl: 'http://127.0.0.1:1', token: 'test' },
@@ -4171,6 +4472,7 @@ function createSearchTurn(profile = 'hosted-workspace-files/1') {
   );
 }
 
+// 【補足】検索プロファイルが許可されていない場合、glob 呼び出しが拒否されることを検証する。
 it('refuses a glob call without an admitted search profile', async () => {
   const call = {
     ...calls[0],
@@ -4192,6 +4494,7 @@ it('refuses a glob call without an admitted search profile', async () => {
   expect(broker.acquire).not.toHaveBeenCalled();
 });
 
+// 【補足】profile（既定 files/3）と任意のフックを指定してターンを作るヘルパー。
 function createV3Turn(
   profile = 'hosted-workspace-files/3',
   hooks?: HostedHookSession,
@@ -4210,6 +4513,7 @@ function createV3Turn(
   );
 }
 
+// 【補足】hosted-workspace-files/3 で todo_write が宣言されることを検証する。
 it('declares todo_write on hosted-workspace-files/3', async () => {
   turn = new HostedWorkspaceToolTurn(
     { baseUrl: 'http://127.0.0.1:1', token: 'test' },
@@ -4228,9 +4532,11 @@ it('declares todo_write on hosted-workspace-files/3', async () => {
   expect(names).toContain('todo_write');
   expect(names).toContain('glob');
   // files/3 keeps everything files/2 declares, including the shipped fetch.
+  // （訳）files/3 は、出荷済みの fetch も含め、files/2 が宣言するものをすべて保持する。
   expect(names).toContain('web_fetch');
   expect(names).not.toContain('run_shell_command');
   // The byte budget is enforced, so the declaration has to expose it too.
+  // （訳）バイト数の予算は実際に強制されるので、宣言でもそれを示す必要がある。
   expect(
     JSON.stringify(
       declarations.find((tool) => tool.name === 'todo_write')
@@ -4239,6 +4545,7 @@ it('declares todo_write on hosted-workspace-files/3', async () => {
   ).toContain('16,000 bytes');
 });
 
+// 【補足】files/1 と files/2 では todo_write を一切提供しないことを検証する（todo_write は files/3 以降の機能）。
 it.each(['hosted-workspace-files/1', 'hosted-workspace-files/2'])(
   'never offers todo_write on %s',
   async (profile) => {
@@ -4261,6 +4568,7 @@ it.each(['hosted-workspace-files/1', 'hosted-workspace-files/2'])(
   },
 );
 
+// 【補足】/2 プロファイルで todo_write が呼ばれたら Broker に触れる前に拒否することを検証する。
 it('refuses todo_write on a /2 profile before the Broker', async () => {
   turn = createSearchTurn('hosted-workspace-files/2');
   const call = {
@@ -4281,6 +4589,11 @@ it('refuses todo_write on a /2 profile before the Broker', async () => {
 
 // #15076: a malformed task-list call is refused before the Runtime is
 // acquired, so its correction costs no durable work.
+//
+// 日本語
+// #15076: 不正な形のタスク一覧呼び出しは Runtime を取得する前に拒否されるので、その修正に永続的なコストはかからない。
+// 【補足】todo_write の不正な引数（todos 欠落・型違い・空 ID・不正 status・余計なフィールド・上限超過など）を列挙し、
+// それぞれがモデルの修正可能なエラーとして扱われることを検証する。
 it.each([
   {},
   { todos: 'x' },
@@ -4295,6 +4608,9 @@ it.each([
   },
   // The declared and enforced bounds: each trips on its own, so removing a
   // bound turns exactly one case red.
+  //
+  // 日本語
+  // 宣言された上限と強制される上限: それぞれ単独で引っかかるようにしてあるので、上限を 1 つ取り除くとちょうど 1 ケースだけ失敗する。
   {
     todos: [{ id: 'a', content: 'x'.repeat(1001), status: 'pending' }],
   },
@@ -4334,6 +4650,7 @@ it.each([
   },
 );
 
+// 【補足】Todo は Worker（Runtime）を使わずジャーナルだけに永続化され、Session を開き直しても復元されることを検証する。
 it.each(['hosted-workspace-files/3', 'hosted-workspace-shell/1'])(
   'persists Todo without a Worker and restores it after reopen on %s',
   async (profile) => {
@@ -4384,6 +4701,7 @@ it.each(['hosted-workspace-files/3', 'hosted-workspace-shell/1'])(
   },
 );
 
+// 【補足】公開 Plan モード中は、これらのプロファイルでも読み取り専用（書き込みツールを出さない）に保たれることを検証する。
 it.each(['hosted-workspace-files/1', 'hosted-workspace-shell/1'])(
   'keeps public Plan read-only on %s',
   async (profile) => {
@@ -4426,6 +4744,7 @@ it.each(['hosted-workspace-files/1', 'hosted-workspace-shell/1'])(
   },
 );
 
+// 【補足】どの承認モードでも todo_write は事前承認済み（承認を求めない）であることを検証する。副作用がジャーナル内に閉じているため。
 it.each(['default', 'auto-edit', 'yolo'] as const)(
   'pre-approves todo_write under %s',
   (mode) => {
@@ -4435,6 +4754,7 @@ it.each(['default', 'auto-edit', 'yolo'] as const)(
   },
 );
 
+// 【補足】ジャーナルだけに書き込む Todo でも、成功時のフック（PostToolUse）が発火することを検証する。
 it('fires the success hook for journal-only Todo writes', async () => {
   const fire = vi.fn<HostedHookSession['fire']>(async () => undefined);
   turn = createV3Turn('hosted-workspace-files/3', hookSession(fire));
@@ -4453,6 +4773,7 @@ it('fires the success hook for journal-only Todo writes', async () => {
   expect(broker.execute).not.toHaveBeenCalled();
 });
 
+// 【補足】省略された依存関係（blockedBy 等）が既存値として保持され、再生時はコミット済みの元の一覧が使われることを検証する。
 it('preserves omitted dependencies and replays the original committed list', async () => {
   const first = {
     todos: [
@@ -4483,6 +4804,7 @@ it('preserves omitted dependencies and replays the original committed list', asy
   ).rejects.toThrow('cycle');
 });
 
+// 【補足】「省略した依存関係は保持される」というルールが todo_write の宣言文に書かれていることを検証する。
 it('declares the preservation rule for omitted dependencies', async () => {
   turn = createV3Turn();
   const todo = (await turn.declarations(new AbortController().signal)).find(
@@ -4503,6 +4825,8 @@ it('declares the preservation rule for omitted dependencies', async () => {
   expect(description).toContain('[]');
 });
 
+// 【補足】glob の不正な引数（空パターン、絶対パス、親ディレクトリへの脱出、危険なブレース展開、長すぎるパターン等）が、
+// ディスパッチせずにモデルの修正可能なエラーとして永続化されることを検証する。
 it.each([
   {},
   { pattern: '' },
@@ -4515,16 +4839,27 @@ it.each([
   // The guard must judge the value it dispatches, which is the trimmed one:
   // leading whitespace otherwise masks both shapes past this pre-acquisition
   // refusal and into a durable Runtime round trip.
+  //
+  // 日本語
+  // ガードはディスパッチする値、つまりトリム後の値で判定しなければならない: そうしないと先頭の空白が両方の形を隠して、
+  // この取得前の拒否をすり抜け、永続的な Runtime 往復にまで進んでしまう。
   { pattern: ' ../**/*' },
   { pattern: '\t/etc/host*' },
   // Brace expansion composes what the literal segment check cannot see,
   // and its cost is bounded before any expansion runs.
+  //
+  // 日本語
+  // ブレース展開は、文字どおりのセグメント検査では見えないパスを組み立ててしまう。またその展開コストは展開前に制限する。
   { pattern: '{/etc,/zz-nonexistent}/host*' },
   { pattern: '{.,..}/**/*' },
   { pattern: 'src/{..,x}/**' },
   // Bounded before anything expands it: nesting deep enough to overflow
   // brace-expansion's recursion, a range glob would search 100000 times,
   // and an alternative product that exhausts memory.
+  //
+  // 日本語
+  // 何かを展開する前に上限をかける: brace-expansion の再帰をあふれさせるほど深い入れ子、10 万回探索する範囲 glob、
+  // メモリを使い果たす選択肢の直積（{a,b} の繰り返し）。
   { pattern: '{a,'.repeat(3400) + 'x' + '}'.repeat(3400) },
   { pattern: '{1..100000}/passwd' },
   { pattern: '{9007199254740992..9007199254740992}/*' },
@@ -4569,6 +4904,7 @@ it.each([
   },
 );
 
+// 【補足】glob のパターンとパスがディスパッチ前に正規化されることを検証する。
 it('normalizes a glob pattern and path before dispatch', async () => {
   turn = createSearchTurn();
   const call = {
@@ -4592,8 +4928,10 @@ it('normalizes a glob pattern and path before dispatch', async () => {
   expect(broker.release).toHaveBeenCalledOnce();
 });
 
+// 【補足】普通のブレースパターンは変更されずにそのままディスパッチされることを検証する。
 it('dispatches an ordinary brace pattern unchanged', async () => {
   // `*.{ts,tsx}` is ordinary input: expansion must not refuse it.
+  // （訳）`*.{ts,tsx}` は普通の入力: 展開検査がこれを拒否してはならない。
   turn = createSearchTurn();
   const call = {
     ...calls[0],
@@ -4614,10 +4952,15 @@ it('dispatches an ordinary brace pattern unchanged', async () => {
   await turn.consumeResults();
   await turn.finish();
 });
+// 【補足】glob の path が空文字なら省略扱いにして、そのままディスパッチすることを検証する。
 it('treats a blank glob path as omitted and still dispatches', async () => {
   // The declaration marks `path` optional; an explicit blank must not read
   // as a traversal refusal (which would also poison every valid sibling
   // call in the batch).
+  //
+  // 日本語
+  // 宣言では `path` は任意項目。明示的な空文字をディレクトリ脱出（traversal）として拒否してはならない
+  // （そうすると同じバッチ内の有効な他の呼び出しまで巻き添えで失敗する）。
   turn = createSearchTurn();
   const call = {
     ...calls[0],
@@ -4638,10 +4981,15 @@ it('treats a blank glob path as omitted and still dispatches', async () => {
   await turn.finish();
 });
 
+// 【補足】glob の path が null の場合も省略扱いにし、バッチ全体をディスパッチすることを検証する。
 it('treats a null glob path as omitted and still dispatches the whole batch', async () => {
   // `null` is one more provider encoding of an unset optional. Argument
   // validation is batch-wide, so refusing it as traversal would also cancel
   // the valid sibling call in the same turn.
+  //
+  // 日本語
+  // `null` も、未設定の任意項目をプロバイダーが表現する方法の 1 つ。引数検証はバッチ単位なので、
+  // これを traversal として拒否すると同じターン内の有効な他の呼び出しまでキャンセルされる。
   turn = createSearchTurn();
   const nullPath = {
     ...calls[0],
@@ -4667,6 +5015,7 @@ it('treats a null glob path as omitted and still dispatches the whole batch', as
   await turn.finish();
 });
 
+// 【補足】glob の結果が大きすぎる場合、収まる先頭部分に切り詰め、検索範囲を絞るヒントを添えることを検証する。
 it('truncates an oversized glob result to a fitting prefix with a narrowing hint', async () => {
   turn = createSearchTurn();
   messageFitsInline.mockImplementation(
@@ -4740,6 +5089,8 @@ it('truncates an oversized glob result to a fitting prefix with a narrowing hint
   expect(broker.release).toHaveBeenCalledOnce();
 });
 
+// 【補足】Workspace コンテキスト（QWEN.md / AGENTS.md などの指示ファイルの内容）をキャッシュするスロットの簡易実装。
+// value が undefined なら「未取得」、文字列なら取得済み（空文字は「指示ファイル無し」）を意味する。
 function contextSlot() {
   return {
     value: undefined as string | undefined,
@@ -4755,6 +5106,7 @@ function contextSlot() {
   };
 }
 
+// 【補足】上のコンテキストスロットを渡してターンを作るヘルパー。
 function turnWithContext(
   slot: ReturnType<typeof contextSlot>,
   prompt = 'prompt',
@@ -4773,10 +5125,15 @@ function turnWithContext(
   );
 }
 
+// 【補足】2 つの指示ファイルが、区切りを挟んで順番どおりに 2 つのセクションとして組み立てられることを検証する。
 it('assembles two instruction files as two sections, separated and in order', async () => {
   // Both files non-blank is the ordinary Workspace shape, and the only one
   // where the section separator and the prompt order are observable at all:
   // a single section makes `.join()` a no-op.
+  //
+  // 日本語
+  // 両方のファイルが空でないのが普通の Workspace の形で、セクションの区切りとプロンプト内の順序が観測できるのはこの場合だけ:
+  // セクションが 1 つなら `.join()` は何もしない。
   const slot = contextSlot();
   broker.workspaceContext.mockResolvedValue([
     { name: 'QWEN.md', text: '# Project Rules\n' },
@@ -4796,6 +5153,7 @@ it('assembles two instruction files as two sections, separated and in order', as
   await turn.finish();
 });
 
+// 【補足】Workspace の指示ファイルは 1 回だけ読み、その読み取りは実行台帳（execution ledger）に載らないことを検証する。
 it('reads Workspace instructions once, outside the execution ledger', async () => {
   const slot = contextSlot();
   broker.workspaceContext.mockResolvedValue([
@@ -4814,6 +5172,7 @@ it('reads Workspace instructions once, outside the execution ledger', async () =
   );
   expect(broker.workspaceContext).toHaveBeenCalledOnce();
   // The context read reserves no execution: only the model's call does.
+  // （訳）コンテキストの読み取りは実行を予約しない。予約するのはモデルの呼び出しだけ。
   expect(broker.prepare).toHaveBeenCalledOnce();
   expect(broker.execute).toHaveBeenCalledOnce();
   await turn.consumeResults();
@@ -4837,9 +5196,11 @@ it('reads Workspace instructions once, outside the execution ledger', async () =
   await second.consumeResults();
   await second.finish();
   // The fetched context is reused: no further context reads.
+  // （訳）取得済みコンテキストは再利用され、それ以上コンテキストを読まない。
   expect(broker.workspaceContext).toHaveBeenCalledOnce();
 });
 
+// 【補足】指示ファイルが無い Workspace では空のコンテキストを確定（latch）させ、毎回読み直さないことを検証する。
 it('latches an empty context when the Workspace has no instruction files', async () => {
   const slot = contextSlot();
   turn = turnWithContext(slot);
@@ -4854,10 +5215,15 @@ it('latches an empty context when the Workspace has no instruction files', async
   await turn.finish();
 });
 
+// 【補足】回復時の取得でも、空のアタッチメントのコンテキストスロットが埋められることを検証する。
 it('populates the context slot on a recovery acquisition with an empty attachment', async () => {
   // A takeover builds a fresh attachment whose slot is undefined: the
   // recovery acquire must read under the latch alone, or the recovered turn
   // drives the model with no project instructions.
+  //
+  // 日本語
+  // 引き継ぎ（takeover）ではスロットが undefined の新しいアタッチメントが作られる: 回復時の acquire でも latch の下で
+  // 読み取らなければ、回復したターンはプロジェクトの指示無しでモデルを動かしてしまう。
   const slot = contextSlot();
   broker.workspaceContext.mockResolvedValue([
     { name: 'AGENTS.md', text: 'never touch prod' },
@@ -4871,10 +5237,15 @@ it('populates the context slot on a recovery acquisition with an empty attachmen
   await turn.finish();
 });
 
+// 【補足】読み取り中にターンが中断された場合は、コンテキストスロットを確定させないことを検証する。
 it('does not latch the context slot when the turn is aborted during the read', async () => {
   // Writing `''` after an abort would pin "no Workspace context" for the
   // Session's whole attached life — the retry gate reads `undefined` as
   // "not fetched yet", so the slot must stay undefined.
+  //
+  // 日本語
+  // 中断後に `''` を書き込むと、Session がアタッチされている間ずっと「Workspace コンテキスト無し」に固定されてしまう。
+  // 再試行のゲートは `undefined` を「まだ取得していない」と読むので、スロットは undefined のままでなければならない。
   const slot = contextSlot();
   const controller = new AbortController();
   broker.workspaceContext.mockImplementation(async () => {
@@ -4890,6 +5261,7 @@ it('does not latch the context slot when the turn is aborted during the read', a
   expect(slot.read()).toBeUndefined();
 });
 
+// 【補足】Workspace コンテキストの読み取りが止まっていても、ターンのキャンセルはそれを待たずに完了することを検証する。
 it('cancels a turn without waiting for a stalled Workspace context read', async () => {
   const slot = contextSlot();
   const write = vi.spyOn(slot, 'write');
@@ -4918,6 +5290,7 @@ it('cancels a turn without waiting for a stalled Workspace context read', async 
   expect(broker.release).toHaveBeenCalledOnce();
 });
 
+// 【補足】Session ルート直下の指示ファイル（QWEN.md / AGENTS.md）を編集したときだけ、キャッシュ済みコンテキストが無効化されることを検証する。
 it.each([
   ['QWEN.md', true],
   ['AGENTS.md', true],
@@ -4939,12 +5312,15 @@ it.each([
     await turn.consumeResults();
     await turn.finish();
     // Only the Session-root instruction files are read, so only they stale it.
+    // （訳）読み込むのは Session ルートの指示ファイルだけなので、それらだけがキャッシュを古くする。
     expect(slot.value).toBe(stale ? undefined : 'cached rules');
     // The slot already held text, so this turn did not read again.
+    // （訳）スロットにはすでにテキストがあったので、このターンでは読み直していない。
     expect(broker.workspaceContext).not.toHaveBeenCalled();
   },
 );
 
+// 【補足】Workspace コンテキストの読み取りに失敗しても、ターンは決してブロックされないことを検証する。
 it('never blocks a turn when the Workspace context read fails', async () => {
   const log = vi
     .spyOn(stdio, 'writeStderrLineSafe')
@@ -4964,14 +5340,19 @@ it('never blocks a turn when the Workspace context read fails', async () => {
   expect(slot.value).toBeUndefined();
   // The stderr line is the only signal of Broker/worker skew (design doc,
   // Deployment and rollout).
+  //
+  // 日本語
+  // stderr の 1 行が、Broker と worker のバージョン差異を知る唯一の手がかり（設計ドキュメントの「デプロイとロールアウト」参照）。
   expect(log).toHaveBeenCalledWith(
     expect.stringContaining('Hosted Workspace context read failed'),
   );
   // Nothing was reserved, so nothing needs cancelling.
+  // （訳）何も予約していないので、キャンセルすべきものも無い。
   expect(broker.cancel).not.toHaveBeenCalled();
   await turn.consumeResults();
   await turn.finish();
 });
+// 【補足】不正な呼び出しを含む混在バッチは全体が拒否され、モデルが修正した呼び出しだけが次に実行されることを検証する。
 it.each([
   ['file-first', false],
   ['file-last-with-shell', true],
@@ -5055,6 +5436,7 @@ it.each([
   },
 );
 
+// 【補足】Runtime の release に失敗した場合は、回復待ち（recovery blocked）のままにすることを検証する。
 it('keeps release failures recovery blocked', async () => {
   await turn.execute(calls, parts, 'model', new AbortController().signal);
   broker.release.mockRejectedValue(new Error('lost release'));
@@ -5063,6 +5445,7 @@ it('keeps release failures recovery blocked', async () => {
   );
 });
 
+// 【補足】回復待ちになる経路では、Runtime Session 全体ではなく Workspace のマウントだけを返却（handback）することを検証する。
 it('hands back only the Workspace mount on the recovery-block path', async () => {
   await turn.execute(calls, parts, 'model', new AbortController().signal);
   expect(broker.acquire).toHaveBeenCalledOnce();
@@ -5071,14 +5454,20 @@ it('hands back only the Workspace mount on the recovery-block path', async () =>
   // storage are never wedged by this turn's block; the Runtime Session
   // itself never sees the RELEASED-forever full release, and the handback
   // names the claim of the acquire that owes it.
+  //
+  // 日本語
+  // #13800: マウントのリースを返すので、同じストレージ上の後続 Session がこのターンのブロックで動けなくなることはない。
+  // Runtime Session 自体は「永久に RELEASED」となる完全な release を受けず、返却はそれを負っている acquire の claim を名指しする。
   expect(broker.releaseMount).toHaveBeenCalledOnce();
   expect(broker.releaseMount).toHaveBeenCalledWith('claim-1');
   expect(broker.release).not.toHaveBeenCalled();
   // A repeated block-side handback is a no-op.
+  // （訳）ブロック側の返却を繰り返しても何も起きない（no-op）。
   await turn.releaseForRecoveryBlock();
   expect(broker.releaseMount).toHaveBeenCalledOnce();
 });
 
+// 【補足】マウント返却が失敗しても回復待ちの判定は届けられ、返却は成功するまで「未払い（owed）」として再試行され続けることを検証する。
 it('keeps the block verdict deliverable when the mount handback fails, and keeps the handback owed until it lands', async () => {
   await turn.execute(calls, parts, 'model', new AbortController().signal);
   broker.releaseMount.mockRejectedValue(
@@ -5091,11 +5480,18 @@ it('keeps the block verdict deliverable when the mount handback fails, and keeps
   try {
     // The failure is logged, never thrown: the recovery-block verdict must
     // still reach the Session.
+    //
+    // 日本語
+    // 失敗はログに出すだけで例外にはしない: 回復待ちの判定は必ず Session に届かなければならない。
     await expect(turn.releaseForRecoveryBlock()).resolves.toBeUndefined();
     expect(broker.releaseMount).toHaveBeenCalledOnce();
     // Owed until it lands: the cadence keeps asking on a widening backoff
     // and then a steady one-minute tail instead of dropping the debt after
     // two gaps — the freeze stays honest while the turn's work is unproven.
+    //
+    // 日本語
+    // 成功するまで未払い: 再試行の間隔は徐々に広がり、その後は 1 分ごとの定常間隔になる。2 回の間隔で借りを捨てたりはしない。
+    // ターンの作業が証明されていない間は、凍結（freeze）を正直に保つ。
     for (const [gap, calls] of [
       [1000, 2],
       [3000, 3],
@@ -5109,12 +5505,14 @@ it('keeps the block verdict deliverable when the mount handback fails, and keeps
       expect(broker.releaseMount).toHaveBeenCalledTimes(calls);
     }
     // One line for the repeated refusal, not one per minute.
+    // （訳）繰り返される拒否は 1 分ごとに 1 行ではなく、1 行だけログに出す。
     expect(log).toHaveBeenCalledOnce();
   } finally {
     vi.useRealTimers();
   }
 });
 
+// 【補足】busy 拒否が決着したら、マウントを返却することを検証する。
 it('hands the mount back once a busy refusal settles', async () => {
   await turn.execute(calls, parts, 'model', new AbortController().signal);
   broker.releaseMount
@@ -5128,6 +5526,7 @@ it('hands the mount back once a busy refusal settles', async () => {
   expect(broker.releaseMount).toHaveBeenCalledTimes(2);
 });
 
+// 【補足】確定的な拒否（再試行しても結果が変わらないもの）には、再試行せず 1 回だけ返却を試みることを検証する。
 it.each([
   [503, 'runtime_reconciliation_required'],
   [409, 'runtime_session_conflict'],
@@ -5140,6 +5539,10 @@ it.each([
     // A Session the Broker no longer holds, a claim a re-drive superseded,
     // a lifecycle drain that frees the mount itself, or a writer that never
     // proved it stopped: waiting settles none of them.
+    //
+    // 日本語
+    // Broker がもう保持していない Session、再実行で置き換えられた claim、マウントを自ら解放するライフサイクルの drain、
+    // 停止を証明できなかった writer: どれも待っていても決着しない。
     broker.releaseMount.mockRejectedValue(
       new HostedWorkspaceBrokerRejection(status, code),
     );
@@ -5150,6 +5553,7 @@ it.each([
   },
 );
 
+// 【補足】応答喪失や Broker の内部エラーのあとは返却を再送することを検証する。
 it.each([
   ['a lost reply', () => new TypeError('fetch failed')],
   [
@@ -5166,10 +5570,14 @@ it.each([
   expect(broker.releaseMount).toHaveBeenCalledOnce();
   // Neither decided anything, and the holder-conditioned clear is
   // idempotent, so the chain re-sends on the cadence until it lands.
+  //
+  // 日本語
+  // どちらも何も決めていない。また保持者を条件とした解除は冪等なので、成功するまで一定間隔で再送し続ける。
   await turn.blockMountRetry;
   expect(broker.releaseMount).toHaveBeenCalledTimes(2);
 });
 
+// 【補足】返却がハングしても、それを待たずにブロック判定を届けることを検証する。
 it('delivers the block verdict without waiting out a hung handback', async () => {
   await turn.execute(calls, parts, 'model', new AbortController().signal);
   let rejectFirst!: (cause: unknown) => void;
@@ -5187,6 +5595,9 @@ it('delivers the block verdict without waiting out a hung handback', async () =>
     await vi.advanceTimersByTimeAsync(2000);
     // The verdict proceeded on its own short bound, not on the Broker's
     // 30s fetch timeout; the attempt itself is still alive in the chain.
+    //
+    // 日本語
+    // 判定は Broker の 30 秒 fetch タイムアウトではなく、自前の短い上限で先に進んだ。返却の試行自体は再試行チェーン内でまだ生きている。
     await expect(verdict).resolves.toBeUndefined();
     expect(broker.releaseMount).toHaveBeenCalledOnce();
     rejectFirst(new TypeError('fetch failed'));
@@ -5198,14 +5609,19 @@ it('delivers the block verdict without waiting out a hung handback', async () =>
   }
 });
 
+// 【補足】acquire を一度も送っていないターンは何も返却しないことを検証する。
 it('hands nothing back when the turn never sent an acquire', async () => {
   // Only an acquire's claim can name a mount: a turn blocked before its
   // first acquire holds nothing.
+  //
+  // 日本語
+  // マウントを名指しできるのは acquire の claim だけ: 最初の acquire 前にブロックされたターンは何も保持していない。
   await turn.releaseForRecoveryBlock();
   expect(broker.releaseMount).not.toHaveBeenCalled();
   expect(turn.blockMountRetry).toBeUndefined();
 });
 
+// 【補足】デーモンが停止したら、未払いの返却の再試行も止まることを検証する。
 it('stops the owed handback when the daemon shuts down', async () => {
   const mountHandbacks = new Set<() => void>();
   const owned = new HostedWorkspaceToolTurn(
@@ -5229,6 +5645,7 @@ it('stops the owed handback when the daemon shuts down', async () => {
   expect(broker.releaseMount).toHaveBeenCalledOnce();
 });
 
+// 【補足】acquire の応答が許可後に失われた場合でも、マウントを返却することを検証する。
 it('hands the mount back even when the acquire answer was lost after the grant', async () => {
   broker.acquire.mockRejectedValue(new TypeError('fetch failed'));
   await expect(
@@ -5238,11 +5655,16 @@ it('hands the mount back even when the acquire answer was lost after the grant',
   // committed the claim, so the handback still runs under the claim the
   // request carried; the holder-conditioned clear is a no-op when nothing
   // was granted.
+  //
+  // 日本語
+  // 応答が失われたので acquired フラグは立っていない — しかし Broker は claim をコミットしているかもしれないので、
+  // 返却はリクエストが運んだ claim で行う。何も許可されていなければ、保持者を条件とした解除は何もしない。
   await turn.releaseForRecoveryBlock();
   expect(broker.releaseMount).toHaveBeenCalledOnce();
   expect(broker.releaseMount).toHaveBeenCalledWith('claim-1');
 });
 
+// 【補足】フックレーンと MCP レーンの Session 単位マウントは、ターンの broker ではなくそれぞれ自身の仕組みで返却されることを検証する。
 it("hands the Hook and MCP lanes' Session-scoped mounts back through their own discipline", async () => {
   const mcpAttempt = vi.fn(async () => undefined);
   const mcpHandback = vi.fn(() => mcpAttempt);
@@ -5279,9 +5701,11 @@ it("hands the Hook and MCP lanes' Session-scoped mounts back through their own d
   expect(hookAttempt).toHaveBeenCalledOnce();
   // The lanes' Session-scoped mounts never go back through the turn's
   // own per-turn broker.
+  // （訳）これらのレーンの Session 単位マウントは、ターン単位の broker を経由して返却されることはない。
   expect(broker.releaseMount).not.toHaveBeenCalled();
 });
 
+// 【補足】Runtime が空のエラーを返しても成功と報告せず、モデルにエラーとして見えるようにすることを検証する。
 it('keeps an empty Runtime error visible to the model instead of reporting success', async () => {
   broker.execute.mockResolvedValue({
     executionStatus: 'error',
@@ -5301,6 +5725,7 @@ it('keeps an empty Runtime error visible to the model instead of reporting succe
   expect(result[0].functionResponse?.response).not.toHaveProperty('output');
 });
 
+// 【補足】決着済みの大きな出力（UTF-8、JSON エスケープ、エラー、resident、PDF 等）は、本文を省略した小さな受領記録として永続化されることを検証する。
 it.each([
   {
     label: 'UTF-8 output',
@@ -5387,6 +5812,7 @@ it.each([
   },
 );
 
+// 【補足】確定的な workspace_busy / workspace_unavailable 拒否のあとは、回復時の取得を再試行できることを検証する。
 it.each(['workspace_busy', 'workspace_unavailable'])(
   'allows recovery acquisition to retry after a definite %s refusal',
   async (code) => {
@@ -5395,6 +5821,10 @@ it.each(['workspace_busy', 'workspace_unavailable'])(
     // Both production callers hand recovery the turn's AbortSignal, so the
     // fast classified refusal has to survive a live signal instead of turning
     // into a queue wait.
+    //
+    // 日本語
+    // 本番の 2 つの呼び出し元はどちらも回復処理にターンの AbortSignal を渡すので、素早く分類された拒否は
+    // キュー待ちに変わらず、生きたシグナルの下でもそのまま返らなければならない。
     await expect(
       turn.resumeCommittedResults(new AbortController().signal),
     ).rejects.toBe(refusal);
@@ -5406,6 +5836,7 @@ it.each(['workspace_busy', 'workspace_unavailable'])(
   },
 );
 
+// 【補足】曖昧な（結果が判断できない）回復時取得の失敗は、ブロックしたままにすることを検証する。
 it.each([
   new Error('lost recovery acquire response'),
   new HostedWorkspaceBrokerRejection(503, 'workspace_unavailable'),
@@ -5421,6 +5852,7 @@ it.each([
   expect(broker.release).not.toHaveBeenCalled();
 });
 
+// 【補足】確定的な workspace_unavailable の取得拒否のあとは、別の試行を許すことを検証する。
 it('allows another attempt after a definite workspace_unavailable acquire refusal', async () => {
   const refusal = new HostedWorkspaceBrokerRejection(
     409,
@@ -5441,6 +5873,7 @@ it('allows another attempt after a definite workspace_unavailable acquire refusa
   expect(broker.release).toHaveBeenCalledOnce();
 });
 
+// 【補足】確定的な workspace_busy の取得拒否は、マウントが空くまで待機列に入れる（ポーリングする）ことを検証する。
 it('queues a definite workspace_busy acquire refusal until the mount frees', async () => {
   const log = vi
     .spyOn(stdio, 'writeStderrLineSafe')
@@ -5460,6 +5893,7 @@ it('queues a definite workspace_busy acquire refusal until the mount frees', asy
   );
 });
 
+// 【補足】workspace_busy 拒否が繰り返されても、マウントが空くまでポーリングを続けることを検証する。
 it('keeps polling across repeated workspace_busy refusals until the mount frees', async () => {
   const log = vi
     .spyOn(stdio, 'writeStderrLineSafe')
@@ -5479,6 +5913,7 @@ it('keeps polling across repeated workspace_busy refusals until the mount frees'
   expect(log).toHaveBeenCalledTimes(1);
 });
 
+// 【補足】待機中の workspace_busy 取得は、ターンのキャンセルと一緒にキャンセルされることを検証する。
 it('cancels a queued workspace_busy acquisition with the turn', async () => {
   const controller = new AbortController();
   broker.acquire.mockImplementation(async () => {
@@ -5499,6 +5934,7 @@ it('cancels a queued workspace_busy acquisition with the turn', async () => {
   expect(broker.release).not.toHaveBeenCalled();
 });
 
+// 【補足】待機中の取得で曖昧な失敗が起きた場合、ターンがキャンセルされていても回復待ちのままにすることを検証する。
 it('keeps an ambiguous queued-acquire failure recovery-blocking even when the turn is cancelled', async () => {
   const controller = new AbortController();
   broker.acquire
@@ -5518,6 +5954,7 @@ it('keeps an ambiguous queued-acquire failure recovery-blocking even when the tu
   expect(broker.release).not.toHaveBeenCalled();
 });
 
+// 【補足】曖昧な取得失敗（応答喪失、503、acquire_failed）のあとは回復待ちを保持することを検証する。
 it.each([
   new Error('lost acquire response'),
   new HostedWorkspaceBrokerRejection(503, 'workspace_unavailable'),
@@ -5537,6 +5974,7 @@ it.each([
   },
 );
 
+// 【補足】Runtime 取得前に、シリアライズ後の引数リソースの正確なサイズで上限を検査することを検証する（多バイト文字やエスケープも考慮）。
 it.each(['x'.repeat(70 * 1024), '中'.repeat(23 * 1024), '"'.repeat(17 * 1024)])(
   'checks the exact serialized argument resource before acquisition (%#)',
   async (content) => {
@@ -5563,6 +6001,7 @@ it.each(['x'.repeat(70 * 1024), '中'.repeat(23 * 1024), '"'.repeat(17 * 1024)])
   },
 );
 
+// 【補足】ファイル書き込みツールの説明にバックアップの契約を明示しつつ、共有ツールや MCP ツールの宣言は変更しないことを検証する。
 it.each(['files', 'shell', 'mcp'])(
   'discloses the %s backup contract without changing shared or MCP tools',
   async (profile) => {
@@ -5649,6 +6088,7 @@ it.each(['files', 'shell', 'mcp'])(
   },
 );
 
+// 【補足】MCP の refresh / warmup が止まっていても、中断すれば元の処理の完了を待たずに中断できることを検証する。
 it.each(['refresh', 'warmup'] as const)(
   'aborts MCP %s without waiting for the original work to finish',
   async (phase) => {
@@ -5692,9 +6132,13 @@ it.each(['refresh', 'warmup'] as const)(
   },
 );
 
+// 【補足】MCP プロファイルのネイティブファイルツールは、既存の共有 Runtime 上で実行されることを検証する。
 it('keeps native file tools in the MCP profile on their existing shared runtime', async () => {
   // MCP turns are outside the Workspace-context slice: a slot handed to one
   // must never trigger the read.
+  //
+  // 日本語
+  // MCP ターンは Workspace コンテキストの対象外: スロットを渡されても読み取りを起こしてはならない。
   const slot = contextSlot();
   const mcp = {
     broker: { ...broker, runtimeSessionId: 'mcp:session' },
@@ -5728,6 +6172,7 @@ it('keeps native file tools in the MCP profile on their existing shared runtime'
   expect(slot.value).toBeUndefined();
 });
 
+// 【補足】共有の Shell / MCP 所有者上でも通常のファイルツールはバックアップされ、ターン完了時にその所有者を release しないことを検証する。
 it('backs up ordinary file tools on the shared Shell and MCP owner without releasing it at Turn completion', async () => {
   const slot = contextSlot();
   const mcp = {
@@ -5782,6 +6227,7 @@ it('backs up ordinary file tools on the shared Shell and MCP owner without relea
   expect(broker.workspaceContext).toHaveBeenCalledOnce();
 });
 
+// 【補足】カタログが差し替えられても、実行はそれより前にモデルへ公開した宣言に対して行われることを検証する。
 it('executes against the declarations actually advertised before a catalog replacement', async () => {
   let name = 'mcp_old';
   const input = { toolName: 'managed_mcp_call', input: { pinned: 'original' } };
@@ -5846,6 +6292,7 @@ it('executes against the declarations actually advertised before a catalog repla
     (await mcpTurn.declarations(new AbortController().signal)).at(-1)?.name,
   ).toBe('mcp_new');
 });
+// 【補足】拒否された Shell バッチには永続的なエラーを返し、修正後の呼び出しは実行できることを検証する。
 it('returns durable errors for a refused Shell batch and permits a corrected call', async () => {
   turn = createTurn(true);
   const shell = {
@@ -5916,6 +6363,7 @@ it('returns durable errors for a refused Shell batch and permits a corrected cal
   expect(broker.release).toHaveBeenCalledOnce();
 });
 
+// 【補足】Shell の不正な引数（空コマンド、未対応引数、型違い、timeout=0）ごとに、具体的なエラー文が返ることを検証する。
 it.each([
   [{ command: '' }, 'nonempty command'],
   [{ command: 'pwd', extra: true }, 'unsupported argument "extra"'],
@@ -5934,6 +6382,7 @@ it.each([
   expect(broker.acquire).not.toHaveBeenCalled();
 });
 
+// 【補足】公開（publication）レーンでも不正な Shell 引数には永続的な拒否（O2）を返すことを検証する。
 it.each([[{ command: 'pwd', timeout: 0 }, 'timeout must be an integer']])(
   'returns a durable O2 refusal for invalid Shell arguments %j',
   async (args, message) => {
@@ -5970,11 +6419,16 @@ it.each([[{ command: 'pwd', timeout: 0 }, 'timeout must be an integer']])(
   },
 );
 
+// 【補足】公開専用の Shell レーンで、明示的なフォアグラウンド指定（is_background: false）を受け付けることを検証する。
 it('admits an explicit foreground marker on the publication-only Shell lane', async () => {
   // R2-2: the marker is judged by its VALUE. `is_background: false` names
   // the lane's only mode, so the control plane must hand it to the Broker
   // instead of refusing it a layer earlier; the Broker's own admission
   // judges the same value on the deferred_v3 payload.
+  //
+  // 日本語
+  // R2-2: 指定は値で判定する。`is_background: false` はこのレーン唯一のモードを名指ししているので、コントロールプレーンは
+  // 1 段手前で拒否せず Broker に渡さなければならない。Broker 自身の受け付けが deferred_v3 ペイロード上の同じ値を判定する。
   const owner = {
     owner: vi.fn(),
     request: vi.fn(),
@@ -6007,6 +6461,7 @@ it('admits an explicit foreground marker on the publication-only Shell lane', as
     .catch(() => undefined);
   expect(broker.prepareV3).toHaveBeenCalledOnce();
   // The reserved input is the normalized one: an explicit boolean false.
+  // （訳）予約される入力は正規化後のもの: 明示的な真偽値 false。
   expect(broker.prepareV3.mock.calls[0]?.[1]).toBe(
     `sha256:${managedToolDigest({ command: 'pwd', is_background: false })}`,
   );
@@ -6015,6 +6470,7 @@ it('admits an explicit foreground marker on the publication-only Shell lane', as
   );
 });
 
+// 【補足】Runtime 側のフォアグラウンド表記 is_background false を受け付けることを検証する。
 it('accepts the runtime foreground spelling is_background false', async () => {
   turn = createTurn(true);
   broker.execute.mockResolvedValue({
@@ -6038,11 +6494,16 @@ it('accepts the runtime foreground spelling is_background false', async () => {
   });
 });
 
+// 【補足】フォアグラウンド Shell のキャプチャが、対応付けられた Runtime の識別子で登録されることを検証する。
 it('registers a foreground shell capture under the mapped Runtime identity', async () => {
   // The wake-turn shape: the logical prompt id carries a colon, and the
   // Broker reports a different Runtime identity (this double reports
   // 'prompt'). The publisher's foreground guard compares the reference
   // identity; a raw-id third register argument would throw here.
+  //
+  // 日本語
+  // wake ターンの形: 論理的な prompt ID にはコロンが含まれ、Broker は別の Runtime 識別子を報告する（このテストダブルは 'prompt' を返す）。
+  // publisher のフォアグラウンドのガードは参照の識別子を比較するので、生の ID を 3 番目の register 引数に渡すとここで例外になる。
   turn = new HostedWorkspaceToolTurn(
     { baseUrl: 'http://127.0.0.1:1', token: 'test' },
     session,
@@ -6094,12 +6555,17 @@ it('registers a foreground shell capture under the mapped Runtime identity', asy
   // the logical prompt id against the checkpoint's identity. A mapped
   // promptId here is refused by the store, and the wake Shell's execution
   // goes unknown.
+  //
+  // 日本語
+  // 1 組で 2 つの軸: 対応付けられた Runtime Session を実行と照合し、論理 prompt ID をチェックポイントの識別子と照合する。
+  // ここで対応付け後の promptId を渡すとストアに拒否され、wake Shell の実行は結果不明になる。
   expect(register.mock.calls[0]?.[0]).toMatchObject({
     reference: { sessionId: 'prompt', promptId: 'arun_x:input' },
   });
   expect(responses[0]?.functionResponse?.response?.['error']).toBeUndefined();
 });
 
+// 【補足】永続的な拒否記録をコミットできない場合は、回復待ちにすることを検証する。
 it('blocks recovery if the durable refusal cannot be committed', async () => {
   const original = commit;
   commit = async (...args) => {
@@ -6126,6 +6592,7 @@ it('blocks recovery if the durable refusal cannot be committed', async () => {
   expect(broker.acquire).not.toHaveBeenCalled();
 });
 
+// 【補足】file_path 拒否の assistant / tool_result のコミットが失敗した場合、回復待ちにすることを検証する。
 it.each(['assistant', 'tool_result'] as const)(
   'blocks recovery when a file_path refusal %s commit fails',
   async (failedType) => {
@@ -6163,6 +6630,7 @@ it.each(['assistant', 'tool_result'] as const)(
   },
 );
 
+// 【補足】取得済みの Workspace は、後続の file_path 拒否がコミットできなくても保持したままにすることを検証する。
 it('keeps an acquired Workspace held when a later file_path refusal cannot commit', async () => {
   const original = commit;
   let toolResultCommits = 0;
@@ -6206,6 +6674,7 @@ it('keeps an acquired Workspace held when a later file_path refusal cannot commi
   expect(broker.release).not.toHaveBeenCalled();
 });
 
+// 【補足】履歴が Shell の結果を拒否しても、受け付け済みの Shell の結果は保持されることを検証する。
 it.each([false, true])(
   'preserves the admitted Shell outcome when history rejects it: %s',
   async (rejectHistory) => {
@@ -6309,6 +6778,7 @@ it.each([false, true])(
   },
 );
 
+// 【補足】承認 Action への回答オブジェクトを作るヘルパー（optionId は 'allow' / 'deny' 等）。
 const answer = (optionId: string, extra: Record<string, unknown> = {}) => ({
   optionId,
   inputRevision: 1,
@@ -6316,6 +6786,8 @@ const answer = (optionId: string, extra: Record<string, unknown> = {}) => ({
   ...extra,
 });
 
+// 【補足】Session に記録された承認 Action（action.changed イベント）の requestId 一覧を返すヘルパー。
+// 「承認を求めたか」の判定に多くのテストで使う。
 function actionIds(): string[] {
   return [
     ...new Set(
@@ -6337,6 +6809,14 @@ function actionIds(): string[] {
 // verification gate strips RUNNER_NAME and passes --testTimeout=60000, so
 // this lands at 12 s there; closing that needs a gate sentinel, not a local
 // change.
+//
+// 日本語
+// requested() は、ターンが順番に行う fsync 付き永続書き込み（オプション公開、Action リクエスト、durable-wait チェックポイント）を
+// ポーリングする。固定の待ち時間だと共有プールで不安定になった（#13397, #15093）ため、低速ホスト向けポリシーで待ち時間を決める。
+// 待ち時間は 1 回の待機ごとなので、requested() を 2 回呼ぶ 2 つのテストは ecs-qwen プールで 2 x 20 秒 < 60 秒である必要がある。
+// もう一方の低速ホスト設定は 15 秒の上限に対して 3 秒の余裕を残し、ハングしても素のランナータイムアウトではなく
+// アサーションで失敗するようにする。autofix の検証ゲートは RUNNER_NAME を消して --testTimeout=60000 を渡すので、
+// そこでは 12 秒になる。これを解消するにはゲート側の目印が必要で、ここでの局所的な変更では足りない。
 function requestedWaitBudgetMs(
   slowHost: boolean,
   runnerName: string | undefined,
@@ -6353,6 +6833,7 @@ const REQUESTED_TIMEOUT_MS = requestedWaitBudgetMs(
   BUDGET_RUNNER_NAME,
 );
 
+// 【補足】requested() の待ち時間が、各環境の 1 テストあたりの上限を超えないことを検証する。
 it('keeps the requested() wait budget under the per-test ceiling', () => {
   expect(requestedWaitBudgetMs(true, 'ecs-qwen-64c-01')).toBe(20_000);
   expect(requestedWaitBudgetMs(true, 'ubuntu-latest')).toBe(12_000);
@@ -6363,6 +6844,7 @@ it('keeps the requested() wait budget under the per-test ceiling', () => {
   );
 });
 
+// 【補足】requested() の待機に REQUESTED_TIMEOUT_MS が実際に渡されていることを検証する。
 it('passes REQUESTED_TIMEOUT_MS to the requested() wait', async () => {
   turn = createTurn(false, { mode: 'default' });
   const running = turn.execute(
@@ -6384,10 +6866,14 @@ it('passes REQUESTED_TIMEOUT_MS to the requested() wait', async () => {
   await running;
 });
 
+// 【補足】承認 Action が count 件 requested 状態になり、チェックポイントが await_action になるまで待って、最新の requestId を返す。
 async function requested(count = 1): Promise<string> {
   let requestId = '';
   // The Action request commits first and its await_action checkpoint after
   // it, each behind fsynced durable writes.
+  //
+  // 日本語
+  // Action リクエストが先にコミットされ、その await_action チェックポイントが後に続く。どちらも fsync 付きの永続書き込みの後になる。
   await vi.waitFor(
     async () => {
       const ids = actionIds();
@@ -6401,12 +6887,14 @@ async function requested(count = 1): Promise<string> {
   return requestId;
 }
 
+// 【補足】現在のチェックポイント（再開用の待機状態記録）を読むヘルパー。
 async function checkpoint() {
   const authorization = await session.authority.harnessRunAuthorization();
   if (authorization.status !== 'runnable') throw new Error('No checkpoint');
   return authorization.checkpoint;
 }
 
+// 【補足】コミット済み tool_result の functionResponse ID 一覧を返すヘルパー。
 async function toolResults() {
   return (await session.sink.project())
     .filter((record) => record.type === 'tool_result')
@@ -6415,6 +6903,7 @@ async function toolResults() {
     );
 }
 
+// 【補足】コミット済み tool_result のエラー内容一覧を返すヘルパー。
 async function toolResultErrors() {
   return (await session.sink.project())
     .filter((record) => record.type === 'tool_result')
@@ -6422,6 +6911,7 @@ async function toolResultErrors() {
     .map((part) => part.functionResponse?.response?.['error']);
 }
 
+// 【補足】Full Access でディスパッチする前に、書き換え後の WebFetch の実際の接続先が評価されることを検証する（リダイレクト先などで判定を逃れないため）。
 it('evaluates the actual rewritten WebFetch destination before Full Access dispatch', async () => {
   turn = createTurn(false, {
     mode: 'yolo',
@@ -6449,6 +6939,7 @@ it('evaluates the actual rewritten WebFetch destination before Full Access dispa
   expect(broker.execute).not.toHaveBeenCalled();
 });
 
+// 【補足】明示的な deny ルールは、どの承認モードよりも優先され、自動分類器（classifier）も呼ばれないことを検証する。
 it.each(['default', 'auto-edit', 'auto', 'yolo'] as const)(
   'honors an explicit deny before mode %s and does not run the classifier',
   async (mode) => {
@@ -6471,6 +6962,7 @@ it.each(['default', 'auto-edit', 'auto', 'yolo'] as const)(
   },
 );
 
+// 【補足】auto モードの分類中にキャンセルが届いたら、ディスパッチしないことを検証する。
 it('does not dispatch when cancellation arrives during auto classification', async () => {
   turn = createTurn(false, { mode: 'auto' });
   const abort = new AbortController();
@@ -6491,6 +6983,7 @@ it('does not dispatch when cancellation arrives during auto classification', asy
   expect(broker.prepare).not.toHaveBeenCalled();
 });
 
+// 【補足】明示的な ask（人間に聞く）指定は、実行中にモードが Full Access に変わっても人間専用のまま保たれることを検証する。
 it('keeps an explicit ask human-only when live mode changes to Full Access', async () => {
   let mode: HostedApprovalMode = 'auto';
   const permissionRules = { allow: ['Edit'], ask: ['Edit'], deny: [] };
@@ -6525,6 +7018,7 @@ it('keeps an explicit ask human-only when live mode changes to Full Access', asy
   await running;
 });
 
+// 【補足】auto モードの分類器の結果（allow / block / 利用不可 / 分類器無し）に応じて、ネイティブ実行か永続的な承認待ちに分かれることを検証する。
 it.each(['allow', 'block', 'unavailable', 'absent'] as const)(
   'handles auto classifier %s through native execution or durable approval',
   async (outcome) => {
@@ -6557,6 +7051,7 @@ it.each(['allow', 'block', 'unavailable', 'absent'] as const)(
   },
 );
 
+// 【補足】承認待ちの通常 edit が、同じターン内でモードが auto-edit / yolo に変わったら永続的に許可されることを検証する。
 it.each(['auto-edit', 'yolo'] as const)(
   'durably allows a pending ordinary edit after changing to %s in the current Turn',
   async (mode) => {
@@ -6590,6 +7085,7 @@ it.each(['auto-edit', 'yolo'] as const)(
   },
 );
 
+// 【補足】同じターン内で、ライブ設定の格下げ（より厳しいモードへの変更）が次のツールから適用されることを検証する。
 it('applies a live downgrade before a subsequent tool in the same Turn', async () => {
   let selected: HostedApprovalMode = 'yolo';
   turn = createTurn(false, {
@@ -6616,6 +7112,7 @@ it('applies a live downgrade before a subsequent tool in the same Turn', async (
   expect(broker.execute).toHaveBeenCalledTimes(2);
 });
 
+// 【補足】ライブのポリシー読み取りに失敗したら、Full Access からでも新しいツールの受け付けを止めることを検証する（安全側に倒す）。
 it('stops new tool admission when a live policy read fails even from Full Access', async () => {
   turn = createTurn(false, {
     mode: 'yolo',
@@ -6630,6 +7127,7 @@ it('stops new tool admission when a live policy read fails even from Full Access
   expect(broker.execute).not.toHaveBeenCalled();
 });
 
+// 【補足】ライブのポリシーが読めなくなったら、保留中の承認も止めることを検証する。
 it('stops a pending approval when the live policy can no longer be read', async () => {
   let unavailable = false;
   turn = createTurn(false, {
@@ -6652,6 +7150,7 @@ it('stops a pending approval when the live policy can no longer be read', async 
   expect(broker.execute).not.toHaveBeenCalled();
 });
 
+// 【補足】ライブのポリシーのポーリング中に確定した拒否が、そのまま優先されることを検証する。
 it('keeps a denial that wins while a live policy poll is in flight', async () => {
   let poll = false;
   let entered = false;
@@ -6691,6 +7190,7 @@ it('keeps a denial that wins while a live policy poll is in flight', async () =>
   expect(broker.execute).not.toHaveBeenCalled();
 });
 
+// 【補足】ポリシー読み取り中に回復待ちになった場合、保留中の Action を解決しないことを検証する。
 it('does not resolve a pending Action when recovery blocks during the policy read', async () => {
   let poll = false;
   let entered = false;
@@ -6726,6 +7226,7 @@ it('does not resolve a pending Action when recovery blocks during the policy rea
   expect(broker.execute).not.toHaveBeenCalled();
 });
 
+// 【補足】フックの明示的な ask は、ライブで Full Access が選ばれても保留のままにすることを検証する。
 it('keeps an explicit Hook ask pending under a live Full Access selection', async () => {
   const controller = new AbortController();
   const fire = vi.fn<HostedHookSession['fire']>(async (event) =>
@@ -6765,6 +7266,7 @@ it('keeps an explicit Hook ask pending under a live Full Access selection', asyn
   expect(broker.execute).not.toHaveBeenCalled();
 });
 
+// 【補足】default モードでは edit の前に承認を求め、所有者（ユーザー）が許可したらバッチを実行することを検証する。
 it('asks before an edit in default mode and runs the batch once the owner allows', async () => {
   turn = createTurn(false, { mode: 'default', timeoutMs: 60_000 });
   const started = Date.now();
@@ -6846,6 +7348,7 @@ it('asks before an edit in default mode and runs the batch once the owner allows
   expect(broker.release).toHaveBeenCalledOnce();
 });
 
+// 【補足】拒否された呼び出しはモデルの順序どおりの位置で拒否として返し、残りの呼び出しは実行することを検証する。
 it('refuses a denied call in the model order and still runs the rest', async () => {
   turn = createTurn(false, { mode: 'default' });
   const running = turn.execute(
@@ -6888,6 +7391,7 @@ it('refuses a denied call in the model order and still runs the rest', async () 
   ).toHaveLength(1);
 });
 
+// 【補足】承認を求めた呼び出しがすべて拒否された場合は、拒否結果だけをコミットすることを検証する。
 it('commits only refusals when every asked call is denied', async () => {
   turn = createTurn(false, { mode: 'default' });
   const running = turn.execute(
@@ -6913,6 +7417,7 @@ it('commits only refusals when every asked call is denied', async () => {
   expect(broker.release).toHaveBeenCalledOnce();
 });
 
+// 【補足】MCP 呼び出しの allow / deny 承認が守られ、共有の所有者（MCP の Runtime）は保持されたままであることを検証する。
 it.each(['allow', 'deny'])(
   'honors %s approval for an MCP call while retaining its shared owner',
   async (optionId) => {
@@ -7006,6 +7511,7 @@ it.each(['allow', 'deny'])(
   },
 );
 
+// 【補足】同じツールへの連続した承認が、それぞれ自分の入力に結び付けられる（別入力の承認を流用しない）ことを検証する。
 it('binds successive approvals for the same tool to their own inputs', async () => {
   const batch = [
     {
@@ -7073,6 +7579,7 @@ it('binds successive approvals for the same tool to their own inputs', async () 
   ).toEqual([false, true]);
 });
 
+// 【補足】yolo / auto-edit モードではファイル系の呼び出しに承認を求めないことを検証する。
 it.each(['yolo', 'auto-edit'] as const)(
   'does not ask before file calls in %s mode',
   async (mode) => {
@@ -7083,6 +7590,7 @@ it.each(['yolo', 'auto-edit'] as const)(
   },
 );
 
+// 【補足】回答されないまま期限切れになった承認の呼び出しは拒否されることを検証する。
 it('refuses a call whose approval expires unanswered', async () => {
   turn = createTurn(false, { mode: 'default', timeoutMs: 1_000 });
   const responses = await turn.execute(
@@ -7113,6 +7621,7 @@ it('refuses a call whose approval expires unanswered', async () => {
   ).resolves.toEqual({ status: 409, code: 'action_expired' });
 });
 
+// 【補足】期限切れ後に届いた回答は、期限切れとして扱われることを検証する。
 it('expires an approval that is answered after its expiry', async () => {
   turn = createTurn(false, { mode: 'default', timeoutMs: 60_000 });
   const running = turn.execute(
@@ -7135,6 +7644,7 @@ it('expires an approval that is answered after its expiry', async () => {
   expect(broker.prepare).not.toHaveBeenCalled();
 });
 
+// 【補足】ターンが中断されたら、待機中の承認をキャンセルして全呼び出しを拒否することを検証する。
 it('cancels a waiting approval and refuses every call when the turn aborts', async () => {
   turn = createTurn(false, { mode: 'default' });
   const controller = new AbortController();
@@ -7164,6 +7674,7 @@ it('cancels a waiting approval and refuses every call when the turn aborts', asy
   ).resolves.toEqual({ status: 409, code: 'action_cancelled' });
 });
 
+// 【補足】リクエストと一致しない Action への回答（入力リビジョン違いなど）は拒否されることを検証する。
 it('refuses an Action response that does not match the request', async () => {
   turn = createTurn(false, { mode: 'default' });
   const running = turn.execute(
@@ -7195,6 +7706,7 @@ it('refuses an Action response that does not match the request', async () => {
   expect(broker.execute).toHaveBeenCalledOnce();
 });
 
+// 【補足】何も書き込む前に失敗した回答は、再試行可能なまま残ることを検証する。
 it('keeps an answer retryable when it fails before any write', async () => {
   turn = createTurn(false, { mode: 'default', timeoutMs: 60_000 });
   const running = turn.execute(
@@ -7221,6 +7733,7 @@ it('keeps an answer retryable when it fails before any write', async () => {
   expect(broker.execute).toHaveBeenCalledOnce();
 });
 
+// 【補足】遅れて届いた回答が期限切れを記録できない場合は、ターンを停止することを検証する。
 it('stops the Turn when a late answer cannot record the expiry', async () => {
   expectWritesStopped = true;
   turn = createTurn(false, { mode: 'default', timeoutMs: 60_000 });
@@ -7249,6 +7762,7 @@ it('stops the Turn when a late answer cannot record the expiry', async () => {
   await expect(running).rejects.toBeInstanceOf(HostedToolRecoveryRequiredError);
   expect(broker.prepare).not.toHaveBeenCalled();
   // Still late and still requested: the answer must not try to write.
+  // （訳）まだ遅れていて、まだ requested 状態: 回答は書き込みを試みてはならない。
   expect(session.authority.action(requestId)?.state).toBe('requested');
   await expect(
     resolveHostedAction(session, waiters, requestId, answer('allow')),
@@ -7260,6 +7774,7 @@ it('stops the Turn when a late answer cannot record the expiry', async () => {
   now.mockRestore();
 });
 
+// 【補足】別の書き込みが Session を停止させたら、待機中のターンもすぐに停止することを検証する。
 it('stops a waiting Turn soon after another write stops the Session', async () => {
   expectWritesStopped = true;
   turn = createTurn(false, { mode: 'default', timeoutMs: 60_000 });
@@ -7283,6 +7798,7 @@ it('stops a waiting Turn soon after another write stops the Session', async () =
   expect(broker.prepare).not.toHaveBeenCalled();
 });
 
+// 【補足】ブロックされた Session では、すでに記録済みの内容で回答し、新たには何も書き込まないことを検証する。
 it('answers what a blocked Session already recorded but writes nothing', async () => {
   turn = createTurn(false, { mode: 'default', timeoutMs: 60_000 });
   const batch = [
@@ -7325,6 +7841,7 @@ it('answers what a blocked Session already recorded but writes nothing', async (
   await running;
 });
 
+// 【補足】ターン内のある承認が期限切れになったら、以降は承認を求めないことを検証する。
 it('stops asking once an approval in the Turn has expired', async () => {
   const batch = [
     {
@@ -7365,6 +7882,7 @@ it('stops asking once an approval in the Turn has expired', async () => {
   );
 });
 
+// 【補足】待機側が Action を終了させる直前に届いた決定が保持されることを検証する（競合状態の確認）。
 it('keeps a decision that lands just before the waiter ends the Action', async () => {
   turn = createTurn(false, { mode: 'default' });
   const controller = new AbortController();
@@ -7380,6 +7898,9 @@ it('keeps a decision that lands just before the waiter ends the Action', async (
     async (command, request) => {
       // The owner's answer is recorded between the waiter's check and its
       // own attempt to end the Action.
+      //
+      // 日本語
+      // 所有者の回答は、待機側のチェックと、待機側自身が Action を終了させようとする処理の間に記録される。
       await resolveHostedAction(session, waiters, requestId, answer('allow'));
       return original(command, request);
     },
@@ -7392,6 +7913,7 @@ it('keeps a decision that lands just before the waiter ends the Action', async (
   expect(broker.release).toHaveBeenCalledOnce();
 });
 
+// 【補足】期限切れとの競争に負けた回答は「期限切れ」と報告されることを検証する。
 it('reports an answer that loses the race to the expiry as expired', async () => {
   turn = createTurn(false, { mode: 'default', timeoutMs: 60_000 });
   const running = turn.execute(
@@ -7422,6 +7944,7 @@ it('reports an answer that loses the race to the expiry as expired', async () =>
   expect(broker.prepare).not.toHaveBeenCalled();
 });
 
+// 【補足】拒否記録の書き込みが失敗したら回復待ちにすることを検証する。
 it('blocks recovery when a refusal record write fails', async () => {
   turn = createTurn(false, { mode: 'default' });
   const write = session.sink.write.bind(session.sink);
@@ -7448,6 +7971,7 @@ it('blocks recovery when a refusal record write fails', async () => {
   );
 });
 
+// 【補足】ターンがキャンセルされたら、後続の呼び出しについて承認を求めないことを検証する。
 it('does not ask about later calls once the turn is cancelled', async () => {
   const batch = [
     {
@@ -7484,6 +8008,7 @@ it('does not ask about later calls once the turn is cancelled', async () => {
   ]);
 });
 
+// 【補足】Action の準備中にターンがキャンセルされたら、Action を開かないことを検証する。
 it('opens no Action when the turn is cancelled while one is prepared', async () => {
   turn = createTurn(false, { mode: 'default' });
   const controller = new AbortController();
@@ -7505,6 +8030,7 @@ it('opens no Action when the turn is cancelled while one is prepared', async () 
   expect(broker.release).toHaveBeenCalledOnce();
 });
 
+// 【補足】auto-edit モードでは Shell の前に承認を求め、Shell が拒否されても edit は実行することを検証する。
 it('asks before Shell in auto-edit mode and runs the edit when Shell is denied', async () => {
   turn = createTurn(true, { mode: 'auto-edit' });
   const register = vi.spyOn(HostedShellPublisher.prototype, 'register');
@@ -7555,6 +8081,7 @@ it('asks before Shell in auto-edit mode and runs the edit when Shell is denied',
   ]);
 });
 
+// 【補足】承認画面の入力プレビュー（version 3）に載せるツール名の集合が、宣言済みネイティブツールと正確に一致することを検証する。
 it('admits exactly the declared native tools to the version 3 input preview', () => {
   // The Java reader admits a closed set. A name missing on either side degrades
   // to "Tool arguments are unavailable for this approval." with no error, so the
@@ -7563,6 +8090,13 @@ it('admits exactly the declared native tools to the version 3 input preview', ()
   // through its two send_message declarations and the team board through
   // HOSTED_TEAM_TOOLS, not the shell set. `todo_write` is appended for `files/3`
   // and `shell/1`, but is absent from HOSTED_WORKSPACE_SHELL_TOOLS itself.
+  //
+  // 日本語
+  // Java 側のリーダーは閉じた集合だけを受け付ける。どちらか一方に名前が無いと、エラー無しで
+  // 「Tool arguments are unavailable for this approval.」に格下げされるので、集合をここで固定し、各名前が宣言済みの
+  // ネイティブツールであることも確かめる。子エージェント起動は HOSTED_AGENT_TOOL、セッションメッセージは 2 つの
+  // send_message 宣言、チームボードは HOSTED_TEAM_TOOLS で宣言され、Shell の集合には含まれない。
+  // `todo_write` は `files/3` と `shell/1` に追加されるが、HOSTED_WORKSPACE_SHELL_TOOLS 自体には含まれない。
   expect(HOSTED_INPUT_PREVIEW_TOOLS).toEqual([
     'web_fetch',
     'read_file',
@@ -7605,6 +8139,7 @@ it('admits exactly the declared native tools to the version 3 input preview', ()
     expect(declared).toContain(name);
 });
 
+// 【補足】回答の処理中にターンがブロックされたら、何も書き込まないことを検証する。
 it('writes nothing once the Turn blocks during an answer', async () => {
   turn = createTurn(false, { mode: 'default' });
   const running = turn.execute(
@@ -7638,6 +8173,7 @@ it('writes nothing once the Turn blocks during an answer', async () => {
   await running;
 });
 
+// 【補足】回答を読んでいる間に記録された決定を、再生して返すことを検証する。
 it('replays a decision recorded while the answer was being read', async () => {
   turn = createTurn(false, { mode: 'default' });
   const running = turn.execute(
@@ -7668,6 +8204,7 @@ it('replays a decision recorded while the answer was being read', async () => {
   expect(broker.execute).toHaveBeenCalledOnce();
 });
 
+// 【補足】同一内容の決定が同時に 2 つ届いたら、両方に同じ回答をすることを検証する。
 it('answers two identical concurrent decisions alike', async () => {
   turn = createTurn(false, { mode: 'default' });
   const running = turn.execute(
@@ -7691,6 +8228,7 @@ it('answers two identical concurrent decisions alike', async () => {
   expect(broker.execute).toHaveBeenCalledOnce();
 });
 
+// 【補足】書き込み中に競争で勝った同じ決定には、同じ回答を返すことを検証する。
 it('answers the same decision that won a race while it was being written', async () => {
   turn = createTurn(false, { mode: 'default' });
   const running = turn.execute(
@@ -7704,6 +8242,7 @@ it('answers the same decision that won a race while it was being written', async
   vi.spyOn(session.authority, 'resolveAction').mockImplementationOnce(
     async (command, request) => {
       // The same decision is recorded first, and this write then conflicts.
+      // （訳）同じ決定が先に記録され、この書き込みはその後で競合する。
       await original(command, request);
       throw new ManagedSessionConflictError('action already decided.');
     },
@@ -7720,6 +8259,7 @@ it('answers the same decision that won a race while it was being written', async
   expect(broker.execute).toHaveBeenCalledOnce();
 });
 
+// 【補足】異なる決定が同時に届いたら、負けた側に競合（conflict）を返すことを検証する。
 it('answers the loser of two different concurrent decisions with a conflict', async () => {
   turn = createTurn(false, { mode: 'default' });
   const running = turn.execute(
@@ -7751,6 +8291,7 @@ it('answers the loser of two different concurrent decisions with a conflict', as
   expect(broker.execute).toHaveBeenCalledTimes(recorded === 'allow' ? 1 : 0);
 });
 
+// 【補足】決定の公開中にターンがブロックされたら、何も書き込まないことを検証する。
 it('writes nothing once the Turn blocks while the decision is published', async () => {
   turn = createTurn(false, { mode: 'default' });
   const running = turn.execute(
@@ -7787,6 +8328,7 @@ it('writes nothing once the Turn blocks while the decision is published', async 
   expect(broker.execute).not.toHaveBeenCalled();
 });
 
+// 【補足】決定の公開中に記録された内容は、ブロック後でも回答として返すことを検証する。
 it('answers what landed while the decision was published, even once blocked', async () => {
   turn = createTurn(false, { mode: 'default' });
   const running = turn.execute(
@@ -7801,6 +8343,7 @@ it('answers what landed while the decision was published, even once blocked', as
   vi.spyOn(session.resources, 'publish').mockImplementationOnce(
     async (kind, bytes) => {
       // Another answer records allow, then the Session blocks.
+      // （訳）別の回答が allow を記録し、その後 Session がブロックされる。
       await resolveHostedAction(session, waiters, requestId, answer('allow'));
       blocked = true;
       return publish(kind, bytes);
@@ -7822,6 +8365,7 @@ it('answers what landed while the decision was published, even once blocked', as
   expect(broker.execute).toHaveBeenCalledOnce();
 });
 
+// 【補足】決定または期限切れの書き込みがキューで待っている間に Session がブロックされたら、何も書き込まないことを検証する。
 it.each(['decision', 'expiry'])(
   'writes nothing when the Session blocks while the %s waits in the queue',
   async (resolution) => {
@@ -7834,6 +8378,7 @@ it.each(['decision', 'expiry'])(
     );
     const requestId = await requested();
     // Hold another write inside the authority's queue.
+    // （訳）authority のキューの中で、別の書き込みを止めておく。
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
       release = resolve;
@@ -7863,6 +8408,7 @@ it.each(['decision', 'expiry'])(
         ? vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 60_000)
         : undefined;
     // Observe only the answer's write; the Turn settles its own Action later.
+    // （訳）回答の書き込みだけを観測する。ターンは自分の Action を後で決着させる。
     const notify = vi.spyOn(waiters, 'notify').mockImplementation(() => {});
     let blocked = false;
     const answering = resolveHostedAction(
@@ -7895,6 +8441,8 @@ it.each(['decision', 'expiry'])(
   },
 );
 
+// 【補足】fire 関数だけを差し替えた簡易 HostedHookSession を作るヘルパー（as unknown as で型を合わせた部分モック）。
+// broker は共有モックを使い、acquire は broker.acquire に委譲する。
 function hookSession(fire: HostedHookSession['fire']): HostedHookSession {
   return {
     fire,
@@ -7903,6 +8451,7 @@ function hookSession(fire: HostedHookSession['fire']): HostedHookSession {
   } as unknown as HostedHookSession;
 }
 
+// 【補足】不正 Unicode（孤立サロゲート '\ud800'）で拒否されたバッチの後、修正したコマンドが正確なバイト列で実行されることを検証する。
 it('executes corrected Unicode after a refused batch with exact command bytes', async () => {
   turn = createTurn(true);
   const invalid = {
@@ -7938,6 +8487,7 @@ it('executes corrected Unicode after a refused batch with exact command bytes', 
   expect(broker.release).toHaveBeenCalledOnce();
 });
 
+// 【補足】Unicode 早期拒否の経路で、assistant レコードが大きすぎる場合も拒否されることを検証する。
 it('refuses an oversized assistant record on the early Unicode refusal path', async () => {
   turn = createTurn(true);
   const call = {
@@ -7959,6 +8509,7 @@ it('refuses an oversized assistant record on the early Unicode refusal path', as
   expect(await session.sink.project()).toEqual([]);
 });
 
+// 【補足】Unicode 早期拒否の経路で、拒否の tool_result が大きすぎる場合も拒否されることを検証する。
 it('refuses an oversized tool refusal on the early Unicode refusal path', async () => {
   turn = createTurn(true);
   const call = {
@@ -7980,6 +8531,7 @@ it('refuses an oversized tool refusal on the early Unicode refusal path', async 
   expect(await session.sink.project()).toEqual([]);
 });
 
+// 【補足】後から Unicode 拒否が起きても、取得済みの所有者（Runtime）が保持されることを検証する（拒否のコミット失敗時も含む）。
 it.each([false, true])(
   'preserves an acquired owner for a later Unicode refusal (commit failure: %s)',
   async (failCommit) => {
@@ -8033,6 +8585,8 @@ it.each([false, true])(
   },
 );
 
+// 【補足】公開有無・版・フィールド・不正値・位置の全組み合わせで、Shell の不正 Unicode がフックや Runtime 取得より前に
+// 永続的に拒否されることを検証する（flatMap で組み合わせを生成している）。
 it.each(
   [false, true].flatMap((publication) =>
     [1, 2].flatMap((version) =>
@@ -8159,6 +8713,7 @@ it.each(
   },
 );
 
+// 【補足】不正 Unicode の呼び出しと並んでいても、他の呼び出しの検証エラー文がそのまま保たれることを検証する。
 it.each([
   {
     name: 'run_shell_command',
@@ -8198,6 +8753,7 @@ it.each([
   },
 );
 
+// 【補足】任意引数を省略した兄弟呼び出しがあっても、Unicode 拒否が再生できることを検証する。
 it.each([false, true])(
   'replays a Unicode refusal with optional sibling args (omitted: %s)',
   async (omitted) => {
@@ -8245,6 +8801,7 @@ it.each([false, true])(
   },
 );
 
+// 【補足】MCP ターンでも、不正な Shell は権限フックの前に検査されることを検証する（宣言の有無どちらでも）。
 it.each([false, true])(
   'checks malformed Shell before permission Hooks on an MCP turn (declared: %s)',
   async (declared) => {
@@ -8320,6 +8877,7 @@ it.each([false, true])(
   },
 );
 
+// 【補足】assistant / tool_result のコミット失敗（応答喪失の有無）後も、不正 Unicode の回復はブロックされたままであることを検証する。
 it.each(
   ['assistant', 'tool_result'].flatMap((failedType) =>
     [false, true].map((lostReply) => ({ failedType, lostReply })),
@@ -8371,6 +8929,8 @@ it.each(
   },
 );
 
+// 【補足】フック（PermissionRequest / PreToolUse）が不正な書き換え結果を返した場合、バッチ全体が永続的に拒否され、
+// ターンを再構築（reconstruction）しても同じ結果になることを、多数の条件の組み合わせで検証する。
 it.each<{
   event: HookEventName;
   deny: boolean;
@@ -8886,6 +9446,7 @@ it.each<{
   },
 );
 
+// 【補足】Unicode 拒否の証拠（ライブの引数・永続化されたエラー文）が矛盾していたら拒否することを検証する。
 it.each(['live arguments', 'persisted error text'] as const)(
   'rejects contradictory Unicode refusal evidence: %s',
   async (mismatch) => {
@@ -8945,6 +9506,7 @@ it.each(['live arguments', 'persisted error text'] as const)(
   },
 );
 
+// 【補足】本当に未解決の兄弟フックがある間は、Unicode 拒否の再生をブロックしたままにすることを検証する。
 it('keeps Unicode refusal replay blocked by a real unresolved sibling Hook', async () => {
   const pin = {
     catalogId: 'unresolved',
@@ -9056,6 +9618,7 @@ it('keeps Unicode refusal replay blocked by a real unresolved sibling Hook', asy
   expect(broker.execute).not.toHaveBeenCalled();
 });
 
+// 【補足】新しいフック計画の前にキャンセルされた場合、すべての呼び出しの拒否を決着させることを検証する。
 it.each(['assistant-commit', 'second-call'] as const)(
   'settles every tool refusal when cancelled before a new Hook plan (%s)',
   async (window) => {
@@ -9176,6 +9739,7 @@ it.each(['assistant-commit', 'second-call'] as const)(
   },
 );
 
+// 【補足】コミット済みのツール結果は、フック所有者の取得を通じて回復されることを検証する。
 it('recovers committed tool results through the Hook owner acquisition', async () => {
   const hooks = hookSession(vi.fn());
   const acquire = vi.spyOn(hooks, 'acquire');
@@ -9185,6 +9749,7 @@ it('recovers committed tool results through the Hook owner acquisition', async (
   expect(broker.acquire).toHaveBeenCalledOnce();
 });
 
+// 【補足】fail-closed（失敗時は拒否）の権限評価と allow が組み合わさった場合、ツールをディスパッチしないことを検証する。
 it('refuses tool dispatch when fail-closed permission evaluation is combined with an allow', async () => {
   const pin = {
     catalogId: 'permission-test',
@@ -9261,6 +9826,7 @@ it('refuses tool dispatch when fail-closed permission evaluation is combined wit
   ).toEqual([]);
 });
 
+// 【補足】PreToolUse と PermissionRequest の後に 1 回だけ、PreToolUse が残した入力について承認を求めることを検証する。
 it('asks once, after PreToolUse and PermissionRequest, about the input PreToolUse left', async () => {
   const changed = { ...calls[1].args, file_path: 'changed.txt' };
   const fire = vi
@@ -9313,6 +9879,7 @@ it('asks once, after PreToolUse and PermissionRequest, about the input PreToolUs
   expect(broker.execute).toHaveBeenCalledOnce();
   expect(JSON.parse(broker.execute.mock.calls[0][1]).input).toEqual(changed);
   // The Runtime is bound to exactly the input the owner approved.
+  // （訳）Runtime は、所有者が承認したまさにその入力に結び付けられる。
   expect(
     session.authority
       .eventsInSequenceRange(1, session.authority.committedSequence)
@@ -9326,6 +9893,7 @@ it('asks once, after PreToolUse and PermissionRequest, about the input PreToolUs
   ]);
 });
 
+// 【補足】事前承認済みの呼び出しでも、PreToolUse のトップレベル ask が優先されることを検証する。
 it.each(['allow', 'deny'] as const)(
   'honors a top-level PreToolUse ask before a preapproved call (%s)',
   async (decision) => {
@@ -9364,6 +9932,7 @@ it.each(['allow', 'deny'] as const)(
   },
 );
 
+// 【補足】PreToolUse のコンテキストが永続的な受領記録から復元され、副作用が重複しないことを検証する。
 it.each<{
   decision: 'allow' | 'deny' | 'ask';
   oversized: boolean;
@@ -9585,6 +10154,7 @@ it.each<{
   },
 );
 
+// 【補足】フックで変更された引数も、ディスパッチ前に検証されることを検証する。
 it('validates Hook-modified arguments before dispatch', async () => {
   const fire = vi
     .fn<HostedHookSession['fire']>()
@@ -9615,6 +10185,7 @@ it('validates Hook-modified arguments before dispatch', async () => {
   ]);
 });
 
+// 【補足】拒否されたツールは実行されず、物理的な事後イベント（PostToolUse）も発火しないことを検証する。
 it.each([
   [{ decision: 'block', reason: 'policy' }, 'policy'],
   [
@@ -9662,6 +10233,7 @@ it.each([
   },
 );
 
+// 【補足】事後フックが失敗しても、コミット済みの受領記録から回復し、ツールを再実行しないことを検証する。
 it('recovers a failed after Hook from the committed physical receipt without executing the tool again', async () => {
   let fail = true;
   const fire = vi
@@ -9694,6 +10266,7 @@ it('recovers a failed after Hook from the committed physical receipt without exe
   ).toHaveLength(2);
 });
 
+// 【補足】PostToolUse / PostToolBatch の「停止」指示に従いつつ、未消費の成功受領記録は保持することを検証する。
 it.each([
   {
     event: HookEventName.PostToolUse,
@@ -9743,6 +10316,7 @@ it.each([
   },
 );
 
+// 【補足】コミット済みツール結果の再開時に、永続的なフックコンテキストを重複させないことを検証する。
 it('does not duplicate durable Hook context when resuming committed tool results', async () => {
   const fire = vi
     .fn<HostedHookSession['fire']>()
@@ -9774,6 +10348,7 @@ it('does not duplicate durable Hook context when resuming committed tool results
   expect(broker.execute).toHaveBeenCalledOnce();
 });
 
+// 【補足】大きすぎる出力を省略した場合でも、事後・バッチフックにはネイティブの成功が伝わることを検証する。
 it('preserves native success in after and batch Hooks when oversized output is omitted', async () => {
   const fire = vi.fn<HostedHookSession['fire']>().mockResolvedValue(undefined);
   turn = createTurn(false, { mode: 'yolo' }, hookSession(fire));
@@ -9805,6 +10380,7 @@ it('preserves native success in after and batch Hooks when oversized output is o
   ).toMatchObject({ tool_calls: [{ status: 'success' }] });
 });
 
+// 【補足】制限付きの Shell 失敗（error フィールド無し）が、事後・バッチフックで保持されることを検証する。
 it('preserves a bounded Shell failure without an error field in after and batch Hooks', async () => {
   const fire = vi.fn<HostedHookSession['fire']>().mockResolvedValue(undefined);
   turn = createTurn(false, { mode: 'yolo' }, hookSession(fire));
@@ -9840,6 +10416,7 @@ it('preserves a bounded Shell failure without an error field in after and batch 
   expect(broker.execute).toHaveBeenCalledOnce();
 });
 
+// 【補足】フックデータが大きすぎる場合に処理を止め、物理的な受領記録を回復することを検証する。
 it.each([
   [false, 0],
   [true, 0],
@@ -9983,6 +10560,12 @@ it.each([
 // Hook Runtime's control channel is scripted, one command Hook per event.
 // The `oversized` event's Hook takes the message history, which is too large
 // to send, so its plan keeps only the digest of its input.
+//
+// 日本語
+// この Session の永続記録の上で動く本物の HostedHookSession。スクリプト化するのはフック Runtime の制御チャネルだけで、
+// イベントごとに 1 つのコマンドフックを置く。`oversized` 指定のイベントのフックはメッセージ履歴を受け取るが、
+// それは送るには大きすぎるので、その計画には入力のダイジェストだけを残す。
+// 【補足】戻り値の create() で HostedHookSession を作り、seen にはフックが実際に受け取った入力が順に記録される。
 function durableHooks(
   outputs: Partial<
     Record<HookEventName, (input: Record<string, unknown>) => unknown>
@@ -10064,6 +10647,7 @@ function durableHooks(
 }
 
 // A saved occurrence as the Session holds it: its marker, plan and result.
+// （訳）Session が保持しているとおりの保存済み発生（occurrence）: マーカー、計画、結果。
 async function savedHook(event: HookEventName, occurrenceId: string) {
   const marker = session.authority.extensionRecord(
     'hook_execution',
@@ -10082,6 +10666,9 @@ async function savedHook(event: HookEventName, occurrenceId: string) {
   };
 }
 
+// 【補足】書き換えテスト用の入力: editA は元の edit 入力、editB / editC は file_path だけを変えた置換候補。
+// permitB は PermissionRequest で「allow して editB に置き換える」フック出力。
+// reportedInputs は PostToolBatch に報告された各呼び出しの tool_input を取り出す。
 const editA = calls[1].args;
 const editB = { ...editA, file_path: 'b.txt' };
 const editC = { ...editA, file_path: 'c.txt' };
@@ -10096,6 +10683,7 @@ const reportedInputs = (hit: { input: Record<string, unknown> } | undefined) =>
     (call) => call['tool_input'],
   );
 
+// 【補足】PreToolUse が置換付きで deny / block を返したら PermissionRequest の前に拒否し、報告にはモデルの元入力を使うことを検証する。
 it.each([
   {
     name: 'deny',
@@ -10166,6 +10754,7 @@ it.each([
   },
 );
 
+// 【補足】PreToolUse の置換がオブジェクトでなければ無視し、PermissionRequest が許可した入力を実行することを検証する。
 it.each([null, 'text', ['x'], 0, false])(
   'ignores a PreToolUse replacement that is not an object (%j) and runs what PermissionRequest allowed',
   async (updatedInput) => {
@@ -10199,6 +10788,7 @@ it.each([null, 'text', ['x'], 0, false])(
   },
 );
 
+// 【補足】バッチの各呼び出しが、PreToolUse の決定後に残った入力で報告されることを検証する。
 it('reports each call of a batch with the input its PreToolUse decision left', async () => {
   const replaced = { ...editA, new_string: 'replaced' };
   const { create, seen } = durableHooks({
@@ -10238,6 +10828,7 @@ it('reports each call of a batch with the input its PreToolUse decision left', a
   ).toEqual([calls[0].args, replaced]);
 });
 
+// 【補足】PreToolUse の ask が残した Skill を報告し、ask で尋ねた置換後のものは報告しないことを検証する。
 it('reports the Skill a PreToolUse ask left in place, never the replacement it asked about', async () => {
   const { create, seen } = durableHooks({
     [HookEventName.PreToolUse]: () => ({
@@ -10266,6 +10857,7 @@ it('reports the Skill a PreToolUse ask left in place, never the replacement it a
   expect(reportedInputs(seen[1])).toEqual([call.args]);
 });
 
+// 【補足】旧順序で保存された大きすぎる PreToolUse 入力を、PermissionRequest の記録を通じて読み戻せることを検証する。
 it('reads an oversized PreToolUse input the earlier order saved back through its PermissionRequest record', async () => {
   const { create, seen } = durableHooks(
     {
@@ -10280,6 +10872,7 @@ it('reads an oversized PreToolUse input the earlier order saved back through its
   const occurrence = `prompt:${calls[1].callId}`;
   await commit('assistant', [parts[1]], 'model');
   // The earlier order: PermissionRequest on A, then PreToolUse on its B.
+  // （訳）旧順序: A に対して PermissionRequest、その結果の B に対して PreToolUse。
   await hooks.fire(
     HookEventName.PermissionRequest,
     occurrence,
@@ -10329,6 +10922,7 @@ it('reads an oversized PreToolUse input the earlier order saved back through its
   expect(broker.execute).not.toHaveBeenCalled();
 });
 
+// 【補足】大きすぎる PreToolUse 計画をモデル入力に照らして証明し、PermissionRequest の前に拒否することを検証する。
 it('proves an oversized PreToolUse plan against the model input and refuses before PermissionRequest', async () => {
   const { create, seen } = durableHooks(
     {
@@ -10374,12 +10968,14 @@ it('proves an oversized PreToolUse plan against the model input and refuses befo
 });
 
 // The tool input a managed-tool-input resource carries.
+// （訳）managed-tool-input リソースが保持するツール入力。
 async function toolInputOf(ref: ManagedSessionDurableRef): Promise<unknown> {
   return JSON.parse(
     JSON.parse((await session.resources.read(ref)).toString()).payloadJson,
   ).input;
 }
 
+// 【補足】replaceWith は PreToolUse で入力を置き換えるフック出力、allowWith は PermissionRequest の allow（任意で置換付き）を作る。
 const replaceWith = (updatedInput: unknown) => () => ({
   hookSpecificOutput: { hookEventName: HookEventName.PreToolUse, updatedInput },
 });
@@ -10393,6 +10989,7 @@ const allowWith = (updatedInput?: unknown) => () => ({
   },
 });
 // What each Hook ran on, in order; a Batch by its one call's input.
+// （訳）各フックが何に対して実行されたかを順に並べる。Batch はその唯一の呼び出しの入力で表す。
 const hookInputs = (
   hits: ReadonlyArray<{ event: string; input: Record<string, unknown> }>,
 ) =>
@@ -10403,6 +11000,7 @@ const hookInputs = (
       : input['tool_input'],
   ]);
 
+// 【補足】ライブで保留中の承認設定が変わった後でも、永続的なフック結果を完了・再生できることを検証する。
 it('completes and replays durable Hook results after a live pending approval change', async () => {
   let mode: HostedApprovalMode = 'default';
   const { create, seen } = durableHooks({
@@ -10450,6 +11048,7 @@ it('completes and replays durable Hook results after a live pending approval cha
   }
 });
 
+// 【補足】バッチ内でライブ選択が変わっても、各フックの永続的なモードが保持されることを検証する。
 it('preserves each durable Hook mode when the live selection changes within a batch', async () => {
   let mode: HostedApprovalMode = 'default';
   const { create, seen } = durableHooks({
@@ -10486,6 +11085,7 @@ it('preserves each durable Hook mode when the live selection changes within a ba
   expect(broker.execute).toHaveBeenCalledTimes(2);
 });
 
+// 【補足】ライブ承認モード変更後でも、ダイジェストだけのフック拒否を証明できることを検証する。
 it('proves a digest-only Hook refusal after the live approval mode changes', async () => {
   let mode: HostedApprovalMode = 'default';
   const { create, seen } = durableHooks(
@@ -10525,6 +11125,7 @@ it('proves a digest-only Hook refusal after the live approval mode changes', asy
   expect(seen).toHaveLength(1);
 });
 
+// 【補足】PermissionRequest の allow が置き換えた入力を、PreToolUse が残した入力の上で、承認を求めずに実行することを検証する。
 it('runs what a PermissionRequest allow replaced on the input PreToolUse left, without asking', async () => {
   const { create, seen } = durableHooks({
     [HookEventName.PreToolUse]: replaceWith(editB),
@@ -10553,6 +11154,7 @@ it('runs what a PermissionRequest allow replaced on the input PreToolUse left, w
     ),
   ).toEqual(editC);
   // Each saved plan names the order and proves the input its Hook ran on.
+  // （訳）保存された各計画は順序を名指しし、そのフックが実行された入力を証明する。
   const occurrence = `prompt:${calls[1].callId}`;
   for (const [event, input] of [
     [HookEventName.PreToolUse, editA],
@@ -10577,6 +11179,7 @@ it('runs what a PermissionRequest allow replaced on the input PreToolUse left, w
   expect(broker.execute).toHaveBeenCalledOnce();
 });
 
+// 【補足】PermissionRequest の allow の後も PreToolUse の ask が残っている場合、最終入力について 1 回だけ承認を求めることを検証する。
 it.each(['allow', 'deny', 'expire', 'cancel'] as const)(
   'asks once about the final input a PreToolUse ask still owes after a PermissionRequest allow (%s)',
   async (outcome) => {
@@ -10644,6 +11247,7 @@ it.each(['allow', 'deny', 'expire', 'cancel'] as const)(
   },
 );
 
+// 【補足】フックの置換は入力全体を置き換え、フィールドを元の入力からマージし戻さないことを検証する。
 it('replaces the whole input with each Hook replacement, never merging fields back', async () => {
   const preInput = { file_path: 'b.txt', new_string: 'from PreToolUse' };
   const permissionInput = { file_path: 'c.txt', old_string: 'x' };
@@ -10666,6 +11270,7 @@ it('replaces the whole input with each Hook replacement, never merging fields ba
   );
 });
 
+// 【補足】PermissionRequest の拒否（置換付き deny 等）を、PreToolUse が残した入力で報告することを検証する。
 it.each([
   {
     name: 'deny with a replacement',
@@ -10740,6 +11345,7 @@ it.each([
   },
 );
 
+// 【補足】PermissionRequest の各種結果の後、PreToolUse が残した入力を実行することを検証する。
 it.each([
   {
     name: 'without updatedInput',
@@ -10791,6 +11397,7 @@ it.each([
   },
 );
 
+// 【補足】フックが残したオブジェクトが受け付け検査（パス脱出など）に通らなければ拒否し、それ以前の入力を実行することも無いことを検証する。
 it.each([
   {
     name: 'PreToolUse',
@@ -10837,6 +11444,7 @@ it.each([
   },
 );
 
+// 【補足】フックの置換のエンコード後サイズがインラインの Session Store 上限を超えたら拒否することを検証する。
 it('refuses a Hook replacement whose encoding exceeds the inline Session Store limit', async () => {
   const large = { ...editC, new_string: '"'.repeat(20_000) };
   const { create, seen } = durableHooks({
@@ -10857,11 +11465,13 @@ it('refuses a Hook replacement whose encoding exceeds the inline Session Store l
   expect(reportedInputs(seen.at(-1))).toEqual([large]);
   expect(broker.prepare).not.toHaveBeenCalled();
   // The refusal settles the call; the Turn itself never needs recovery.
+  // （訳）拒否で呼び出しは決着する。ターン自体が回復を必要とすることはない。
   expect(await toolResultErrors()).toEqual([
     expect.stringContaining('inline Session Store limit'),
   ]);
 });
 
+// 【補足】モード・呼び出し・PreToolUse の結果・PermissionRequest の有無の組み合わせごとに、誰に承認を求めるかが保たれることを検証する。
 it.each([
   { mode: 'yolo', call: 1, pre: undefined, permission: false, asks: false },
   { mode: 'yolo', call: 1, pre: 'ask', permission: false, asks: true },
@@ -10932,6 +11542,7 @@ it.each([
   },
 );
 
+// 【補足】Session に承認ポリシーが無い場合、PreToolUse の ask は拒否されることを検証する。
 it('refuses a PreToolUse ask when the Session has no approval policy', async () => {
   const { create, seen } = durableHooks({
     [HookEventName.PreToolUse]: () => ({
@@ -10956,6 +11567,7 @@ it('refuses a PreToolUse ask when the Session has no approval policy', async () 
   expect(broker.prepare).not.toHaveBeenCalled();
 });
 
+// 【補足】PermissionRequest の最中にターンがキャンセルされたら、呼び出しを拒否することを検証する。
 it('refuses the call when the turn is cancelled during its PermissionRequest', async () => {
   const controller = new AbortController();
   const { create, seen } = durableHooks({
@@ -10981,6 +11593,7 @@ it('refuses the call when the turn is cancelled during its PermissionRequest', a
   expect(broker.execute).not.toHaveBeenCalled();
 });
 
+// 【補足】大きすぎる PermissionRequest 計画を、PreToolUse が残した入力に照らして証明することを検証する。
 it('proves an oversized PermissionRequest plan against the input PreToolUse left', async () => {
   const { create, seen } = durableHooks(
     {
@@ -11021,6 +11634,7 @@ it('proves an oversized PermissionRequest plan against the input PreToolUse left
   expect(await session.sink.project()).toEqual(history);
 });
 
+// 【補足】MCP 呼び出しをフックが残した引数に結び付け、その許可（grant）だけを更新することを検証する。
 it('binds an MCP call to the arguments its Hooks left and renews only its grant', async () => {
   let expiresAt = 1;
   const toolInput = vi.fn(
@@ -11099,6 +11713,10 @@ it('binds an MCP call to the arguments its Hooks left and renews only its grant'
 // Saves one call's earlier-order records: PermissionRequest on the model's
 // input, then, unless it refused, PreToolUse on what it left. The call was
 // refused, so only the Batch follows on a resume.
+//
+// 日本語
+// 1 つの呼び出しの旧順序の記録を保存する: モデル入力に対する PermissionRequest、続いて（拒否されなければ）それが残した入力に対する PreToolUse。
+// 呼び出しは拒否されたので、再開時に続くのは Batch だけ。
 async function saveEarlierOrder(
   permission: () => unknown,
   pre?: () => unknown,
@@ -11151,6 +11769,7 @@ async function saveEarlierOrder(
   return { create, seen, signal, occurrence, refused };
 }
 
+// 【補足】旧順序で保存された各記録を、それ自身のルールで読み取れることを検証する。
 it.each([
   {
     name: 'a PermissionRequest deny with a replacement and no PreToolUse',
@@ -11197,6 +11816,7 @@ it.each([
   },
 );
 
+// 【補足】順序が不明・新旧混在などの記録は、入力を推測せずに読み取りを拒否することを検証する。
 it.each([
   {
     name: 'an unknown order',
@@ -11336,12 +11956,14 @@ it.each([
   },
 );
 
+// 【補足】フック記録を指定の順序（order）で保存する関数の型。
 type SaveHook = (
   event: HookEventName,
   input: Record<string, unknown>,
   order?: string,
 ) => Promise<unknown>;
 
+// 【補足】保存済み記録から再現できない大きすぎる PreToolUse 入力は、推測せずに拒否することを検証する。
 it('refuses to guess an oversized PreToolUse input no saved record reproduces', async () => {
   const { create, seen } = durableHooks(
     {
@@ -11353,6 +11975,7 @@ it('refuses to guess an oversized PreToolUse input no saved record reproduces', 
   const signal = new AbortController().signal;
   await commit('assistant', [parts[1]], 'model');
   // PreToolUse ran on a replacement whose PermissionRequest record is gone.
+  // （訳）PreToolUse は、PermissionRequest の記録が失われた置換に対して実行された。
   await create().fire(
     HookEventName.PreToolUse,
     `prompt:${calls[1].callId}`,
@@ -11389,6 +12012,10 @@ it('refuses to guess an oversized PreToolUse input no saved record reproduces', 
 // Saves what an earlier release left of a refused call: PermissionRequest
 // replaced A with B, PreToolUse denied B with a replacement C, and the
 // refusal was committed. That release then reported C in the Batch.
+//
+// 日本語
+// 以前のリリースが、拒否された呼び出しについて残したものを保存する: PermissionRequest が A を B に置き換え、
+// PreToolUse が B を置換 C 付きで拒否し、その拒否がコミットされた。そのリリースは Batch に C を報告した。
 async function saveRefusedCall(oversized: boolean) {
   const { create, seen } = durableHooks(
     {
@@ -11453,12 +12080,14 @@ async function saveRefusedCall(oversized: boolean) {
   return { create, seen, hooks, signal, occurrence, refused, batch };
 }
 
+// 【補足】コミット済み tool_result の全パートを返すヘルパー。
 async function toolResultParts(): Promise<Part[]> {
   return (await session.sink.project())
     .filter((entry) => entry.type === 'tool_result')
     .flatMap((entry) => entry.message?.parts ?? []);
 }
 
+// 【補足】以前のリリースが拒否された置換について保存した Batch を再生できることを検証する。
 it.each([false, true])(
   'replays a Batch an earlier release saved on a refused replacement (oversized: %s)',
   async (oversized) => {
@@ -11510,6 +12139,7 @@ it.each([false, true])(
   },
 );
 
+// 【補足】保存済みの大きすぎる Batch が、現在と異なる内容（入力・ID・状態・応答）向けに計画されていたら、回復待ちのままにすることを検証する。
 it.each([
   { name: 'the model input', call: { tool_input: editA } },
   { name: 'another call id', call: { tool_use_id: 'other-call' } },
@@ -11545,6 +12175,7 @@ it.each([
   },
 );
 
+// 【補足】使えない置換について以前のリリースが保存した PostToolUse は、旧順序の場合だけ再生されることを検証する。
 it.each([
   { order: 'earlier', replays: true },
   { order: 'pre-permission', replays: false },
@@ -11575,6 +12206,7 @@ it.each([
         event === HookEventName.PostToolUse
           ? Promise.reject(new Error('Harness lost'))
           : // The earlier release saved its PreToolUse plan without an order.
+            // 以前のリリースは PreToolUse の計画を順序情報なしで保存していた（なので 'earlier' では toolInputOrder を渡さない）。
             fire(
               event,
               occurrenceId,
@@ -11592,6 +12224,7 @@ it.each([
     ).rejects.toThrow('Harness lost');
     const saved = await toolResultParts();
     // The earlier release reported the raw replacement as the call's input.
+    // （訳）以前のリリースは、生の置換値を呼び出しの入力として報告していた。
     await create().fire(
       HookEventName.PostToolUse,
       `prompt:${calls[0].callId}`,
@@ -11608,6 +12241,7 @@ it.each([
     const resumed = createTurn(false, { mode: 'yolo' }, create());
     if (!replays) {
       // A call whose Hooks ran in the new order never had that reading.
+      // （訳）新しい順序でフックが実行された呼び出しには、その読み方は存在しなかった。
       const history = await session.sink.project();
       await expect(
         resumed.resumeHookResults(saved, 'model', signal),
@@ -11633,6 +12267,8 @@ it.each([
   },
 );
 
+// 【補足】ファイル履歴（取り消し用スナップショット）の永続化順序を検証: 副作用の前に「準備済み履歴」を、
+// モデルへの続行の前に「決着済み履歴」を保存する。クラッシュしても取り消し情報が失われないようにするため。
 it('persists the prepared history before effects and settled history before continuation', async () => {
   broker.execute.mockImplementation(async () => {
     expect((await readHostedFileHistory(session))?.pendingTurn).toBe('prompt');
@@ -11653,6 +12289,8 @@ it('persists the prepared history before effects and settled history before cont
   ).toEqual(['bind', 'prepare', 'snapshot']);
 });
 
+// 【補足】保留中のターン（pendingTurn）や取り消し（pendingUndo）が永続化されている状態では、
+// 新しいターンを Runtime への結び付け・ディスパッチの前に拒否することを検証する。
 it.each(['pendingTurn', 'pendingUndo'] as const)(
   'refuses a fresh turn with durable %s before binding or dispatching',
   async (pending) => {
@@ -11686,6 +12324,7 @@ it.each(['pendingTurn', 'pendingUndo'] as const)(
   },
 );
 
+// 【補足】容量不足の拒否は、ディスパッチも保留履歴も作らずに永続化し、Runtime を release することを検証する。
 it('persists capacity refusals without dispatch or pending history and releases the runtime', async () => {
   const names = Array.from(
     { length: 160 },
@@ -11739,6 +12378,7 @@ it('persists capacity refusals without dispatch or pending history and releases 
   expect(broker.release).toHaveBeenCalledOnce();
 });
 
+// 【補足】準備済み履歴のバックアップまたは永続化が失敗したら、決してディスパッチしないことを検証する。
 it.each(['backup', 'persistence'])(
   'never dispatches when prepared-history %s fails',
   async (failure) => {
@@ -11763,6 +12403,7 @@ it.each(['backup', 'persistence'])(
   },
 );
 
+// 【補足】実行後の決着処理が失敗しても、永続化された保留履歴を保持することを検証する。
 it('keeps a durable pending history when post-execution settlement fails', async () => {
   broker.fileHistory.mockImplementation(async (operation) => {
     if (operation.action === 'snapshot')
@@ -11784,6 +12425,7 @@ it('keeps a durable pending history when post-execution settlement fails', async
   expect(broker.release).not.toHaveBeenCalled();
 });
 
+// 【補足】確定的な準備拒否（混在バッチを含む）は決着させることを検証する。
 it.each([false, true])(
   'settles a definite preparation refusal (mixed batch: %s)',
   async (mixed) => {
@@ -11822,6 +12464,7 @@ it.each([false, true])(
   },
 );
 
+// 【補足】確定的な結び付け（bind）拒否は、ブロックせずに release することを検証する。
 it.each([
   [409, 'managed_runtime_provider_operation_failed'],
   [400, 'runtime_control_operation_invalid'],
@@ -11842,6 +12485,7 @@ it.each([
   },
 );
 
+// 【補足】結果が不確かな履歴処理（bind / prepare / release / store）の失敗は、ブロックしたままにすることを検証する。
 it.each(['bind', 'prepare', 'release', 'store'] as const)(
   'keeps uncertain history %s failures blocked',
   async (phase) => {
@@ -11885,6 +12529,7 @@ it.each(['bind', 'prepare', 'release', 'store'] as const)(
   },
 );
 
+// 【補足】確定的な予約の競合（実行 ID の重複）は決着させることを検証する。
 it.each([false, true])(
   'settles definite reservation conflicts (mixed: %s)',
   async (mixed) => {
@@ -11912,6 +12557,7 @@ it.each([false, true])(
   },
 );
 
+// 【補足】決着済みファイル履歴は、元の Runtime を観測して回復し、結び付け直しや再実行をしないことを検証する。
 it('recovers settled file history by observing the original runtime without rebinding or executing', async () => {
   broker.fileHistory.mockImplementation(async (operation) => {
     if (operation.action === 'snapshot') throw new Error('response lost');
@@ -11947,6 +12593,8 @@ it('recovers settled file history by observing the original runtime without rebi
   expect(broker.release).toHaveBeenCalledOnce();
 });
 
+// 【補足】条件が揃わない場合（前バッチ、メッセージ ID 欠落、結果不足、スナップショット変化、Runtime 欠落、他ターン）は、
+// 保留中の履歴をクリアしないことを検証する。
 it.each([
   'previous-batch',
   'missing-message-id',
@@ -12002,6 +12650,10 @@ it.each([
   expect(rejection).toBeInstanceOf(HostedToolRecoveryRequiredError);
   // The settle ground must reach the cause message, or the one site that
   // blocks a live Turn drops the sub-cause it had in hand.
+  //
+  // 日本語
+  // 決着できない理由（settle ground）は原因メッセージまで届かなければならない。さもないと、生きたターンをブロックする
+  // 唯一の箇所が、手元にあった下位原因を落としてしまう。
   const grounds: Record<string, HostedFileHistorySettleBlocker> = {
     'previous-batch': 'pending_message_not_ready',
     'missing-message-id': 'no_pending_message',
@@ -12034,7 +12686,18 @@ it.each([
 // ---------------------------------------------------------------------------
 // H3 background Shell flow
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// H3 バックグラウンド Shell のフロー
+// 【補足】ここから、バックグラウンド Shell（is_background: true）と Monitor のテスト群。子実行（child_run）の
+// オーケストレーター、公開（publication）の予約 /grants、Broker の v3 API（prepareV3 / executeV3 / acknowledgeV3）を組み合わせて検証する。
 
+// 【補足】バックグラウンド Shell 用のテスト環境（rig）を組み立てるヘルパー。
+// 1. orchestrator: 子実行の記録（admit → dispatchStarted → attach / settleFailed）を calls に記録する偽物
+// 2. owner: 公開ストアへのリクエスト（/grants の reserve / renew / close_not_started）を再現する偽物。
+//    options で予約拒否・未開始の証明可否・公開欠落などを切り替えられる
+// 3. Broker の v3 API を、order 配列に呼び出し順を記録するよう設定する
+// 戻り値の order / closed / publications で呼び出し順や閉じた予約を検証できる。
 function backgroundTurnRig(
   outcome: ToolResultEnvelope,
   options: {
@@ -12042,7 +12705,7 @@ function backgroundTurnRig(
     lane?: HostedShellTurnOptions;
     notStartedProven?: boolean;
     reserveRefused?: boolean;
-    /** The store's answer to one execution's reservation, if it refuses. */
+    /** The store's answer to one execution's reservation, if it refuses. （ある実行の予約に対するストアの回答。拒否する場合のみエラーを返す） */
     refuse?: (executionCallId: string | undefined) => Error | undefined;
     fitsInline?: (type: string) => boolean;
     publicationMissing?: boolean;
@@ -12058,6 +12721,7 @@ function backgroundTurnRig(
   const order: string[] = [];
   const closed: string[] = [];
   // executionCallId -> publicationId, and the publications the store refused.
+  // （訳）executionCallId → publicationId の対応表と、ストアが拒否した公開の集合。
   const publications = new Map<string, string>();
   const refused = new Set<string>();
   const orchestrator = {
@@ -12127,6 +12791,7 @@ function backgroundTurnRig(
         );
         closed.push(publicationId);
         // The store never wrote a row for a refused reservation.
+        // （訳）拒否された予約については、ストアは行を書いていない。
         if (refused.has(publicationId))
           throw new ManagedSessionStoreHttpError(
             400,
@@ -12218,6 +12883,7 @@ function backgroundTurnRig(
   };
 }
 
+// 【補足】Monitor（コマンド出力の監視）用のテスト環境を組み立てるヘルパー。backgroundTurnRig の Monitor 版。
 function monitorTurnRig(
   outcome: ToolResultEnvelope,
   opts: {
@@ -12391,6 +13057,7 @@ function monitorTurnRig(
   return { order, monitors, options: opts.lane ?? options, turn };
 }
 
+// 【補足】'tail -f build.log' を監視する monitor 呼び出しと、その functionCall パートを作るヘルパー。
 function monitorCall() {
   const call = {
     ...calls[0],
@@ -12410,6 +13077,8 @@ function monitorCall() {
   return { call, parts };
 }
 
+// 【補足】Monitor の受け付け分岐（admission arm）のテスト群。受け付け → ディスパッチ → アタッチ、停止、未開始時の決着、
+// ループ再開などを検証する。
 describe('hosted Monitor admission arm', () => {
   const DETACHED: ToolResultEnvelope = {
     executionStatus: 'success',
@@ -12427,6 +13096,7 @@ describe('hosted Monitor admission arm', () => {
     },
   };
 
+  // 【補足】Monitor が monitor 用の処理経路（funnel）を通じて受け付け・ディスパッチ・アタッチされることを検証する。
   it('admits, dispatches and attaches through the monitor funnel', async () => {
     const { call, parts } = monitorCall();
     const rig = monitorTurnRig(DETACHED);
@@ -12480,9 +13150,11 @@ describe('hosted Monitor admission arm', () => {
       resources: [],
     });
     // A fresh accept starts exactly one observation lifecycle on the Session.
+    // （訳）新規の受け付けは、Session 上でちょうど 1 つの観測ライフサイクルを開始する。
     expect(rig.options.monitorLoops?.has('monitor-execution')).toBe(true);
   });
 
+  // 【補足】監視の停止が、ターンの broker 上でその監視自身の Runtime 呼び出しを通じて行われることを検証する（#13896）。
   it("stops the watch through its own Runtime call on the turn's broker (#13896)", async () => {
     const { call, parts } = monitorCall();
     const rig = monitorTurnRig(DETACHED);
@@ -12501,6 +13173,9 @@ describe('hosted Monitor admission arm', () => {
     Object.assign(rig.monitors, { blockedRuntimeLost: vi.fn(async () => {}) });
     // The worker derived the watch's unit from the Runtime call, not from
     // the execution id: the stop must name that call to reach the watch.
+    //
+    // 日本語
+    // worker は監視の単位（unit）を実行 ID ではなく Runtime 呼び出しから導出した。停止がその監視に届くには、その呼び出しを名指ししなければならない。
     await rig.options
       .monitorLoops!.get('monitor-execution')!
       .stop('runtime_lost');
@@ -12512,12 +13187,14 @@ describe('hosted Monitor admission arm', () => {
     });
     expect(runtimeCallId).not.toBe('monitor-execution');
     // ...the very unit the start receipt recorded.
+    // （訳）…開始時の受領記録に残したのとまさに同じ単位。
     const attach = rig.monitors.calls.find(([name]) => name === 'attach')!;
     expect(
       (attach[1] as { receipt: Record<string, unknown> }).receipt['unitName'],
     ).toBe(monitorUnitNameOf(runtimeCallId));
   });
 
+  // 【補足】Monitor が、本番で受け付けられる場所でだけ公開レーンを通じて動くことを検証する。
   it('drives a Monitor through the publication lane exactly where production admits it', async () => {
     const { call, parts } = monitorCall();
     const descriptor = { url: 'http://127.0.0.1:9/lane-mon', token: 'tok' };
@@ -12547,6 +13224,10 @@ describe('hosted Monitor admission arm', () => {
     // The lane carries the Session publisher for the detached family:
     // installed once, fed with the monitoring capture, and its attach
     // drives the observation loop to resume through the same lane.
+    //
+    // 日本語
+    // レーンは detached 系列のために Session の publisher を持つ: 1 回だけインストールされ、監視キャプチャを受け取り、
+    // そのアタッチが観測ループを同じレーンで再開させる。
     expect(broker.registerPublisher).toHaveBeenCalledTimes(1);
     expect(broker.prepareV3).toHaveBeenCalledTimes(1);
     expect(broker.executeV3).toHaveBeenCalledTimes(1);
@@ -12566,6 +13247,9 @@ describe('hosted Monitor admission arm', () => {
     });
     // Same identity rule as the background Shell: the registered reference
     // is the v3 dispatch reference the worker replays at prepare (#13532 A4).
+    //
+    // 日本語
+    // バックグラウンド Shell と同じ識別子ルール: 登録する参照は、worker が prepare 時に再生する v3 ディスパッチ参照である（#13532 A4）。
     expect(
       (register.mock.calls[0]![0] as { reference: { argsDigest: string } })
         .reference.argsDigest,
@@ -12573,6 +13257,7 @@ describe('hosted Monitor admission arm', () => {
     expect(rig.options.monitorLoops?.has('monitor-execution')).toBe(true);
   });
 
+  // 【補足】確実に未開始と証明された Monitor は start_failed として決着することを検証する。
   it('settles a proven-unstarted monitor as start_failed', async () => {
     const { call, parts } = monitorCall();
     const rejectedStart: ToolResultEnvelope = {
@@ -12611,6 +13296,7 @@ describe('hosted Monitor admission arm', () => {
     ]);
   });
 
+  // 【補足】証明されていない not_started の拒否では、監視レコードを決着させる前に拒否することを検証する。
   it('rejects an unproven not_started refuse before settling the watch record', async () => {
     const { call, parts } = monitorCall();
     const rejectedStart: ToolResultEnvelope = {
@@ -12629,16 +13315,24 @@ describe('hosted Monitor admission arm', () => {
     ).rejects.toBeInstanceOf(HostedToolRecoveryRequiredError);
     // The authoritative proof failed: the record stays un-settled rather
     // than claiming a failure that never happened.
+    //
+    // 日本語
+    // 権威ある証明が失敗した: 起きてもいない失敗を主張するより、レコードを未決着のまま残す。
     expect(rig.monitors.calls.some(([name]) => name === 'settleFailed')).toBe(
       false,
     );
   });
 
+  // 【補足】証明されていない監視レコードの決着に、Shell のプロセス台帳を流用しないことを検証する。
   it('never borrows the Shell process ledger to settle an unproven watch record', async () => {
     // The absence fallback is scoped to `request?.background`. A monitor_run
     // record has a separate lifecycle owner, so an unproven grant close must
     // not be rescued by the background process ledger — not even when that
     // ledger reports no process at all.
+    //
+    // 日本語
+    // 「存在しない」を根拠にした代替判定は `request?.background` に限定されている。monitor_run レコードには別のライフサイクル所有者がいるので、
+    // 証明されていない grant の close をバックグラウンドプロセス台帳で救済してはならない — 台帳がプロセス無しと報告していても。
     const { call, parts } = monitorCall();
     const rejectedStart: ToolResultEnvelope = {
       executionStatus: 'not_started',
@@ -12653,6 +13347,9 @@ describe('hosted Monitor admission arm', () => {
     turn = rig.turn;
     // Even a ledger answer that *would* prove absence for a background Shell
     // must never be read on the Monitor path.
+    //
+    // 日本語
+    // バックグラウンド Shell なら不在の証明になる台帳の回答でも、Monitor の経路では決して読んではならない。
     broker.backgroundProcessStatus.mockResolvedValue(undefined);
     await expect(
       rig.turn.execute([call], parts, 'model', new AbortController().signal),
@@ -12664,6 +13361,7 @@ describe('hosted Monitor admission arm', () => {
     );
   });
 
+  // 【補足】Shell が開始済みと報告する grant 所有者の判定を上書きしないことを検証する。
   it('does not override a grant owner that reports the Shell started', async () => {
     const { call, parts } = backgroundCall();
     const rejectedStart: ToolResultEnvelope = {
@@ -12687,6 +13385,7 @@ describe('hosted Monitor admission arm', () => {
     ).toBe(false);
   });
 
+  // 【補足】ループが失われた状態で accept が再生されたら、生きている監視を再開することを検証する。
   it('resumes a live watch on an accept replay whose loop was lost', async () => {
     const { call, parts } = monitorCall();
     const rig = monitorTurnRig(DETACHED);
@@ -12701,6 +13400,10 @@ describe('hosted Monitor admission arm', () => {
     // The process that owned the observation loop is gone; the journal
     // keeps the record running and its receipt, so the next accept for it
     // must resume the loop or the run never settles again.
+    //
+    // 日本語
+    // 観測ループを持っていたプロセスは消えている。ジャーナルはレコードを running のまま受領記録と一緒に保持しているので、
+    // 次の accept がループを再開しなければ、その実行は二度と決着しない。
     rig.options.monitorLoops = new Map();
     const accept = (
       rig.turn as unknown as {
@@ -12738,6 +13441,7 @@ describe('hosted Monitor admission arm', () => {
     ).toHaveLength(1);
   });
 
+  // 【補足】公開レーンの無いフローの Session では、バックグラウンド要求を拒否することを検証する。
   it('refuses a background request on a Session whose flow has no publication lane', async () => {
     enablement.childRun = true;
     const { call: shellCall, parts } = backgroundCall();
@@ -12774,12 +13478,16 @@ describe('hosted Monitor admission arm', () => {
     );
     // shell-mode has no publication lane for the detached family, so the
     // request refuses at admission instead of travelling v2 and failing 409.
+    //
+    // 日本語
+    // shell モードには detached 系列用の公開レーンが無いので、要求は v2 で送られて 409 で失敗するのではなく、受け付け時点で拒否される。
     expect(result[0]?.functionResponse?.response).toMatchObject({
       error:
         'Hosted Shell requires a foreground command in the saved directory. Background jobs and Monitor are unavailable; correct the arguments before retrying.',
     });
   });
 
+  // 【補足】1 回の再開失敗が、以降のすべての再開を妨げないことを検証する。
   it('does not let one failed resume poison every later one', async () => {
     const publisher = {
       setMonitorObserver: vi
@@ -12849,6 +13557,9 @@ describe('hosted Monitor admission arm', () => {
     );
     // The failed start leaves no dead loop behind to short-circuit the
     // retry that comes from a fresh accept.
+    //
+    // 日本語
+    // 失敗した開始は、新しい accept からの再試行を早期終了させるような死んだループを残さない。
     expect(shell.monitorLoops.has('monitor-x')).toBe(false);
     await expect(
       resume('monitor-x', 'runtime-call-x'),
@@ -12856,6 +13567,7 @@ describe('hosted Monitor admission arm', () => {
     expect(shell.monitorLoops.has('monitor-x')).toBe(true);
   });
 
+  // 【補足】空の Session では、funnel を一切呼ばずに Monitor の拒否を記録することを検証する。
   it('records a monitor refusal without any funnel call on an empty session', async () => {
     const { call, parts } = monitorCall();
     const bare = new HostedWorkspaceToolTurn(
@@ -12879,6 +13591,7 @@ describe('hosted Monitor admission arm', () => {
     expect(broker.prepareV3).not.toHaveBeenCalled();
   });
 
+  // 【補足】Monitor を所有しているが v3 レーンが無い Session では、Monitor を拒否することを検証する。
   it('refuses a Monitor on a Session that owns monitors but no v3 lane', async () => {
     enablement.monitorRun = true;
     const { call, parts } = monitorCall();
@@ -12902,11 +13615,15 @@ describe('hosted Monitor admission arm', () => {
     ).rejects.toThrow('Hosted Workspace profile refused a tool call.');
     // Owning monitors without a v3 lane must never send the Monitor
     // travelling v2 to the Runtime: it refuses at admission, accurately.
+    //
+    // 日本語
+    // v3 レーン無しで Monitor を所有していても、Monitor を v2 で Runtime に送ってはならない: 受け付け時点で正確に拒否する。
     expect(broker.acquire).not.toHaveBeenCalled();
     expect(broker.prepareV3).not.toHaveBeenCalled();
   });
 });
 
+// 【補足】is_background: true の Shell 呼び出しと、その functionCall パートを作るヘルパー。
 function backgroundCall() {
   const call = {
     ...calls[0],
@@ -12926,6 +13643,7 @@ function backgroundCall() {
   return { call, parts };
 }
 
+// 【補足】公開の無い Session では、フォアグラウンド Shell だけを提供することを検証する。
 it('only advertises foreground Shell on a Session without publication', async () => {
   turn = createTurn(true);
   const declarations = await turn.declarations(new AbortController().signal);
@@ -12940,6 +13658,7 @@ it('only advertises foreground Shell on a Session without publication', async ()
   );
 });
 
+// 【補足】バックグラウンド Shell は、その種別が有効な間だけ提供されることを検証する（enablement.childRun で切り替え）。
 it.each([true, false])(
   'advertises background Shell only while its kind is enabled (%s)',
   async (enabled) => {
@@ -12966,6 +13685,7 @@ it.each([true, false])(
   },
 );
 
+// 【補足】明示的なフォアグラウンド Shell の契約（is_background: false など）が、宣言どおりに受け付けられることを検証する。
 it.each([
   { enabled: true, isBackground: false },
   { enabled: false, isBackground: false },
@@ -13006,6 +13726,11 @@ it.each([
     // lane's only mode out: the normalized payload still reaches the Broker.
     // The rig's own outcome is a fabricated not_started, so only the refusal
     // text and the forwarded payload are asserted here.
+    //
+    // 日本語
+    // R2-2: 指定は値で判定する。バックグラウンドのゲートが閉じると宣言は取り下げられるが、レーン唯一のモードを明示した呼び出しまで
+    // 拒否してはならない: 正規化されたペイロードはそのまま Broker に届く。この rig 自身の結果は作り物の not_started なので、
+    // ここでは拒否文と転送されたペイロードだけをアサートする。
     expect(
       results[0]?.functionResponse?.response?.['error'] ?? '',
     ).not.toContain('foreground command');
@@ -13027,6 +13752,7 @@ it.each([
   },
 );
 
+// 【補足】不正なバックグラウンド指定を、受け付け済みの能力を隠さずに報告することを検証する。
 it('reports a malformed background flag without hiding admitted capabilities', async () => {
   const rig = backgroundTurnRig({
     executionStatus: 'not_started',
@@ -13050,6 +13776,7 @@ it('reports a malformed background flag without hiding admitted capabilities', a
   expect(rig.orchestrator.calls).toEqual([]);
 });
 
+// 【補足】バックグラウンド受け付けが有効でも、拡張機能（extension）の Shell 固定情報（pin）が保持されることを検証する。
 it.each([true, false])(
   'preserves extension Shell pins with background admission enabled (%s)',
   async (enabled) => {
@@ -13103,6 +13830,7 @@ it.each([true, false])(
   },
 );
 
+// 【補足】Monitor は、そのドメインが有効な間だけ提供されることを検証する（enablement.monitorRun で切り替え）。
 it.each([true, false])(
   'advertises Monitor only while its domain is enabled (%s)',
   async (enabled) => {
@@ -13118,6 +13846,7 @@ it.each([true, false])(
   },
 );
 
+// 【補足】SSH のフォアグラウンド専用の宣言と受け付けに、detached（切り離し）系ツールが含まれないことを検証する。
 it('keeps the SSH foreground-only declaration and admission free of detached tools', async () => {
   const outcome: ToolResultEnvelope = {
     executionStatus: 'not_started',
@@ -13152,6 +13881,7 @@ it('keeps the SSH foreground-only declaration and admission free of detached too
   expect(broker.executeV3).not.toHaveBeenCalled();
 });
 
+// 【補足】SSH のフォアグラウンド専用では、Runtime や公開の受け付けより前に Monitor を拒否することを検証する。
 it('refuses SSH foreground-only Monitor before any Runtime or publication admission', async () => {
   const rig = monitorTurnRig(
     { executionStatus: 'not_started', responseParts: [], capture: null },
@@ -13173,6 +13903,7 @@ it('refuses SSH foreground-only Monitor before any Runtime or publication admiss
   expect(broker.executeV3).not.toHaveBeenCalled();
 });
 
+// 【補足】バックグラウンド Shell が child_run オーケストレーターを通じて受け付けられ、detached の受領記録系列が揃うことを検証する。
 it('admits a background Shell through its child_run orchestrator and lands the detached receipt family', async () => {
   const { call, parts } = backgroundCall();
   const detached: ToolResultEnvelope = {
@@ -13267,6 +13998,7 @@ it('admits a background Shell through its child_run orchestrator and lands the d
   expect(savedOutcome['envelope']).toEqual(detached);
 });
 
+// 【補足】公開モードのバックグラウンドターンで、Session のキャプチャレーンが登録されることを検証する。
 it('registers the Session capture lane for a background turn in publication mode', async () => {
   const { call, parts } = backgroundCall();
   const detached: ToolResultEnvelope = {
@@ -13313,6 +14045,10 @@ it('registers the Session capture lane for a background turn in publication mode
   // installed on the Runtime, fed this call's register, and its
   // settleAttached is the hook the attach arm drives — it fires right
   // after the attach, without any client retry anywhere in the turn.
+  //
+  // 日本語
+  // 本番のレーンは受け付けの時点から detached 系列の funnel を所有する: Runtime にインストールされ、この呼び出しの register を受け取り、
+  // その settleAttached はアタッチ分岐が駆動するフックである — アタッチの直後に発火し、ターン内のどこにもクライアントの再試行は無い。
   expect(broker.registerPublisher).toHaveBeenCalledWith(descriptor, 1);
   expect(broker.registerPublisher).toHaveBeenCalledTimes(1);
   const register = lane.publisher!.register as ReturnType<typeof vi.fn>;
@@ -13326,6 +14062,10 @@ it('registers the Session capture lane for a background turn in publication mode
   // The registered reference must be exactly the v3 dispatch reference the
   // worker replays at prepare — the prefixed argsDigest handed to
   // prepareV3, never the bare inputDigest of the legacy prepare (#13532 A4).
+  //
+  // 日本語
+  // 登録する参照は、worker が prepare 時に再生する v3 ディスパッチ参照と正確に一致しなければならない — prepareV3 に渡した
+  // 接頭辞付きの argsDigest であって、旧 prepare の素の inputDigest ではない（#13532 A4）。
   expect(
     (register.mock.calls[0]![0] as { reference: { argsDigest: string } })
       .reference.argsDigest,
@@ -13338,6 +14078,7 @@ it('registers the Session capture lane for a background turn in publication mode
   expect(order2).toEqual(['settleAttached:shell-execution']);
 });
 
+// 【補足】バックグラウンドかどうかの判定は、モデルの入力ではなく PreToolUse フックが残した入力で行うことを検証する。
 it('picks the background lane from the input a PreToolUse Hook left, not the model input', async () => {
   const detached: ToolResultEnvelope = {
     executionStatus: 'success',
@@ -13402,6 +14143,7 @@ it('picks the background lane from the input a PreToolUse Hook left, not the mod
   ]);
 });
 
+// 【補足】フォアグラウンド Shell のキャプチャが、旧レーンの素の入力ダイジェストで登録されることを検証する。
 it('registers a foreground Shell capture with the legacy lane’s bare input digest', async () => {
   turn = createTurn(true);
   broker.prepare.mockResolvedValue('execution-shell');
@@ -13451,6 +14193,10 @@ it('registers a foreground Shell capture with the legacy lane’s bare input dig
   // prepare; the worker replays that lane's bare input digest at capture
   // prepare, and the registration must carry exactly that value — the
   // prefixed v3 argsDigest would never match it (#13532 A4).
+  //
+  // 日本語
+  // この rig には公開レーンが無いので、Shell は旧 prepare を使う。worker はキャプチャの prepare でそのレーンの素の入力ダイジェストを再生するので、
+  // 登録はまさにその値を持たなければならない — 接頭辞付きの v3 argsDigest では一致しない（#13532 A4）。
   expect(broker.prepareV3).not.toHaveBeenCalled();
   expect(broker.prepare).toHaveBeenCalledOnce();
   expect(register).toHaveBeenCalledOnce();
@@ -13463,6 +14209,7 @@ it('registers a foreground Shell capture with the legacy lane’s bare input dig
   expect(registered.reference.argsDigest).not.toContain('sha256:');
 });
 
+// 【補足】再試行された accept には、再実行を作らずジャーナルから答えることを検証する。
 it('answers a retried accept from the journal without minting a rerun', async () => {
   const { call, parts } = backgroundCall();
   const detached: ToolResultEnvelope = {
@@ -13520,6 +14267,7 @@ it('answers a retried accept from the journal without minting a rerun', async ()
   expect(receipts).toHaveLength(1);
 });
 
+// 【補足】アタッチとジャーナル記録の間でクラッシュしても、再実行せずに許容することを検証する。
 it('tolerates a crash between attach and journal instead of a rerun', async () => {
   const { call, parts } = backgroundCall();
   const detached: ToolResultEnvelope = {
@@ -13555,6 +14303,7 @@ it('tolerates a crash between attach and journal instead of a rerun', async () =
   });
 });
 
+// 【補足】確実に未開始のバックグラウンド拒否を start_failed として記録し、未開始の系列を揃えることを検証する。
 it('records a proven-unstarted background refuse as start_failed and lands the unstarted family', async () => {
   const { call, parts } = backgroundCall();
   const rejectedStart: ToolResultEnvelope = {
@@ -13598,12 +14347,18 @@ it('records a proven-unstarted background refuse as start_failed and lands the u
   expect(broker.acknowledgeV3).not.toHaveBeenCalled();
 });
 
+// 【補足】grant の予約が再試行を使い果たしたら、受け付け済みの子実行を決着させることを検証する。
 it('settles the admitted child run when grant reservation exhausts its retries', async () => {
   // R3-23: the checkpoint committed, dispatch_started is durable, and the
   // /grants reserve then refuses three times — the recovery catch closes
   // the grant as NOT_STARTED, which is also the proof under which the
   // admitted run record must settle instead of staying dispatch_started
   // forever.
+  //
+  // 日本語
+  // R3-23: チェックポイントはコミット済み、dispatch_started も永続化済みで、その後 /grants の予約が 3 回拒否される —
+  // 回復処理の catch が grant を NOT_STARTED として閉じる。これは受け付け済みの実行レコードが dispatch_started のまま永久に残らず
+  // 決着するための証明でもある。
   const { call, parts } = backgroundCall();
   const unreached: ToolResultEnvelope = {
     executionStatus: 'success',
@@ -13640,6 +14395,7 @@ it('settles the admitted child run when grant reservation exhausts its retries',
   ]);
 });
 
+// 【補足】公開も永続的なプロセス行も無いターン内ディスパッチを決着させることを検証する。
 it('settles an in-turn dispatch with no publication and no durable process row', async () => {
   const stderr = vi
     .spyOn(stdio, 'writeStderrLineSafe')
@@ -13677,6 +14433,11 @@ it('settles an in-turn dispatch with no publication and no durable process row',
 // execution reads `prepared` until its cancel lands, then settles: a Shell
 // or Monitor (`shell-…`, `monitor-…`, v3) with the Broker's not-started
 // result, any other call with `cancelled`, as the Broker answers.
+//
+// 日本語
+// #14434: 上限による拒否は、どの呼び出しも実行される前にバッチに届く。各実行は cancel が届くまで `prepared` と読め、その後決着する:
+// Shell や Monitor（`shell-…`、`monitor-…`、v3）は Broker の not-started 結果で、それ以外の呼び出しは Broker の答えどおり `cancelled` で。
+// 【補足】容量（active_captures 上限）不足を表すストアの 429 エラーを作るヘルパー（再試行で解消しうる拒否）。
 function capacityExhausted() {
   return new ManagedSessionStoreHttpError(
     429,
@@ -13685,6 +14446,7 @@ function capacityExhausted() {
   );
 }
 
+// 【補足】保持量（session_bytes 上限）不足を表すストアの 409 エラーを作るヘルパー（待っても解消しない拒否）。
 function retentionExhausted() {
   return new ManagedSessionStoreHttpError(
     409,
@@ -13696,9 +14458,12 @@ function retentionExhausted() {
 const CAPACITY_ANSWER =
   'This call was not started: Tool publication reservation refused at the active_captures limit. Retry after the running tools finish.';
 // #14518: a call that reserves nothing is told it can go without the rest.
+// （訳）#14518: 何も予約しない呼び出しには、残りを待たずに実行してよいと伝える。
 const BYSTANDER_ANSWER =
   'This call was not started: another call in its batch was refused before any call ran (Tool publication reservation refused at the active_captures limit). This call needs no tool output capacity, so it can be retried in a batch without the refused calls.';
 
+// 【補足】Broker.status をモックし、cancel 前は prepared、cancel 後は settled（Shell / Monitor は not_started、他は cancelled）を返すようにするヘルパー。
+// override で特定の実行だけ別の状態を返せる。
 function brokerStatusThroughCancel(
   override?: (id: string, cancelled: boolean) => unknown,
 ) {
@@ -13765,6 +14530,7 @@ const unreachedOutcome: ToolResultEnvelope = {
   capture: null,
 };
 
+// 【補足】容量不足で拒否されたフォアグラウンド Shell を「未開始」と答え、ターンを続行させることを検証する。
 it('answers a capacity-refused foreground Shell as not started and lets the turn go on', async () => {
   const rig = backgroundTurnRig(unreachedOutcome, {
     refuse: capacityExhausted,
@@ -13798,6 +14564,9 @@ it('answers a capacity-refused foreground Shell as not started and lets the turn
   ).toBe('not_started');
   // The 429 is retried, the close finds no row, and the answer journals
   // before its await_runtime item resolves.
+  //
+  // 日本語
+  // 429 は再試行され、close は行が無いことを確認し、回答はその await_runtime 項目が解決する前にジャーナルに記録される。
   expect(rig.order).toEqual([
     'assistant',
     'reserve',
@@ -13812,6 +14581,7 @@ it('answers a capacity-refused foreground Shell as not started and lets the turn
   await expect(turn.finish()).resolves.toBeUndefined();
 });
 
+// 【補足】保持量不足で拒否された Shell には即座に答え、再試行しても無駄だと伝えることを検証する。
 it('answers a retention-refused Shell at once and says a retry will not help', async () => {
   const rig = backgroundTurnRig(unreachedOutcome, {
     refuse: retentionExhausted,
@@ -13832,6 +14602,7 @@ it('answers a retention-refused Shell at once and says a retry will not help', a
   expect(await runtimeItemStates()).toEqual(['settled']);
 });
 
+// 【補足】上限拒否ではない 429 などの場合は、バッチを回復待ちのままにすることを検証する。
 it.each([
   [
     'a 429 that is not a limit refusal',
@@ -13885,6 +14656,7 @@ it.each([
   expect(await toolResultCount()).toBe(0);
 });
 
+// 【補足】容量不足で拒否されたバックグラウンド Shell は、プロセス台帳が未開始を証明してから答えることを検証する。
 it('answers a capacity-refused background Shell once its process ledger proves it never started', async () => {
   const stderr = vi
     .spyOn(stdio, 'writeStderrLineSafe')
@@ -13917,6 +14689,7 @@ it('answers a capacity-refused background Shell once its process ledger proves i
   stderr.mockRestore();
 });
 
+// 【補足】プロセスの証明が曖昧な間は、容量不足で拒否されたバックグラウンド Shell を回復待ちのままにすることを検証する。
 it('keeps a capacity-refused background Shell recovery-blocked while its process proof is ambiguous', async () => {
   const stderr = vi
     .spyOn(stdio, 'writeStderrLineSafe')
@@ -13939,6 +14712,7 @@ it('keeps a capacity-refused background Shell recovery-blocked while its process
   stderr.mockRestore();
 });
 
+// 【補足】レコードが決着しない場合も、容量不足で拒否されたバックグラウンド Shell を回復待ちのままにすることを検証する。
 it('keeps a capacity-refused background Shell recovery-blocked when its record does not settle', async () => {
   const stderr = vi
     .spyOn(stdio, 'writeStderrLineSafe')
@@ -13960,6 +14734,7 @@ it('keeps a capacity-refused background Shell recovery-blocked when its record d
   stderr.mockRestore();
 });
 
+// 【補足】容量不足で拒否された Monitor には、Broker の記録に基づいて未開始と答えることを検証する。
 it('answers a capacity-refused Monitor on the Broker record that it never started', async () => {
   const stderr = vi
     .spyOn(stdio, 'writeStderrLineSafe')
@@ -13989,6 +14764,7 @@ it('answers a capacity-refused Monitor on the Broker record that it never starte
   stderr.mockRestore();
 });
 
+// 【補足】実行がすでに prepared を過ぎている・読めないなどの場合、容量拒否されたバッチを回復待ちのままにすることを検証する。
 it.each([
   [
     'an execution already past prepared',
@@ -14052,12 +14828,14 @@ it.each([
       ),
     ).rejects.toBeInstanceOf(HostedToolRecoveryRequiredError);
     // Each verdict is final: nothing waits out the window on it.
+    // （訳）各判定は最終的なもので、どれも待機時間いっぱい待つことはない。
     expect(broker.status).toHaveBeenCalledTimes(statusReads);
     expect(await runtimeItemStates()).toEqual(['in_progress']);
     expect(await toolResultCount()).toBe(0);
   },
 );
 
+// 【補足】キャンセルした各実行が決着するのを待ってから答えることを検証する。
 it('waits for each cancelled execution to settle before answering', async () => {
   const batch = [foregroundShell, calls[0]];
   const rig = backgroundTurnRig(unreachedOutcome, {
@@ -14065,6 +14843,7 @@ it('waits for each cancelled execution to settle before answering', async () => 
   });
   turn = rig.turn;
   // Each execution's first read after its cancel is still pending.
+  // （訳）各実行の cancel 後の最初の読み取りは、まだ保留中。
   const pending = new Set<string>();
   brokerStatusThroughCancel((id, cancelled) => {
     if (!cancelled || pending.has(id)) return null;
@@ -14081,9 +14860,11 @@ it('waits for each cancelled execution to settle before answering', async () => 
   );
   expect(answerText(responses)).toEqual([CAPACITY_ANSWER, BYSTANDER_ANSWER]);
   // Two reads before the cancels, then two after each.
+  // （訳）cancel 前に 2 回の読み取り、その後それぞれ 2 回ずつ。
   expect(broker.status).toHaveBeenCalledTimes(6);
 });
 
+// 【補足】後続の実行が決着しない場合は、バッチを回復待ちのままにすることを検証する。
 it('keeps the batch recovery-blocked when a later execution does not settle', async () => {
   const shells = ['shell-a', 'shell-b'].map((id) => ({
     ...foregroundShell,
@@ -14111,6 +14892,7 @@ it('keeps the batch recovery-blocked when a later execution does not settle', as
   expect(await toolResultCount()).toBe(0);
 });
 
+// 【補足】レコードが決着しない場合、容量拒否された Monitor を回復待ちのままにすることを検証する。
 it('keeps a capacity-refused Monitor recovery-blocked when its record does not settle', async () => {
   const stderr = vi
     .spyOn(stdio, 'writeStderrLineSafe')
@@ -14129,6 +14911,7 @@ it('keeps a capacity-refused Monitor recovery-blocked when its record does not s
   stderr.mockRestore();
 });
 
+// 【補足】実行をキャンセルできなかったら、待たずにすぐ諦める（回復待ちにする）ことを検証する。
 it('gives up at once when an execution could not be cancelled', async () => {
   const rig = backgroundTurnRig(unreachedOutcome, {
     refuse: capacityExhausted,
@@ -14145,9 +14928,11 @@ it('gives up at once when an execution could not be cancelled', async () => {
     ),
   ).rejects.toBeInstanceOf(HostedToolRecoveryRequiredError);
   // Only the read before the cancel: nothing waits on a cancel that failed.
+  // （訳）cancel 前の読み取りだけ: 失敗した cancel を待つことはない。
   expect(broker.status).toHaveBeenCalledTimes(1);
 });
 
+// 【補足】キャンセルした実行が待機時間を過ぎても cancel_requested / prepared のままなら諦めることを検証する（Date.now をずらして時間経過を再現）。
 it.each(['cancel_requested', 'prepared'])(
   'gives up when a cancelled execution stays %s past its window',
   async (state) => {
@@ -14181,6 +14966,7 @@ it.each(['cancel_requested', 'prepared'])(
   },
 );
 
+// 【補足】後続の実行に証明が無い場合は、バッチを回復待ちのままにすることを検証する。
 it('keeps the batch recovery-blocked when a later execution lacks its proof', async () => {
   const shells = ['shell-a', 'shell-b'].map((id) => ({
     ...foregroundShell,
@@ -14208,9 +14994,13 @@ it('keeps the batch recovery-blocked when a later execution lacks its proof', as
   expect(await toolResultCount()).toBe(0);
 });
 
+// 【補足】バッチの実行開始後に上限拒否が届いた場合は、回復待ちのままにすることを検証する。
 it('keeps a limit refusal raised after the batch started running recovery-blocked', async () => {
   // Only a reservation answers this code in production; one arriving once
   // calls may run proves nothing about which of them started.
+  //
+  // 日本語
+  // 本番でこのコードを返すのは予約だけ。呼び出しが実行されうる段階で届いた場合、どれが開始したかについて何も証明しない。
   const rig = backgroundTurnRig(unreachedOutcome, {});
   turn = rig.turn;
   brokerStatusThroughCancel();
@@ -14227,8 +15017,10 @@ it('keeps a limit refusal raised after the batch started running recovery-blocke
   expect(await toolResultCount()).toBe(0);
 });
 
+// 【補足】回答の書き込みに失敗したら、回復エラーで包んで返すことを検証する。
 it('wraps a failed answer in the recovery error', async () => {
   // Only the answer, written after the refusal, cannot be stored inline.
+  // （訳）拒否の後に書かれる回答だけが、インラインに保存できない。
   let refused = false;
   const rig = backgroundTurnRig(unreachedOutcome, {
     refuse: () => {
@@ -14251,6 +15043,7 @@ it('wraps a failed answer in the recovery error', async () => {
   expect(await toolResultCount()).toBe(0);
 });
 
+// 【補足】混在バッチの全呼び出しに答え、すべての予約を閉じることを検証する。
 it('answers every call of a mixed batch and closes every reservation', async () => {
   const shells = ['shell-a', 'shell-b'].map((id) => ({
     ...foregroundShell,
@@ -14267,6 +15060,7 @@ it('answers every call of a mixed batch and closes every reservation', async () 
   turn = rig.turn;
   brokerStatusThroughCancel();
   // The read_file is refused before dispatch and keeps that answer.
+  // （訳）read_file はディスパッチ前に拒否され、その回答を保つ。
   broker.prepare.mockRejectedValueOnce(
     new HostedWorkspaceBrokerRejection(
       409,
@@ -14296,6 +15090,9 @@ it('answers every call of a mixed batch and closes every reservation', async () 
   );
   // Both Shells reserve, so fewer of them may fit; the Edit reserves
   // nothing and can go without them.
+  //
+  // 日本語
+  // 両方の Shell が予約するので、それらは数を減らせば収まるかもしれない。Edit は何も予約しないので、それらを待たずに実行できる。
   const shellAnswer =
     'This call was not started: Tool publication reservation refused at the active_captures limit. Retry after the running tools finish, or send fewer run_shell_command calls in one batch.';
   expect([answers[0], answers[2], answers[3]]).toEqual([
@@ -14308,6 +15105,7 @@ it('answers every call of a mixed batch and closes every reservation', async () 
     rig.publications.get('shell-b'),
   ]);
   // The Edit's prepared file history is settled like a finished batch's.
+  // （訳）Edit の準備済みファイル履歴は、完了したバッチと同じように決着させる。
   expect(broker.fileHistory).toHaveBeenLastCalledWith({
     kind: 'raw-file-history',
     action: 'snapshot',
@@ -14319,6 +15117,11 @@ it('answers every call of a mixed batch and closes every reservation', async () 
 // #14518: the store says how many reservations of this size the Session
 // could ever hold at once, so a batch needing more is told to send fewer
 // calls instead of to wait.
+//
+// 日本語
+// #14518: ストアは、このサイズの予約を Session が同時にいくつ保持しうるかを答えるので、それ以上を必要とするバッチには
+// 「待て」ではなく「呼び出しを減らせ」と伝える。
+// 【補足】上限の種類（limit）と許容数（admits）を詳細に含む、予約拒否エラーを作るヘルパー。429 は容量、409 は保持量。
 function limitRefusal(
   limit: string,
   admits: number | string,
@@ -14335,6 +15138,7 @@ function limitRefusal(
   );
 }
 
+// 【補足】count 個のフォアグラウンド Shell 呼び出しからなるバッチ（呼び出し・パート・実行 ID）を作るヘルパー。
 function shellBatch(count: number) {
   const shells = Array.from({ length: count }, (_, index) => ({
     ...foregroundShell,
@@ -14351,12 +15155,14 @@ function shellBatch(count: number) {
   };
 }
 
+// 【補足】Session が決して保持できない数の Shell を含むバッチには、再試行せず「呼び出しを減らせ」と伝えることを検証する。
 it.each(['active_captures', 'tenant_bytes', 'session_bytes'])(
   'tells a batch of more Shells than its Session could ever hold at the %s limit to send fewer, without retrying',
   async (limit) => {
     const batch = shellBatch(3);
     const cause = limitRefusal(limit, 2);
     // The last of the three reservations is the one the limit refuses.
+    // （訳）3 つの予約のうち最後のものが、上限で拒否される。
     const rig = backgroundTurnRig(unreachedOutcome, {
       refuse: (id) => (id === 'shell-2' ? cause : undefined),
       executionCallIds: batch.ids,
@@ -14376,6 +15182,7 @@ it.each(['active_captures', 'tenant_bytes', 'session_bytes'])(
       ),
     );
     // Waiting cannot make the batch fit, so its refusal is not retried.
+    // （訳）待ってもバッチは収まらないので、その拒否は再試行しない。
     expect(rig.order.filter((item) => item === 'reserve')).toHaveLength(3);
     expect(rig.closed).toEqual(batch.ids.map((id) => rig.publications.get(id)));
     expect(await runtimeItemStates()).toEqual([
@@ -14386,6 +15193,7 @@ it.each(['active_captures', 'tenant_bytes', 'session_bytes'])(
   },
 );
 
+// 【補足】Session が決して保持できないバッチの最初の予約は、再試行しないことを検証する。
 it('does not retry the first reservation of a batch its Session could never hold', async () => {
   const batch = shellBatch(3);
   const rig = backgroundTurnRig(unreachedOutcome, {
@@ -14410,12 +15218,14 @@ it('does not retry the first reservation of a batch its Session could never hold
   expect(rig.order.filter((item) => item === 'reserve')).toHaveLength(1);
 });
 
+// 【補足】拒否理由の許容数が不明・不正な場合などは再試行し、「呼び出しを減らせば早く収まるかもしれない」と伝えることを検証する。
 it.each([
   ['admits the whole batch at once', limitRefusal('active_captures', 2)],
   ['does not say', capacityExhausted()],
   ['says it as text', limitRefusal('active_captures', '1')],
   ['says a fraction', limitRefusal('tenant_bytes', 1.5)],
   // A 429 always admits one; a smaller count is not acted on.
+  // （訳）429 は常に 1 つは許容する。それより小さい数は採用しない。
   ['admits none', limitRefusal('session_bytes', 0)],
 ])(
   'retries a batch whose refusal %s and says fewer calls may fit sooner',
@@ -14440,15 +15250,20 @@ it.each([
       ),
     );
     // One grant, then the refused reservation's three attempts.
+    // （訳）1 回の許可の後、拒否された予約の 3 回の試行。
     expect(rig.order.filter((item) => item === 'reserve')).toHaveLength(4);
   },
 );
 
+// 【補足】Session が保持できないバッチには保持量の回答を保ち、何も予約しない呼び出しは解放することを検証する。
 it('keeps the retention answer for a batch its Session could never hold, and frees the call that reserves nothing', async () => {
   const batch = shellBatch(3);
   const all = [...batch.shells, calls[0]];
   // Another Session's used bytes fill the tenant: the Session could hold
   // two later, but none fits now, so the retention answer wins.
+  //
+  // 日本語
+  // 別の Session の使用バイト数がテナントを埋めている: この Session は後で 2 つ保持できるが、今は 1 つも収まらないので保持量の回答が優先される。
   const rig = backgroundTurnRig(unreachedOutcome, {
     refuse: () => limitRefusal('tenant_bytes', 2, 409),
     executionCallIds: batch.ids,
@@ -14473,6 +15288,7 @@ it('keeps the retention answer for a batch its Session could never hold, and fre
   expect(rig.order.filter((item) => item === 'reserve')).toHaveLength(1);
 });
 
+// 【補足】結論の出ないバックグラウンドの結び付けをすべて、1 つのタイムアウト時間内に並行して調べることを検証する。
 it('probes every inconclusive background binding within one timeout window', async () => {
   const realSetTimeout = globalThis.setTimeout;
   const realClearTimeout = globalThis.clearTimeout;
@@ -14534,6 +15350,11 @@ it('probes every inconclusive background binding within one timeout window', asy
     // that only need to be in flight together, and a shared runner under load
     // can spend more than a second scheduling them (release run 39192115354
     // failed this guard on all three attempts while every other test passed).
+    //
+    // 日本語
+    // これはデッドロック防止の確認であり、待ち時間のアサーションではない: 調査はモック呼び出しで、同時に実行中であればよい。
+    // 負荷のかかった共有ランナーではそれらのスケジュールに 1 秒以上かかることもある（リリース実行 39192115354 では
+    // 他のテストがすべて通る中、このガードが 3 回とも失敗した）。
     const guardedStart = new Promise<never>((_resolve, reject) => {
       guard = realSetTimeout(
         () => reject(new Error('both probes did not start concurrently')),
@@ -14567,6 +15388,7 @@ it('probes every inconclusive background binding within one timeout window', asy
   }
 });
 
+// 【補足】grant で証明済みの結び付けは、プロセスの調査を待たずに決着させることを検証する。
 it('settles grant-proven bindings before waiting for process probes', async () => {
   const stderr = vi
     .spyOn(stdio, 'writeStderrLineSafe')
@@ -14640,6 +15462,7 @@ it('settles grant-proven bindings before waiting for process probes', async () =
       },
     ]);
     // Grant-owner proof is not process-ledger proof.
+    // （訳）grant 所有者の証明は、プロセス台帳の証明ではない。
     expect(stderr).not.toHaveBeenCalledWith(
       expect.stringContaining('from durable process-ledger absence'),
     );
@@ -14657,6 +15480,7 @@ it('settles grant-proven bindings before waiting for process probes', async () =
   }
 });
 
+// 【補足】混在した並行調査で、自身の調査が不在を証明した結び付けだけを決着させることを検証する。
 it('settles only the binding whose own probe proves absence in a mixed fan-out', async () => {
   const stderr = vi
     .spyOn(stdio, 'writeStderrLineSafe')
@@ -14725,6 +15549,7 @@ it('settles only the binding whose own probe proves absence in a mixed fan-out',
   }
 });
 
+// 【補足】プロセス受け付け前にキャンセルが失敗したら、ターン内ディスパッチをブロックしたままにすることを検証する。
 it('keeps an in-flight dispatch blocked when cancellation fails before process admission', async () => {
   const { call, parts } = backgroundCall();
   const rig = backgroundTurnRig(
@@ -14751,6 +15576,7 @@ it('keeps an in-flight dispatch blocked when cancellation fails before process a
   ]);
 });
 
+// 【補足】プロセスの証明が present / unavailable の場合は、ターン内ディスパッチをブロックしたままにすることを検証する。
 it.each(['present', 'unavailable'] as const)(
   'keeps an in-turn dispatch blocked when its process proof is %s',
   async (proof) => {
@@ -14786,11 +15612,16 @@ it.each(['present', 'unavailable'] as const)(
   },
 );
 
+// 【補足】executeV3 が 409（実行不明）以外で失敗した場合、受け付け済みの子実行を決着させることを検証する。
 it('settles the admitted child run when executeV3 fails without the proven 409', async () => {
   // R3-24: dispatch_started is durable and the v3 start then fails with
   // anything but the execution-unknown 409 — the turn refuses recovery,
   // and the admitted record settles under the same close_not_started
   // proof instead of reporting running forever.
+  //
+  // 日本語
+  // R3-24: dispatch_started は永続化済みで、その後 v3 の開始が実行不明の 409 以外で失敗する — ターンは回復を拒否し、
+  // 受け付け済みのレコードは永久に running と報告するのではなく、同じ close_not_started の証明の下で決着する。
   const { call, parts } = backgroundCall();
   const unreached: ToolResultEnvelope = {
     executionStatus: 'success',
@@ -14829,9 +15660,13 @@ it('settles the admitted child run when executeV3 fails without the proven 409',
   ]);
 });
 
+// 【補足】受け付け済みの Monitor 実行も、同じ未開始の回復証明で決着させることを検証する。
 it('settles the admitted monitor run on the same unstarted recovery proof', async () => {
   // R3-23 monitor half: the monitor_run record admitted at dispatch time
   // faces the same refusal windows and must settle under the same proof.
+  //
+  // 日本語
+  // R3-23 の Monitor 側: ディスパッチ時に受け付けられた monitor_run レコードは同じ拒否の時間帯に直面し、同じ証明の下で決着しなければならない。
   const { call, parts } = monitorCall();
   const unreached: ToolResultEnvelope = {
     executionStatus: 'success',
@@ -14868,6 +15703,7 @@ it('settles the admitted monitor run on the same unstarted recovery proof', asyn
   ]);
 });
 
+// 【補足】child_run が無効のままなら、意図的な拒否を保つことを検証する。
 it('keeps the deliberate refusal while child_run stays disabled', async () => {
   const stillAdmitted: ToolResultEnvelope = {
     executionStatus: 'success',
@@ -14899,6 +15735,7 @@ it('keeps the deliberate refusal while child_run stays disabled', async () => {
   expect(broker.prepareV3).not.toHaveBeenCalled();
 });
 
+// 【補足】受け付け済みのバックグラウンド Shell に対する不正な権限書き換えを拒否することを検証する。
 it('refuses a malformed permission rewrite on an admitted background Shell', async () => {
   const fire = vi
     .fn<HostedHookSession['fire']>()
@@ -14935,6 +15772,7 @@ it('refuses a malformed permission rewrite on an admitted background Shell', asy
   expect(broker.acquire).toHaveBeenCalledOnce();
 });
 
+// 【補足】auto / yolo モードでも、Session の deny ルールが拡張機能のコマンドステップに適用されることを検証する。
 it.each(['auto', 'yolo'] as const)(
   'enforces Session deny rules on extension command steps in %s mode',
   async (mode) => {
@@ -14967,6 +15805,7 @@ it.each(['auto', 'yolo'] as const)(
   },
 );
 
+// 【補足】拡張機能のコマンドステップに対する Session の明示的な allow ルールが守られることを検証する。
 it('honors an explicit Session allow rule for an extension command step', async () => {
   turn = createTurn(true, {
     mode: 'default',
@@ -14995,6 +15834,7 @@ it('honors an explicit Session allow rule for an extension command step', async 
   expect(actionIds()).toEqual([]);
 });
 
+// 【補足】フックが MCP 引数を永続入力の予算を超えて膨らませたら、拒否をコミットすることを検証する。
 it('commits a refusal when a Hook expands MCP arguments beyond the durable input budget', async () => {
   await enableManagedExecutionDiagnostics(session);
   const name = 'mcp_echo';
@@ -15042,6 +15882,7 @@ it('commits a refusal when a Hook expands MCP arguments beyond the durable input
   ).resolves.toBeDefined();
 });
 
+// 【補足】孤立サロゲートを含むファイル名が拒否された場合、利用不可のパスとして記録されることを検証する。
 it('records an unavailable path for a rejected lone-surrogate file name', async () => {
   await enableManagedExecutionDiagnostics(session);
   await turn.execute(
@@ -15071,6 +15912,8 @@ it('records an unavailable path for a rejected lone-surrogate file name', async 
   expect(evidence.observations[0].file?.path).toBeNull();
 });
 
+// 【補足】個人メモリ（personal memory）専用のターンを作るヘルパー。planMode なら公開 Plan モード付きの files/1 プロファイルで作る。
+// query はメモリストアへの問い合わせのモック。
 function createMemoryTurn(
   query: (input: ManagedMemoryQuery) => Promise<unknown>,
   mode: HostedApprovalMode = 'yolo',
@@ -15097,6 +15940,7 @@ function createMemoryTurn(
   );
 }
 
+// 【補足】メモリツール呼び出し・そのパート・メモリ問い合わせモック（binding 操作には有効なバインドを返す）を作るヘルパー群。
 const personalMemoryCall = (
   name = 'context_remember',
   args: Record<string, unknown> = { content: 'remember this' },
@@ -15115,6 +15959,7 @@ const memoryQuery = (result: Record<string, unknown>) =>
       : result,
   );
 
+// 【補足】明示的なバインドが無ければ、個人メモリツールを宣言しないことを検証する。
 it('does not declare personal memory tools without an explicit binding', async () => {
   const names = (await turn.declarations(new AbortController().signal)).map(
     (tool) => tool.name,
@@ -15128,6 +15973,7 @@ it('does not declare personal memory tools without an explicit binding', async (
   ).toBe(false);
 });
 
+// 【補足】個人メモリは Broker 無しで実行され、Runtime を使わない続行情報を永続化することを検証する。
 it('runs personal memory without a Broker and persists a runtime-free continuation', async () => {
   const query = memoryQuery({ status: 'unknown' });
   turn = createMemoryTurn(query);
@@ -15167,6 +16013,7 @@ it('runs personal memory without a Broker and persists a runtime-free continuati
   ).toHaveLength(1);
 });
 
+// 【補足】個人メモリの書き込みには承認が必要で、拒否された内容はディスパッチしないことを検証する。
 it('requires personal memory write approval and does not dispatch denied content', async () => {
   const query = memoryQuery({ status: 'stored', memoryId: 'entry' });
   turn = createMemoryTurn(query, 'default');
@@ -15189,6 +16036,7 @@ it('requires personal memory write approval and does not dispatch denied content
   expect(broker.acquire).not.toHaveBeenCalled();
 });
 
+// 【補足】通常の default ポリシーでは、個人メモリの読み取りは事前承認されることを検証する。
 it('preapproves personal memory reads under the ordinary default policy', async () => {
   const query = memoryQuery({
     status: 'ok',
@@ -15215,6 +16063,7 @@ it('preapproves personal memory reads under the ordinary default policy', async 
   expect(broker.warm).not.toHaveBeenCalled();
 });
 
+// 【補足】Plan モードでは、個人メモリの変更系ツールを提供しないことを検証する。
 it('withholds personal memory mutations in Plan Mode', async () => {
   vi.spyOn(hostedPlan, 'hostedPublicPlanActive').mockResolvedValue(true);
   const query = memoryQuery({ status: 'stored', memoryId: 'entry' });
@@ -15239,6 +16088,7 @@ it('withholds personal memory mutations in Plan Mode', async () => {
   expect(broker.acquire).not.toHaveBeenCalled();
 });
 
+// 【補足】ローカルのツール結果を失った後でも、プロバイダーへの書き込みを繰り返さずに個人メモリの結果を再生することを検証する。
 it('replays personal memory results after losing the local tool result without repeating the provider write', async () => {
   let providerWrites = 0;
   const remembered = new Map<string, Record<string, unknown>>();
@@ -15307,6 +16157,7 @@ it('replays personal memory results after losing the local tool result without r
   await turn.finish();
 });
 
+// 【補足】途中まで完了したバッチの回復時に、コミット済みのメモリ結果を再利用することを検証する。
 it('reuses committed memory results when recovering a partially completed batch', async () => {
   const query = memoryQuery({ status: 'stored', memoryId: 'entry' });
   const batch = [
@@ -15379,6 +16230,7 @@ it('reuses committed memory results when recovering a partially completed batch'
   expect(broker.acquire).not.toHaveBeenCalled();
 });
 
+// 【補足】各メモリバッチが、その直前のキュー入力に関連付けられることを検証する。
 it('associates each memory batch with its preceding queued input', async () => {
   const query = memoryQuery({ status: 'stored', memoryId: 'entry' });
   turn = createMemoryTurn(query);
@@ -15419,6 +16271,7 @@ it('associates each memory batch with its preceding queued input', async () => {
   );
 });
 
+// 【補足】Plan モード中は、復元された個人メモリの変更を拒否することを検証する。
 it('refuses restored personal memory mutations while Plan Mode is active', async () => {
   const query = memoryQuery({ status: 'stored', memoryId: 'entry' });
   const originalCommit = commit;
@@ -15461,6 +16314,7 @@ it('refuses restored personal memory mutations while Plan Mode is active', async
   expect(broker.acquire).not.toHaveBeenCalled();
 });
 
+// 【補足】承認済みの個人メモリ操作を、Runtime も 2 回目の承認も無しに復元することを検証する。
 it('restores an approved personal memory action without a Runtime or a second approval', async () => {
   const query = memoryQuery({ status: 'stored', memoryId: 'entry' });
   vi.spyOn(waiters, 'wait').mockRejectedValueOnce(
@@ -15509,6 +16363,9 @@ it('restores an approved personal memory action without a Runtime or a second ap
   expect(broker.acquire).not.toHaveBeenCalled();
 });
 
+// 【補足】client files（ブラウザ側のファイルツールを MCP 経由で中継する仕組み）のテスト群。
+// ツールは Workspace の Runtime ではなくハーネス内（harness-local）でブラウザに中継して実行される。
+// clientFilesSession() は HostedClientFilesSession の偽物（resolve でツール登録の解決、invoke で実行）を作る。
 describe('client files tool execution', () => {
   const clientFilesToolName = 'mcp_0123456789abcdef0123456789abcdef';
   const clientFilesCall = {
@@ -15580,6 +16437,7 @@ describe('client files tool execution', () => {
     );
   }
 
+  // 【補足】ブラウザのツールがハーネス内で実行され、永続的な結果がコミットされることを検証する。
   it('executes a browser tool harness-locally and commits the durable result', async () => {
     const invoke = vi.fn(async () => ({
       content: [{ type: 'text', text: 'file content' }],
@@ -15604,6 +16462,10 @@ describe('client files tool execution', () => {
     // A client-files-only batch takes no Workspace mount it never uses. (The
     // constructor's eager warm is fire-and-forget; the per-batch gate no longer
     // awaits it for a client-files-only batch, so the turn never blocks on it.)
+    //
+    // 日本語
+    // client files だけのバッチは、使いもしない Workspace マウントを取らない。（コンストラクタの事前ウォームは投げっぱなしで、
+    // バッチごとのゲートは client files だけのバッチではもうそれを待たないので、ターンがそれでブロックされることはない。）
     expect(broker.acquire).not.toHaveBeenCalled();
     expect((await session.sink.project()).map((record) => record.type)).toEqual(
       ['assistant', 'tool_result'],
@@ -15612,11 +16474,16 @@ describe('client files tool execution', () => {
     await turn.finish();
   });
 
+  // 【補足】resident Workspace プロファイルでも、登録済みの client files ツールを受け付けることを検証する。
   it('admits a registered client-files tool on the resident Workspace profile', async () => {
     // The resident profile advertises the registration's tools, so the resident
     // batch guard must admit a name the registration resolves instead of
     // refusing it as a non-file tool (the panel would report connected for
     // tools that can never run).
+    //
+    // 日本語
+    // resident プロファイルは登録のツールを公開するので、resident のバッチガードは、登録が解決する名前を
+    // ファイル以外のツールとして拒否せずに受け付けなければならない（さもないと、パネルは決して実行できないツールに「接続済み」と表示してしまう）。
     broker.capabilityDigest = RESIDENT_WORKSPACE_CAPABILITY_DIGEST;
     const invoke = vi.fn(async () => ({
       content: [{ type: 'text', text: 'resident file content' }],
@@ -15644,9 +16511,13 @@ describe('client files tool execution', () => {
     await turn.finish();
   });
 
+  // 【補足】登録されていないファイル以外のツールは、resident プロファイルで引き続き拒否されることを検証する。
   it('still refuses an unregistered non-file tool on the resident profile', async () => {
     // The admission is by registration resolution, not a prefix test: a name
     // the registration does not resolve stays refused on the resident profile.
+    //
+    // 日本語
+    // 受け付けは接頭辞の判定ではなく登録の解決による: 登録が解決しない名前は resident プロファイルで拒否されたままになる。
     broker.capabilityDigest = RESIDENT_WORKSPACE_CAPABILITY_DIGEST;
     const invoke = vi.fn(async () => ({ content: [] }));
     turn = clientFilesTurn(clientFilesSession(invoke));
@@ -15665,11 +16536,16 @@ describe('client files tool execution', () => {
     await turn.finish();
   });
 
+  // 【補足】ターン途中で登録が取り消された client files 呼び出しを、「登録が無効」というメッセージで拒否することを検証する。
   it('refuses a declared client-files call revoked mid-turn with the registration-inactive message', async () => {
     // The resident guard runs before prepareRequests; a registration revoked
     // between declaration and dispatch must be refused with the accurate
     // registration-inactive text, not the misleading file-tool message (which
     // would send the model retrying read_file against the Workspace).
+    //
+    // 日本語
+    // resident のガードは prepareRequests より前に動く。宣言とディスパッチの間に取り消された登録は、紛らわしいファイルツールの
+    // メッセージ（モデルに Workspace への read_file を再試行させてしまう）ではなく、正確な「登録が無効」の文で拒否しなければならない。
     broker.capabilityDigest = RESIDENT_WORKSPACE_CAPABILITY_DIGEST;
     const invoke = vi.fn(async () => ({ content: [] }));
     let active = true;
@@ -15699,10 +16575,15 @@ describe('client files tool execution', () => {
     await turn.finish();
   });
 
+  // 【補足】client files 呼び出しの結果に対して PostToolUse が発火することを検証する。
   it('fires PostToolUse for a client-files call outcome', async () => {
     // The client-files accept path commits a durable tool_result, so the
     // outcome hook must fire (PreToolUse already does). Removing the
     // client-files arm from the dispatched disjunction turns this red.
+    //
+    // 日本語
+    // client files の accept 経路は永続的な tool_result をコミットするので、結果のフックも発火しなければならない（PreToolUse はすでに発火する）。
+    // ディスパッチ判定の論理和から client files の分岐を取り除くと、このテストが失敗する。
     const fire = vi.fn<HostedHookSession['fire']>(async () => ({}));
     const invoke = vi.fn(async () => ({
       content: [{ type: 'text', text: 'file content' }],
@@ -15733,11 +16614,16 @@ describe('client files tool execution', () => {
     await turn.finish();
   });
 
+  // 【補足】承認で拒否された client files 呼び出しには、結果のフックが発火しないことを検証する。
   it('does not fire an outcome hook for a client-files call denied at approval', async () => {
     // A declared name alone is not dispatch evidence: the permission rules
     // deny the call before the accept path runs, so no executionStatus-bearing
     // tool_result is committed and no outcome hook may fire. Treating the
     // declared name as dispatch (the pre-fix arm) turns this red.
+    //
+    // 日本語
+    // 宣言された名前だけではディスパッチの証拠にならない: 権限ルールが accept 経路の前に呼び出しを拒否するので、executionStatus を持つ
+    // tool_result はコミットされず、結果のフックも発火してはならない。宣言名をディスパッチ扱いすると（修正前の分岐）このテストが失敗する。
     const fire = vi.fn<HostedHookSession['fire']>(async () => ({}));
     const invoke = vi.fn(async () => ({ content: [] }));
     const permissionRules = {
@@ -15778,11 +16664,16 @@ describe('client files tool execution', () => {
     await turn.finish();
   });
 
+  // 【補足】実行されたが失敗した client files 呼び出しに対して PostToolUseFailure が発火することを検証する。
   it('fires PostToolUseFailure for an executed-but-failed client-files call', async () => {
     // The accept path stamps executionStatus=error on the committed result, so
     // the outcome hook fires for a call that ran and failed (the arm is not
     // gated on success). Dropping the stamp or gating the arm on success turns
     // this red.
+    //
+    // 日本語
+    // accept 経路はコミットする結果に executionStatus=error を付けるので、実行して失敗した呼び出しにも結果のフックが発火する
+    // （分岐は成功に限定されていない）。その付与を外すか、分岐を成功に限定するとこのテストが失敗する。
     const fire = vi.fn<HostedHookSession['fire']>(async () => ({}));
     const invoke = vi.fn(async () => {
       throw new Error('client_files_offline');
@@ -15813,9 +16704,13 @@ describe('client files tool execution', () => {
     await turn.finish();
   });
 
+  // 【補足】main プロファイルと read プロファイルでも、登録されたツールが宣言されることを検証する。
   it('advertises the registration tools on the main and read profiles', async () => {
     // The resident-profile push is witnessed above; the main and read-profile
     // declaration pushes must also hand the registration's tools to the model.
+    //
+    // 日本語
+    // resident プロファイルへの追加は上で確認済み。main と read プロファイルの宣言も、登録のツールをモデルに渡さなければならない。
     const invoke = vi.fn(async () => ({ content: [] }));
     const files = clientFilesSession(invoke);
     const declared = async (profile?: string) => {
@@ -15841,6 +16736,7 @@ describe('client files tool execution', () => {
     );
   });
 
+  // 【補足】呼び出しの途中でターンがキャンセルされたら、tool_result をジャーナルに記録しないことを検証する。
   it('does not journal a tool_result when the Turn is cancelled mid-call', async () => {
     let release!: (value: unknown) => void;
     const gate = new Promise<unknown>((resolve) => {
@@ -15857,6 +16753,9 @@ describe('client files tool execution', () => {
     );
     // Park the browser call, cancel the Turn, then let the late answer land:
     // the cancellation must propagate, not be journalled as a bogus failure.
+    //
+    // 日本語
+    // ブラウザ呼び出しを止めておき、ターンをキャンセルし、その後に遅れた回答を届ける: キャンセルは伝播すべきで、偽の失敗として記録されてはならない。
     await vi.waitFor(() => expect(invoke).toHaveBeenCalled());
     controller.abort();
     release({ content: [{ type: 'text', text: 'late answer' }] });
@@ -15866,6 +16765,7 @@ describe('client files tool execution', () => {
     ).not.toContain('tool_result');
   });
 
+  // 【補足】ブラウザツールの実際の識別子に対する権限ルール（allow / deny）が、呼び出しに正しく適用されることを検証する。
   it.each(['allow', 'deny'] as const)(
     'matches permission rules against the browser tool identity (%s)',
     async (rule) => {
@@ -15875,6 +16775,10 @@ describe('client files tool execution', () => {
       // The identity permissionDecision resolves for a browser tool is
       // mcp__<serverId>__<browser tool name>, not the namespaced declaration
       // name; a rule on that identity must allow/deny the call accordingly.
+      //
+      // 日本語
+      // ブラウザツールについて permissionDecision が解決する識別子は、名前空間付きの宣言名ではなく mcp__<serverId>__<ブラウザツール名> である。
+      // その識別子に対するルールが、呼び出しを適切に許可・拒否しなければならない。
       const permissionRules = {
         allow: [] as string[],
         ask: [] as string[],
@@ -15906,6 +16810,7 @@ describe('client files tool execution', () => {
     },
   );
 
+  // 【補足】中継（relay）呼び出しの失敗を、ターンを失敗させずにツールエラーへ変換することを検証する。
   it('converts a relay call failure into a tool error without failing the Turn', async () => {
     const invoke = vi.fn(async () => {
       throw new Error('client_files_offline');
@@ -15927,11 +16832,16 @@ describe('client files tool execution', () => {
     await expect(turn.finish()).resolves.toBeUndefined();
   });
 
+  // 【補足】prepare と accept の間に登録が消えた場合、ツールエラーとして報告することを検証する。
   it('reports a registration dropped between prepare and accept as a tool error', async () => {
     const invoke = vi.fn();
     // prepare resolves the tool once; the browser disconnects before accept
     // resolves it again, which is the only way the dropped-registration arm
     // is reachable (a call prepared without a tool never routes here).
+    //
+    // 日本語
+    // prepare はツールを 1 回解決する。accept がもう一度解決する前にブラウザが切断される — これが登録消失の分岐に到達する唯一の方法
+    // （ツール無しで準備された呼び出しはここに来ない）。
     let resolutions = 0;
     turn = clientFilesTurn(
       clientFilesSession(invoke, (name) => {
@@ -15955,12 +16865,17 @@ describe('client files tool execution', () => {
     await expect(turn.finish()).resolves.toBeUndefined();
   });
 
+  // 【補足】prepare 前に取り消された client files 呼び出しは、broker を使わずに拒否することを検証する。
   it('refuses a declared client-files call revoked before prepare, without the broker', async () => {
     const invoke = vi.fn();
     // The declarations snapshot still advertises the tool, but resolve() no
     // longer returns it: the registration was revoked before the call ran.
     // The call must be refused here, not fall through to the Workspace
     // file-tool arm and dispatch through the broker.
+    //
+    // 日本語
+    // 宣言のスナップショットはまだツールを公開しているが、resolve() はもうそれを返さない: 呼び出しの実行前に登録が取り消された。
+    // 呼び出しはここで拒否しなければならず、Workspace のファイルツール分岐に落ちて broker 経由でディスパッチしてはならない。
     turn = clientFilesTurn(clientFilesSession(invoke, () => undefined));
     const responses = await turn.execute(
       [clientFilesCall],
@@ -15979,6 +16894,7 @@ describe('client files tool execution', () => {
     await expect(turn.finish()).resolves.toBeUndefined();
   });
 
+  // 【補足】isError 付きのブラウザ結果を、ツールエラーに変換することを検証する。
   it('converts an isError browser result into a tool error', async () => {
     const invoke = vi.fn(async () => ({
       content: [{ type: 'text', text: 'permission denied' }],
@@ -15992,6 +16908,7 @@ describe('client files tool execution', () => {
       new AbortController().signal,
     );
     // The browser's own error text wins over the generic fallback.
+    // （訳）汎用の代替文よりも、ブラウザ自身のエラー文が優先される。
     expect(responses[0].functionResponse?.response?.['error']).toContain(
       'permission denied',
     );
@@ -15999,6 +16916,7 @@ describe('client files tool execution', () => {
     await turn.finish();
   });
 
+  // 【補足】default モードではブラウザツールの実行前に承認を求め、allow なら実行・deny なら実行しないことを検証する。
   it.each(['allow', 'deny'])(
     'asks for %s approval before executing a browser tool in default mode',
     async (optionId) => {

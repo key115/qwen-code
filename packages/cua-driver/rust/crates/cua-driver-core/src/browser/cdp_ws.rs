@@ -37,8 +37,20 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
+// 【補足】このファイルの役割: ブラウザー（Chromium）の DevTools エンドポイントへ WebSocket で
+// 接続し、CDP（Chrome DevTools Protocol）のコマンド送信・応答受信・イベント購読を行う低レベル層。
+// CDP は JSON-RPC 風のプロトコルで、送信 {id, method, params} に対し同じ id の応答が返り、
+// それとは別に id を持たない「イベント」（{method, params}）が非同期に流れてくる。
+// - CdpConnection: 1 本の WebSocket 接続。call() でコマンド、subscribe() でイベント購読。
+// - CdpPool: URL ごとに接続を使い回すプール。既存プロファイル接続の「世代（generation）」管理も担う。
+// - 主な利用元: browser/engine.rs（CdpPool::new()、call()/subscribe()）、browser/download.rs、
+//   browser/tools.rs（ダイアログ状態）、cdp.rs（グローバルなプール）。
+// 非同期ランタイムは tokio（Java の ExecutorService + CompletableFuture に近い役割）。
+
+// 【補足】tokio-tungstenite が返す WebSocket ストリーム型の別名（長い型名を短くするため）。
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+// 【補足】1 コマンドの応答待ち上限（20 秒）と、WebSocket 接続確立の上限（10 秒）。
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -54,6 +66,7 @@ pub fn validate_loopback_ws_url(url: &str) -> Result<(), String> {
     let rest = url
         .strip_prefix("ws://")
         .ok_or_else(|| format!("endpoint URL must use the ws:// scheme: {url}"))?;
+    // 【補足】"ws://" を除いた残りから最初の "/" までを authority（host:port）として取り出す。
     let authority = rest.split('/').next().unwrap_or("");
     let host = if let Some(bracketed) = authority.strip_prefix('[') {
         // [::1]:9222 form.
@@ -62,6 +75,8 @@ pub fn validate_loopback_ws_url(url: &str) -> Result<(), String> {
     } else {
         authority.rsplit_once(':').map_or(authority, |(h, _)| h)
     };
+    // 【補足】完全一致の比較なので "127.0.0.1.evil.test" のような偽装ホストは通らない。
+    // なお "localhost" は文字列として許可しており、DNS 解決は行わない。
     match host {
         "127.0.0.1" | "::1" | "localhost" => Ok(()),
         other => Err(format!("endpoint host {other:?} is not loopback: {url}")),
@@ -106,6 +121,14 @@ enum CallOutcome {
 /// State shared between the caller side and the reader task.
 ///
 /// 呼び出し側と読み取りタスクの共有状態。
+// 【補足】各フィールドの役割:
+// - pending: 送信済みで応答待ちの呼び出し（id → 応答を渡す oneshot 送信口）
+// - subscribers: subscribe() で登録されたイベント受信者の一覧
+// - session_targets: ダイアログ監視用セッション ID → ターゲット ID の対応表
+// - dialogs: ターゲットごとの開いている JavaScript ダイアログの状態
+// - next_dialog_generation: ダイアログ状態に振る通し番号（古い状態の誤消去を防ぐ）
+// - closed: ソケットが閉じたかどうか
+// StdMutex（std::sync::Mutex）は await を跨がない短い排他にだけ使っている。
 struct Demux {
     pending: StdMutex<HashMap<u64, oneshot::Sender<CallOutcome>>>,
     subscribers: StdMutex<Vec<mpsc::UnboundedSender<CdpEvent>>>,
@@ -149,6 +172,7 @@ async fn read_loop(mut read: SplitStream<WsStream>, demux: Arc<Demux>) {
             Ok(v) => v,
             Err(_) => continue,
         };
+        // 【補足】"id" があればコマンドへの応答、"method" があればイベント、と振り分ける。
         if let Some(id) = v.get("id").and_then(Value::as_u64) {
             let Some(tx) = demux.pending.lock().unwrap().remove(&id) else {
                 continue; // reply to a timed-out or unknown call
@@ -175,6 +199,9 @@ async fn read_loop(mut read: SplitStream<WsStream>, demux: Arc<Demux>) {
                     .map(str::to_owned),
                 params: v.get("params").cloned().unwrap_or(Value::Null),
             };
+            // 【補足】ダイアログの開閉イベントだけは購読者への配信とは別にここで記録する。
+            // ダイアログが開いているとページ操作がブロックされるため、tools.rs が
+            // dialog_state() で状態を参照して対処する。メッセージ本文や URL は保存しない。
             if let Some(session_id) = event.session_id.as_deref() {
                 let target_id = demux
                     .session_targets
@@ -212,6 +239,7 @@ async fn read_loop(mut read: SplitStream<WsStream>, demux: Arc<Demux>) {
                     _ => {}
                 }
             }
+            // 【補足】全購読者に配信し、送信に失敗した（受信側が破棄済みの）購読者は一覧から除く。
             demux
                 .subscribers
                 .lock()
@@ -225,6 +253,8 @@ async fn read_loop(mut read: SplitStream<WsStream>, demux: Arc<Demux>) {
 /// A single browser-endpoint connection.
 ///
 /// ブラウザーのエンドポイントとの1本の接続。
+// 【補足】writer は送信側で、複数タスクから同時に call() されても 1 フレームずつ送れるよう
+// 非同期 Mutex で保護する。受信側は read_loop タスクが専有する。
 pub struct CdpConnection {
     writer: Mutex<SplitSink<WsStream, Message>>,
     demux: Arc<Demux>,
@@ -232,6 +262,8 @@ pub struct CdpConnection {
     reader: tokio::task::JoinHandle<()>,
 }
 
+// 【補足】接続が破棄されたら読み取りタスクを停止し、待機中の呼び出しをすべて失敗させる
+// （Drop は Java の close() を自動で呼ぶようなもの）。
 impl Drop for CdpConnection {
     fn drop(&mut self) {
         self.reader.abort();
@@ -240,6 +272,8 @@ impl Drop for CdpConnection {
 }
 
 impl CdpConnection {
+    // 【補足】ループバック URL を検証してから接続し、受信用の read_loop タスクを起動する。
+    // `??` は「タイムアウトのエラー」と「接続自体のエラー」の二重の Result をそれぞれ展開している。
     pub async fn connect(ws_url: &str) -> anyhow::Result<Self> {
         validate_loopback_ws_url(ws_url).map_err(|e| anyhow::anyhow!(e))?;
         let (ws, _resp) =
@@ -302,6 +336,8 @@ impl CdpConnection {
         sessions.insert(session_id.to_owned(), target_id.to_owned());
     }
 
+    // 【補足】登録済みの対応がこのターゲットのものである場合に限り解除する
+    // （別ターゲットへ付け替え済みの登録を誤って消さないため）。
     pub fn unregister_dialog_session(&self, session_id: &str, target_id: &str) {
         let mut sessions = self.demux.session_targets.lock().unwrap();
         if sessions.get(session_id).map(String::as_str) == Some(target_id) {
@@ -318,10 +354,13 @@ impl CdpConnection {
             .any(|mapped_target| mapped_target == target_id)
     }
 
+    // 【補足】ターゲットで現在開いているダイアログの状態（無ければ None）を返す。tools.rs から参照される。
     pub fn dialog_state(&self, target_id: &str) -> Option<CdpDialogState> {
         self.demux.dialogs.lock().unwrap().get(target_id).cloned()
     }
 
+    // 【補足】generation が一致する場合だけ状態を消す。処理中に新しいダイアログが開いて
+    // generation が進んでいれば、その新しい状態は残す（古い情報で新しい状態を消さない）。
     pub fn clear_dialog_state(&self, target_id: &str, generation: u64) {
         let mut dialogs = self.demux.dialogs.lock().unwrap();
         if dialogs.get(target_id).map(|state| state.generation) == Some(generation) {
@@ -346,6 +385,11 @@ impl CdpConnection {
         if self.is_closed() {
             anyhow::bail!("CDP socket closed before {method}");
         }
+        // 【補足】処理手順:
+        //   1. 一意な id を採番し、応答受け取り用の oneshot チャネルを pending に登録
+        //   2. JSON を組み立てて WebSocket に送信
+        //   3. read_loop が同じ id の応答を oneshot に流すのを、最大 CALL_TIMEOUT 待つ
+        // 呼び出しごとに独立したチャネルを使うため、複数の call() を並行実行しても応答が混ざらない。
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.demux.pending.lock().unwrap().insert(id, tx);
@@ -391,17 +435,22 @@ impl CdpConnection {
     }
 }
 
+// 【補足】プール内の 1 エントリー。generation が None なら通常の共有接続、
+// Some(n) なら既存プロファイルへのアクセス許可（grant）が所有する n 世代目の接続。
 #[derive(Clone)]
 struct PoolEntry {
     conn: Arc<CdpConnection>,
     generation: Option<u64>,
 }
 
+// 【補足】プロセス全体で共有する「アクセス許可が所有中のポート → 所有しているプール数」の表。
+// 複数の CdpPool が同じポートを claim し得るため参照カウントで管理する。
 fn claimed_ports() -> &'static StdMutex<HashMap<u16, usize>> {
     static CLAIMED: OnceLock<StdMutex<HashMap<u16, usize>>> = OnceLock::new();
     CLAIMED.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
+// 【補足】ws://host:port/... からポート番号を取り出す（IPv6 の [::1]:port 形式にも対応）。
 fn loopback_port(url: &str) -> Option<u16> {
     let rest = url.strip_prefix("ws://")?;
     let authority = rest.split('/').next()?;
@@ -495,6 +544,7 @@ impl CdpPool {
                 generation: Some(generation),
             },
         );
+        // 【補足】このプールとして初めて claim したポートのときだけ、グローバルの参照カウントを増やす。
         if self.claimed_loopback_ports.lock().unwrap().insert(port) {
             *claimed_ports().lock().unwrap().entry(port).or_default() += 1;
         }
@@ -585,6 +635,7 @@ impl CdpPool {
         self.conns.lock().await.remove(ws_url);
     }
 
+    // 【補足】このプールが持つポートの所有マーカーを外し、グローバルの参照カウントを減らす。
     pub fn release_claim_marker(&self, ws_url: &str) {
         if let Some(port) = loopback_port(ws_url) {
             if self.claimed_loopback_ports.lock().unwrap().remove(&port) {
@@ -593,6 +644,8 @@ impl CdpPool {
         }
     }
 
+    // 【補足】指定世代の接続をプールから外し、所有マーカーも解放する。セッション終了時の後始末用。
+    // drop(conns) でプールのロックを先に解放してからマーカー解放に進む。
     pub async fn release_existing(&self, ws_url: &str, generation: u64) {
         let mut conns = self.conns.lock().await;
         if conns
@@ -612,6 +665,8 @@ impl Default for CdpPool {
     }
 }
 
+// 【補足】プール破棄時、このプールが所有していたポートの参照カウントをまとめて減らす。
+// get_mut() は &mut self で排他が保証されるためロック不要でアクセスできる。
 impl Drop for CdpPool {
     fn drop(&mut self) {
         let claimed_loopback_ports = self.claimed_loopback_ports.get_mut().unwrap();
@@ -642,31 +697,45 @@ fn release_claimed_port(port: u16) {
 
 #[cfg(test)]
 mod tests {
+    // 【補足】MockCdpServer（browser/mock_cdp.rs）は CDP を模倣するローカル WebSocket サーバーで、
+    // 実ブラウザーなしに応答やイベント送出を再現できる。一部のテストは TcpListener で
+    // 生のサーバーを立て、応答順の入れ替えや無応答切断など異常系を再現している。
     use super::*;
     use crate::browser::mock_cdp::{MockCdpServer, MockEvent, MockReply};
     use serde_json::json;
     use std::sync::Arc as StdArc;
 
+    // 【補足】ループバック宛ての ws:// URL が受け入れられることを確認。
     #[test]
     fn loopback_urls_are_accepted() {
         for ok in [
             "ws://127.0.0.1:9222/devtools/browser/abc",
+            // 【補足】IPv4 ループバック
             "ws://localhost:9222/devtools/browser/abc",
+            // 【補足】localhost（名前解決はしない）
             "ws://[::1]:9222/devtools/browser/abc",
+            // 【補足】IPv6 ループバック（角括弧形式）
             "ws://127.0.0.1/devtools/browser/abc",
+            // 【補足】ポート省略
         ] {
             assert!(validate_loopback_ws_url(ok).is_ok(), "{ok}");
         }
     }
 
+    // 【補足】ループバック以外や ws 以外の URL を拒否することを確認（リモート接続を防ぐセキュリティ境界）。
     #[test]
     fn non_loopback_and_non_ws_urls_are_rejected() {
         for bad in [
             "wss://127.0.0.1:9222/devtools/browser/abc",
+            // 【補足】TLS（wss）は不可
             "http://127.0.0.1:9222/json",
+            // 【補足】WebSocket 以外のスキームは不可
             "ws://10.0.0.5:9222/devtools/browser/abc",
+            // 【補足】プライベート IP でもループバックでなければ不可
             "ws://example.com:9222/devtools/browser/abc",
+            // 【補足】リモートのホスト名は不可
             "ws://127.0.0.1.evil.test:9222/x",
+            // 【補足】ループバックを前方一致で装ったホスト名は不可
             "ws://[fe80::1]:9222/x",
             "",
         ] {
@@ -674,6 +743,7 @@ mod tests {
         }
     }
 
+    // 【補足】call() が自分の id に対応する応答の result を返すことを確認する基本テスト。
     #[tokio::test]
     async fn call_returns_the_id_matched_result() {
         let server = MockCdpServer::start(StdArc::new(|call| {
@@ -689,6 +759,7 @@ mod tests {
         assert_eq!(result["echoed"]["x"], 7);
     }
 
+    // 【補足】claim_existing() が再接続せず既存ソケットを引き継ぎ、以後は通常の get() や別世代からは使えず、解放後に通常利用へ戻ることを確認。
     #[tokio::test]
     async fn claimed_existing_profile_socket_is_generation_owned() {
         let server = MockCdpServer::start(StdArc::new(|_| MockReply::ok(json!({})))).await;
@@ -708,6 +779,7 @@ mod tests {
         );
     }
 
+    // 【補足】プールを破棄するとポートの所有マーカーが外れることを確認（Drop 実装の検証）。
     #[tokio::test]
     async fn dropping_a_pool_releases_its_claim_marker() {
         let server = MockCdpServer::start(StdArc::new(|_| MockReply::ok(json!({})))).await;
@@ -720,6 +792,7 @@ mod tests {
         assert!(!endpoint_port_is_grant_owned(&url));
     }
 
+    // 【補足】2 つのプールが同じポートを所有した場合、両方が破棄されるまでマーカーが残ること（参照カウント）を確認。
     #[tokio::test]
     async fn claim_marker_is_reference_counted_across_pools() {
         let server = MockCdpServer::start(StdArc::new(|_| MockReply::ok(json!({})))).await;
@@ -735,6 +808,7 @@ mod tests {
         assert!(!endpoint_port_is_grant_owned(&url));
     }
 
+    // 【補足】再接続のハンドシェイクが止まっていても、プールのロックを握ったままにならず、世代の解放が待たされないことを確認。
     #[tokio::test]
     async fn stalled_reconnect_does_not_block_generation_release() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -746,6 +820,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_secs(10)).await;
         });
         let url = format!("ws://127.0.0.1:{port}/devtools/browser/reconnect");
+        // 【補足】1 本目の接続を claim した後に強制的に閉じ、2 本目（再接続）は応答しない状態にする。
         let pool = CdpPool::new();
         let claimed = pool.claim_existing(&url, 1).await.unwrap();
         claimed.demux.close();
@@ -765,6 +840,7 @@ mod tests {
         server.abort();
     }
 
+    // 【補足】CDP のエラーコード（-32601: メソッドなし）とメソッド名がエラーメッセージに残ることを確認。
     #[tokio::test]
     async fn cdp_error_codes_are_preserved_in_the_message() {
         let server = MockCdpServer::start(StdArc::new(|_| {
@@ -781,6 +857,7 @@ mod tests {
         assert!(msg.contains("Target.setAutoAttach"), "{msg}");
     }
 
+    // 【補足】応答より先に届いたイベントが、call() から戻った時点で try_recv() により待たずに取り出せることを確認。
     #[tokio::test]
     async fn events_emitted_before_a_reply_are_drainable_after_the_call() {
         let server = MockCdpServer::start(StdArc::new(|call| {
@@ -818,6 +895,7 @@ mod tests {
         assert!(events.try_recv().is_err(), "no phantom events");
     }
 
+    // 【補足】ダイアログの開閉が記録・削除され、記録にメッセージ本文や URL（private）が含まれないことを確認。
     #[tokio::test]
     async fn javascript_dialog_journal_is_bounded_and_generation_checked() {
         let server = MockCdpServer::start(StdArc::new(|call| match call.method.as_str() {
@@ -828,6 +906,7 @@ mod tests {
                     "type": "prompt",
                     "message": "private dialog text",
                     "url": "https://private.example"
+                    // 【補足】本文・URL に "private" を含め、記録に漏れていないかを後で検査する。
                 }),
             }]),
             "Dialog.close" => MockReply::ok(json!({})).with_events(vec![MockEvent {
@@ -853,6 +932,7 @@ mod tests {
         assert!(conn.dialog_state("page-target").is_none());
     }
 
+    // 【補足】応答が送信順と逆に届いても、id によって正しい呼び出し元へ届くことを確認。
     #[tokio::test]
     async fn out_of_order_replies_route_to_the_right_callers() {
         // Raw server: read two requests, reply to the SECOND first.
@@ -876,6 +956,7 @@ mod tests {
         });
 
         let conn = CdpConnection::connect(&format!("ws://127.0.0.1:{port}/devtools/browser/x"))
+            // 【補足】上で起動した生サーバーへ接続する。
             .await
             .unwrap();
         let (a, b) = tokio::join!(
@@ -888,6 +969,7 @@ mod tests {
         assert_eq!(b["for_id"], 2, "second call gets the id-2 payload");
     }
 
+    // 【補足】応答前にソケットが閉じたら待機中の呼び出しが失敗し、接続が closed になり、以後の呼び出しも即失敗することを確認。
     #[tokio::test]
     async fn socket_close_fails_pending_calls_and_marks_the_connection() {
         // Raw server: accept, read one request, close without replying.
@@ -902,6 +984,7 @@ mod tests {
         });
 
         let conn = CdpConnection::connect(&format!("ws://127.0.0.1:{port}/devtools/browser/x"))
+            // 【補足】上で起動した生サーバーへ接続する。
             .await
             .unwrap();
         let err = conn
@@ -914,6 +997,7 @@ mod tests {
         assert!(err.to_string().contains("closed"), "{err}");
     }
 
+    // 【補足】閉じた接続はプールが自動で新しい接続に差し替えることを確認。
     #[tokio::test]
     async fn pool_replaces_closed_connections() {
         let server = MockCdpServer::start(StdArc::new(|_| MockReply::ok(json!({})))).await;

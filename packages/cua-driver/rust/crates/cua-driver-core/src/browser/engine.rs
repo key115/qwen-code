@@ -45,6 +45,20 @@
 //! フレームの識別情報を証明できなければ、その内容を
 //! スナップショットから除外し、推測で補わない。
 
+// 【補足】このファイルの役割: ブラウザー操作ツール群（tools.rs で登録）の中核ロジック `BrowserEngine`。
+// - 生成: 各 OS クレート（platform-macos/src/tools/mod.rs 等）が `BrowserEngine::new(platform)` で 1 つ作り、
+//   tools.rs の `register_browser_tools()` に渡す。ツールのハンドラーは engine の各メソッドを呼ぶ。
+// - 主な流れ（エージェントがブラウザーを操作するとき）:
+//   1) `bind_native(pid, window_id)` でネイティブウィンドウと CDP のタブを厳密に対応付け、ターゲット ID を発行
+//   2) `snapshot_tab` / `snapshot_tab_semantic` でページの DOM / アクセシビリティツリーを取得し、操作対象の参照（ref）を発行
+//   3) クリック・入力など変更操作の前に `revalidate_for_mutation` と `frame_session_for_mutation` で
+//      「まだ同じプロセス・同じウィンドウ・同じタブ・同じ文書か」を全て再確認する
+//   4) `lock_mutation` で同じタブへの同時操作を直列化してから CDP コマンドを送る
+// - 「推測しない（never guessed）」が設計の基本方針。確認できないものは拒否（BrowserRefusal）として返す。
+//   誤ったタブ・ウィンドウに入力してしまう事故（ユーザーの別作業を壊す等）を防ぐため。
+// - 用語: OOPIF = Out-Of-Process iframe（別プロセスで描画される iframe。CDP では別ターゲット・別セッションになる）、
+//   loader id = 文書の読み込みごとに変わる ID（ナビゲーションで別の文書になったことを検出できる）。
+
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -103,6 +117,15 @@ pub const MAX_REFS_PER_SNAPSHOT: usize = 300;
 /// 侵害されたエンドポイントからの応答を、利用者に届く前にこの範囲に制限する。
 const MAX_BROWSER_SCREENSHOT_BYTES: usize = 16 * 1024 * 1024;
 
+// 【補足】エンジン本体の状態。
+// - platform: OS 依存処理（platform.rs の BrowserPlatform 実装）
+// - store: 発行したターゲット・タブ・参照の記録（store.rs）
+// - pool: CDP WebSocket 接続のプール（cdp_ws.rs）。同じエンドポイントへの接続を共有する
+// - managed_browsers: ドライバーが自分で起動した分離ブラウザーの管理（prepare.rs）
+// - existing_profile_grants: 本人のプロファイルへの接続許可（grant.rs）
+// - approval_broker / protected_resource_ownership: 保護リソースへの同意取得と所有管理（crate::consent）
+// - mutation_gates / reconnect_gates: タブ単位の変更操作ロック、再接続の直列化
+// - session_end_hook: セッション終了時の後片付けフックの登録（drop 時に登録解除される）
 pub struct BrowserEngine {
     pub(crate) platform: Arc<dyn BrowserPlatform>,
     pub(crate) store: BrowserStore,
@@ -120,6 +143,8 @@ fn refuse(code: BrowserRefusalCode, msg: impl Into<String>) -> BrowserRefusal {
     BrowserRefusal::new(code, msg)
 }
 
+// 【補足】セッションの権限マニフェスト（どのオリジンの操作を許すかの宣言）に照らして、
+// 現在のトップレベル URL を操作してよいか判定する。マニフェストが無ければ安全側で拒否する。
 fn authorize_live_browser_origin(
     manifest: Option<&crate::session_manifest::SessionManifest>,
     live_url: &str,
@@ -135,6 +160,9 @@ fn authorize_live_browser_origin(
         .map_err(|error| refuse(BrowserRefusalCode::BrowserOriginOutsideScope, error))
 }
 
+// 【補足】保護された同意（protected consent）の範囲キーとして使う「オリジン文字列」を作る。
+// 例: `https://example.com/a?b` → `https://example.com`。about:blank はそのまま。
+// file: / data: のようにオリジンが "null" になるものは `file:sha256:<URL のハッシュ>` の形にする（下の英語コメント参照）。
 fn protected_live_origin_scope(raw: &str) -> Result<String, BrowserRefusal> {
     if raw.trim() == "about:blank" {
         return Ok("about:blank".to_owned());
@@ -164,6 +192,7 @@ fn protected_live_origin_scope(raw: &str) -> Result<String, BrowserRefusal> {
     Ok(format!("{}:sha256:{digest}", parsed.scheme()))
 }
 
+// 【補足】通信・プロトコル上の失敗を「経路が使えない（BrowserRouteUnavailable）」拒否に変換するヘルパー。
 fn route_err(context: &str, err: impl std::fmt::Display) -> BrowserRefusal {
     refuse(
         BrowserRefusalCode::BrowserRouteUnavailable,
@@ -171,6 +200,8 @@ fn route_err(context: &str, err: impl std::fmt::Display) -> BrowserRefusal {
     )
 }
 
+// 【補足】CDP で操作できないブラウザー（Firefox = Gecko、Safari = WebKit 等）に対する拒否結果を作る。
+// detail に必要なプロトコルや制約の種類を機械可読な形で入れ、エージェントが理由を判断できるようにする。
 pub(super) fn unsupported_engine_refusal(
     classification: &BrowserClassification,
     operation: &'static str,
@@ -229,6 +260,11 @@ pub(crate) struct ValidatedTab {
     pub cdp_session: String,
 }
 
+// 【補足】ページ内（ビューポート）の座標を画面座標に変換する。エージェントのカーソル表示
+// （visualize_browser_action）用で、入力の送信には使わない。
+// 計算: 画面 X = ウィンドウ左端 + (ウィンドウ幅 − ビューポート幅)/2 + viewport_x、
+//       画面 Y = ウィンドウ上端 + (ウィンドウ高 − ビューポート高) + viewport_y（上部のタブ・アドレスバー分をずらす）。
+// 座標が範囲外・非有限・計算が不自然な場合は None（表示しない）を返す。
 fn viewport_point_to_screen(
     native: Rect,
     metrics: &Value,
@@ -288,6 +324,9 @@ fn is_method_unsupported(error: &anyhow::Error) -> bool {
     error.to_string().contains("(-32601)")
 }
 
+// 【補足】以下 3 つは DOM.getDocument の失敗を分類する関数。巨大・深すぎる DOM でシリアライズに失敗した場合や
+// タイムアウトした場合は、取得する深さ（depth）を浅くして再試行する「フォールバック」の対象になる
+// （semantic_document() で使用）。それ以外のエラーは本物の失敗として扱う。
 fn is_semantic_document_size_error(error: &anyhow::Error) -> bool {
     let message = error.to_string().to_ascii_lowercase();
     [
@@ -312,12 +351,17 @@ fn is_semantic_document_timeout_error(error: &anyhow::Error) -> bool {
     message.contains("cdp dom.getdocument timed out after")
 }
 
+// 【補足】DOM 取得のフォールバック用の深さの候補（大きい順に試す）。タイムアウト時はより浅い候補から始める。
+// HYDRATION 系は、浅く取得して子が欠けたノードを後から追加取得（hydrate）する際の深さと回数上限。
+// SCAN_NODES は欠けたノードを探す走査の上限ノード数（巨大ページで走査が終わらないのを防ぐ）。
 const SEMANTIC_DOM_FALLBACK_DEPTHS: &[i64] = &[256, 128, 64, 32, 16, 8, 4, 2, 1];
 const SEMANTIC_DOM_TIMEOUT_FALLBACK_DEPTHS: &[i64] = &[8, 4, 2, 1];
 const SEMANTIC_DOM_HYDRATION_DEPTH: i64 = 8;
 const MAX_SEMANTIC_DOM_HYDRATION_CALLS: usize = 64;
 const MAX_SEMANTIC_DOM_SCAN_NODES: usize = 50_000;
 
+// 【補足】scan_dom_coverage の走査結果。truncated = 子が省略されたノードの backendNodeId 一覧、
+// visited_nodes = 訪問ノード数、budget_exhausted = 上限に達して走査を打ち切ったか。
 #[derive(Default)]
 struct DomCoverageScan {
     truncated: Vec<i64>,
@@ -325,6 +369,8 @@ struct DomCoverageScan {
     budget_exhausted: bool,
 }
 
+// 【補足】DOM.getDocument の JSON を再帰的に走査し、`childNodeCount`（本来の子の数）より `children`
+// （実際に含まれる子）が少ないノード＝深さ制限で切り詰められたノードを集める。後で追加取得する対象になる。
 fn scan_dom_coverage(value: &Value, scan: &mut DomCoverageScan) {
     if scan.budget_exhausted {
         return;
@@ -366,6 +412,8 @@ fn scan_dom_coverage(value: &Value, scan: &mut DomCoverageScan) {
     }
 }
 
+// 【補足】JSON ツリー内で backendNodeId が一致するノードを、追加取得した完全なノードで置き換える。
+// 置き換えに成功したら true。`any` は最初に true になった時点で走査を止める。
 fn replace_dom_node(value: &mut Value, backend_node_id: i64, replacement: &Value) -> bool {
     match value {
         Value::Array(values) => values
@@ -397,11 +445,15 @@ pub(crate) struct SnapshotOutcome {
     pub oopif: OopifStatus,
 }
 
+// 【補足】セマンティック（アクセシビリティ寄り）スナップショットで一覧に出す参照。external は `p<snapshot>:<index>` 形式の外部向け ref。
 pub(crate) struct SemanticListedRef {
     pub external: String,
     pub node: SemanticNode,
 }
 
+// 【補足】snapshot_tab_semantic() の結果。outline はページ構造のテキスト表現、refs は操作可能な要素、
+// content_refs は本文などの内容要素、complete=false のときは continuation（続きを取得するためのトークン）が付く。
+// omissions は予算や可視性などで省略したノード数の内訳。
 pub(crate) struct SemanticSnapshotOutcome {
     pub snapshot_id: u64,
     pub url: String,
@@ -418,6 +470,8 @@ pub(crate) struct SemanticSnapshotOutcome {
     pub oopif: OopifStatus,
 }
 
+// 【補足】タブのスクリーンショット結果。画像ピクセルと CSS 座標の比率（pixel_to_css_scale_*）を持たせ、
+// エージェントが画像上の位置を CSS 座標に換算できるようにする。
 pub(crate) struct BrowserTabScreenshot {
     pub data_base64: String,
     pub width: u32,
@@ -436,6 +490,8 @@ struct BrowserScreenshotViewport {
     height: f64,
 }
 
+// 【補足】Page.getLayoutMetrics の結果から可視ビューポート（スクロール位置と大きさ）を取り出し、検証する。
+// 値の欠落・非有限値・負のオフセット・0 以下のサイズは不正な応答として拒否する。
 fn browser_screenshot_viewport(
     metrics: &Value,
 ) -> Result<BrowserScreenshotViewport, BrowserRefusal> {
@@ -553,6 +609,7 @@ impl LocalFrameTree {
         self.frames.get(&identity.frame_id) == Some(&identity.loader_id)
     }
 
+    // 【補足】全フレームの識別情報を返す。`sort_by_key(... != main)` で false（＝メインフレーム）が先頭に来る。
     fn identities(&self) -> Vec<FrameIdentity> {
         let mut identities = self
             .frames
@@ -575,6 +632,8 @@ impl LocalFrameTree {
 /// ないフレームは除外し、その参照も除外するか拒否し、推測は
 /// 行わない。ルートの形式が壊れていれば解析全体を失敗にする。
 fn parse_frame_tree(v: &Value) -> Option<LocalFrameTree> {
+    // 【補足】関数内関数。frameTree を再帰的にたどって frame id → loader id を登録する。
+    // 子の解析失敗は `let _ =` で無視（その子だけ除外）し、ルートの失敗だけを全体の失敗にする。
     fn walk(node: &Value, frames: &mut HashMap<String, String>) -> Option<String> {
         let frame = node.get("frame")?;
         let id = frame.get("id").and_then(Value::as_str)?.to_owned();
@@ -676,6 +735,12 @@ impl BrowserEngine {
         )
     }
 
+    // 【補足】全コンストラクターが最終的に呼ぶ本体。
+    // 1) 各ストア・プールを初期化して Arc に包む
+    // 2) セッション終了フックを登録する。フックは `Weak`（弱参照）でエンジンを持つので、エンジンが破棄されていれば何もしない
+    //    （Arc の循環参照によるメモリリークを避けるため）
+    // 3) フック内容: そのセッションのターゲット・参照を消し、起動した分離ブラウザーを片付け、既存プロファイル許可を破棄して
+    //    CDP 接続を解放し、保護された同意を取り消す。非同期の解放処理は tokio ランタイムがあれば別タスクで実行する
     pub fn new_with_runtime_services(
         platform: Arc<dyn BrowserPlatform>,
         approval_broker: Arc<crate::consent::ApprovalBroker>,
@@ -725,6 +790,8 @@ impl BrowserEngine {
     // ── Endpoint / CDP plumbing ─────────────────────────────────────────
     // エンドポイントと CDP 接続の内部処理。
 
+    // 【補足】既存プロファイルの許可を取得する。期限切れなら CDP 接続と同意を片付けたうえで
+    // 「同意が必要（BrowserConsentRequired）」として拒否し、エージェントに再承認を促す。
     pub(crate) async fn existing_profile_grant(
         &self,
         session: &str,
@@ -753,6 +820,7 @@ impl BrowserEngine {
         }
     }
 
+    // 【補足】許可を明示的に取り消し、関連する CDP 接続と保護された同意も解放する。
     pub(crate) async fn revoke_existing_profile_grant(
         &self,
         session: &str,
@@ -773,6 +841,7 @@ impl BrowserEngine {
         }
     }
 
+    // 【補足】プールから CDP 接続を取得する（無ければ新規接続）。失敗したら 1 回だけ作り直す。
     pub(crate) async fn connect(&self, ws_url: &str) -> Result<Arc<CdpConnection>, BrowserRefusal> {
         match self.pool.get(ws_url).await {
             Ok(conn) => Ok(conn),
@@ -790,6 +859,19 @@ impl BrowserEngine {
         }
     }
 
+    // 【補足】本人の既存プロファイルへの CDP 接続を取得する。切断されていれば上限付きで再接続する。
+    // 手順:
+    //   1) 有効な許可を取得（無ければ同意が必要として拒否）。プールに現在の世代の接続があればそれを返す
+    //   2) reconnect_gates で「再接続の代表（leader）」になる。同時に来た他の呼び出しは待たされ、
+    //      ロック取得後に再確認して、代表が作った接続をそのまま使う（ブラウザーへの重複接続を防ぐ）
+    //   3) 最大 32 秒・残り再接続回数の範囲でループ:
+    //      a) 許可した時と同じ Chromium プロセスか（分類・フィンガープリント）を再確認。違えば許可を取り消して拒否
+    //      b) エンドポイントを再検証し、所有 pid と WebSocket URL が許可時と一致するか確認
+    //      c) 世代を進め（bump_generation）、古い世代で発行したターゲットを無効化してから再接続
+    //      d) 500ms 以内に繋がらなければ、ブラウザーが「接続を許可しますか」プロンプトを出している可能性があるので
+    //         handle_existing_profile_consent() で処理してから再接続の完了を待つ
+    //   4) 回数・時間を使い切ったら許可を取り消し、再接続上限（BrowserReconnectExhausted）で拒否する
+    // `tokio::select!` は複数の非同期処理のうち先に完了した方の分岐を実行する（Java の CompletableFuture.anyOf に近い）。
     async fn connect_existing_profile(
         &self,
         session: &str,
@@ -967,6 +1049,9 @@ impl BrowserEngine {
         })))
     }
 
+    // 【補足】ターゲット記録に対応する CDP 接続を返す。generation == 0 はドライバー管理のエンドポイント
+    // （許可不要）で、それ以外は既存プロファイル接続。再接続で世代が変わっていたら、古いターゲットは
+    // 別接続のものとして BrowserBindingStale で拒否し、get_browser_state の再実行を促す。
     async fn connection_for_record(
         &self,
         session: &str,
@@ -1026,6 +1111,11 @@ impl BrowserEngine {
     /// endpoint discovery: Chrome's per-instance remote-debugging toggle can
     /// expose a PID-owned listener whose exact WebSocket path is available
     /// only through the browser's default-profile DevToolsActivePort file.
+    ///
+    /// 明示的に承認された既存プロファイルが公開するエンドポイントを再検証する。この経路は、
+    /// ドライバーが管理するエンドポイントの検出とは意図的に分けている。Chrome のインスタンス単位の
+    /// リモートデバッグ切り替えでは、PID が所有するリスナーの正確な WebSocket パスが、ブラウザーの
+    /// 既定プロファイルにある DevToolsActivePort ファイルからしか得られない場合があるためである。
     async fn existing_profile_endpoint(
         &self,
         pid: i64,
@@ -1072,6 +1162,9 @@ impl BrowserEngine {
                 )
             })?;
 
+        // 【補足】page 型のターゲット（通常のタブ）だけを対象にし、DevTools 自身の画面（devtools://）は除外する。
+        // 各タブについて Browser.getWindowForTarget / getWindowBounds で所属ウィンドウの位置・サイズを取得し、
+        // binding.rs の correlate() がネイティブウィンドウの境界と突き合わせる材料にする。
         let mut out = Vec::new();
         for info in infos {
             if info.get("type").and_then(Value::as_str) != Some("page") {
@@ -1190,6 +1283,8 @@ impl BrowserEngine {
         cdp_target_id: &str,
     ) -> Result<String, BrowserRefusal> {
         let attached = conn
+            // 【補足】flatten: true は「フラットモード」。1 本の WebSocket 上で sessionId 付きメッセージとして
+            // 子セッションを多重化する方式（タブごとに別接続を張らずに済む）。
             .call(
                 None,
                 "Target.attachToTarget",
@@ -1229,6 +1324,16 @@ impl BrowserEngine {
         pid: i64,
         window_id: u64,
     ) -> Result<(String, TargetRecord), BrowserRefusal> {
+        // 【補足】bind_native の流れ（get_browser_state ツールから呼ばれる）:
+        //   1) pid がブラウザーか・CDP 対応か（Firefox/Safari は不可）を分類
+        //   2) ネイティブウィンドウ情報とプロセスのフィンガープリントを取得
+        //   3) 既存プロファイル許可があればその接続先を、無ければドライバー管理のエンドポイントを使って CDP 接続
+        //   4) 全タブの位置・サイズを取得し、ネイティブウィンドウと突き合わせ（correlate）
+        //      - Exact: 境界が一意に一致 → 変更操作可
+        //      - Heuristic: タイトルだけで一致 → 「そのプロセスのウィンドウが 1 つだけ」と証明できれば Exact に昇格、
+        //        できなければ読み取り専用
+        //      - Ambiguous / None: 拒否（推測しない）
+        //   5) 同じ CDP ウィンドウ内のタブをすべて TabRecord として登録し、ターゲット ID を発行して store に保存
         let class = self.platform.classify_browser(pid).await?;
         if !class.is_browser {
             return Err(refuse(
@@ -1251,6 +1356,7 @@ impl BrowserEngine {
         } else {
             self.owned_endpoint(pid).await?
         };
+        // 【補足】許可を出した時点のプロセス・エンドポイント・ウィンドウと 1 つでも違えば、許可の前提が崩れたので拒否する。
         if let Some(grant) = &grant {
             if !grant.fingerprint.matches(&fingerprint)
                 || grant.endpoint_ws_url != endpoint.ws_url
@@ -1369,6 +1475,7 @@ impl BrowserEngine {
         Ok((target_id, record))
     }
 
+    // 【補足】プラットフォームからネイティブウィンドウ情報を取得し、その所有 pid が要求した pid と一致することを確認する。
     pub(crate) async fn native_window_checked(
         &self,
         pid: i64,
@@ -1403,6 +1510,9 @@ impl BrowserEngine {
         target_id: &str,
         tab_id: Option<&str>,
     ) -> Result<ValidatedTab, BrowserRefusal> {
+        // 【補足】revalidate_for_mutation はクリック・入力・ナビゲーション等のツール（tools.rs / pointer.rs など）が
+        // 変更操作の直前に必ず呼ぶ。以下の番号付きの確認をすべて通過した場合だけ ValidatedTab を返す。
+        // 事前チェック: Exact なバインディングか、tab_id が指定されているか、接続世代が一致しているか。
         let record = self.store.get_target(session, target_id)?;
 
         if record.quality != BindingQuality::Exact {
@@ -1546,6 +1656,8 @@ impl BrowserEngine {
             ));
         }
 
+        // 【補足】5. タブにアタッチして CDP セッションを得る。権限マニフェスト付きのセッション（委譲された作業など）なら、
+        // 現在のトップレベル URL がマニフェストの許可オリジン内であることも確認する。
         let cdp_session = self.attach(&conn, &tab.cdp_target_id).await?;
         let dispatch_context = crate::tool::current_dispatch_authorization_context();
         if dispatch_context
@@ -1580,6 +1692,7 @@ impl BrowserEngine {
         })
     }
 
+    // 【補足】Page.getFrameTree でメインフレームの現在の URL を取得する（リダイレクト後の実際の URL を確認するため）。
     async fn live_top_level_url(
         &self,
         conn: &CdpConnection,
@@ -1604,6 +1717,8 @@ impl BrowserEngine {
             })
     }
 
+    // 【補足】保護された操作（同意が必要な操作）の前に、タブを再検証し、その時点のオリジンを
+    // 同意の範囲キー（protected_live_origin_scope）として返す。
     pub(crate) async fn attest_protected_tab(
         &self,
         session: &str,
@@ -1684,6 +1799,7 @@ impl BrowserEngine {
             // アクティブタブの表示可否は更新するが、ポインターの位置を推測してはならない。
             None
         };
+        // 【補足】表示処理の失敗はツール結果に影響させない（戻り値なし）。カーソル表示は見た目だけの補助機能のため。
         let (screen_x, screen_y) = screen_point
             .map(|(x, y)| (Some(x), Some(y)))
             .unwrap_or((None, None));
@@ -1711,6 +1827,8 @@ impl BrowserEngine {
         target_id: &str,
         tab_id: &str,
     ) -> Result<tokio::sync::OwnedMutexGuard<()>, BrowserRefusal> {
+        // 【補足】戻り値のガードを呼び出し側が保持している間、同じ実タブへの他の変更操作は待たされる（mutation.rs 参照）。
+        // キーにセッション ID を使わないのは、別セッションが同じタブを指していても衝突を防ぐため。
         let record = self.store.get_target(session, target_id)?;
         let tab = record.tabs.get(tab_id).ok_or_else(|| {
             refuse(
@@ -1778,6 +1896,8 @@ impl BrowserEngine {
         // 応答前のイベントが呼び出しから戻る時点で確実にキューに
         // 入っているよう、コマンドを発行する前に購読する。
         let mut events = conn.subscribe();
+        // 【補足】setAutoAttach の応答（ack）より前に attachedToTarget イベントが届くという Chromium の挙動に依存している。
+        // そのため応答を待った後に `try_recv`（待たずに取り出す）で溜まったイベントだけを読めば、スリープなしで全件揃う。
         match conn
             .call(
                 Some(tab_session),
@@ -1837,6 +1957,13 @@ impl BrowserEngine {
         validated: &ValidatedTab,
         frame: &FrameRef,
     ) -> Result<String, BrowserRefusal> {
+        // 【補足】参照（ref）の種類で分岐する:
+        //   - メインフレーム / 同一プロセス iframe（oopif_target_id が None）: タブのセッションでフレームツリーを取り直し、
+        //     スナップショット時の frame id + loader id がまだ存在するか確認する
+        //   - OOPIF: タブ配下の子ターゲットを列挙し直し、同じターゲットがまだ付いているか、その子セッションの
+        //     フレームツリーで識別情報が一致するかを確認する
+        // 一致しなければ（ページ遷移などで文書が変わった）、そのタブのスナップショットを無効化して BrowserRefStale を返す。
+        // `stale` / `tree_err` はクロージャ（ラムダ式）で、エラー生成処理を共通化している。
         let conn = &validated.conn;
         let stale = |message: &str| {
             self.store
@@ -1942,6 +2069,9 @@ impl BrowserEngine {
         target_id: &str,
         tab_id: &str,
     ) -> Result<BrowserTabScreenshot, BrowserRefusal> {
+        // 【補足】読み取り操作なので revalidate_for_mutation は使わず、記録済みのタブにアタッチして撮影する。
+        // 手順: 可視ビューポートの位置・大きさを取得 → その範囲を clip 指定して PNG 撮影 →
+        //       base64 のサイズ上限、デコード後サイズ上限、PNG ヘッダーの幅・高さを検証して返す。
         let record = self.store.get_target(session, target_id)?;
         let tab = record.tabs.get(tab_id).cloned().ok_or_else(|| {
             refuse(
@@ -1985,6 +2115,7 @@ impl BrowserEngine {
                 )
             })?
             .to_owned();
+        // 【補足】base64 は元データの約 4/3 倍になるため、デコード前に 2 倍を目安とした粗いチェックで巨大な応答を早めに弾く。
         if data_base64.len() > MAX_BROWSER_SCREENSHOT_BYTES.saturating_mul(2) {
             return Err(route_err(
                 "Page.captureScreenshot returned oversized data",
@@ -2043,6 +2174,13 @@ impl BrowserEngine {
         target_id: &str,
         tab_id: &str,
     ) -> Result<SnapshotOutcome, BrowserRefusal> {
+        // 【補足】snapshot_tab の流れ（get_browser_state の DOM 参照モードから使われる【推測】）:
+        //   1) DOM.getDocument（depth=-1 で全階層、pierce=true でシャドウ DOM と iframe の中身も含む）を取得
+        //   2) フレームツリーを取得し、各要素がどのフレーム（文書）に属するかの識別情報を付ける
+        //   3) collect_interactive で操作可能な要素（ボタン・リンク・入力欄など）を集め RefEntry にする
+        //   4) OOPIF は子セッションごとに同じ処理を行い、終わったら自動アタッチを止めて子セッションを切り離す
+        //   5) 上限 MAX_REFS_PER_SNAPSHOT 件で打ち切り、スナップショット ID を発行して store に保存
+        //      （同じタブの古いスナップショットは破棄）
         let record = self.store.get_target(session, target_id)?;
         let tab = record.tabs.get(tab_id).cloned().ok_or_else(|| {
             refuse(
@@ -2085,6 +2223,8 @@ impl BrowserEngine {
             .map(str::to_owned);
         collect_interactive(&root, root_frame_id.as_deref(), true, &mut collected);
 
+        // 【補足】(メインフレーム内か, フレームツリーがあるか) の組でパターンマッチし、各要素の FrameRef を決める。
+        // タプルに対する match は Java の switch より表現力が高く、全組み合わせの網羅をコンパイラーが検査する。
         let mut entries: Vec<RefEntry> = Vec::new();
         for c in collected {
             let frame = match (c.in_root_frame, &local_tree) {
@@ -2229,6 +2369,8 @@ impl BrowserEngine {
             );
         }
 
+        // 【補足】参照の外部表現は `p<snapshot_id>:<index>`（format_ref）。refs はインデックス → エントリの表として保存し、
+        // 後で操作ツールが ref 文字列からノード（backendNodeId）とフレームを引けるようにする。
         let snapshot_id = self.store.mint_snapshot_id();
         let mut refs = HashMap::new();
         let mut listed = Vec::new();
@@ -2268,6 +2410,12 @@ impl BrowserEngine {
         })
     }
 
+    // 【補足】1 つの CDP セッション（タブ本体または OOPIF の子）について、セマンティックな文書モデルを組み立てる。
+    // 1) DOMSnapshot.captureSnapshot（計算済みスタイル・描画順・矩形）と Page.getLayoutMetrics を並行取得
+    //    （`tokio::try_join!` は複数の非同期処理を同時に待ち、どれかが失敗したら即エラーにする）
+    // 2) DOM・レイアウト・ビューポートの索引を作る（semantic.rs）
+    // 3) フレームごとに Accessibility.getFullAXTree（アクセシビリティツリー）を取得し、索引と合成して SemanticDocument にまとめる
+    //    フレームツリーが無い場合はメインフレームだけを「未証明」として扱う
     async fn collect_semantic_session(
         &self,
         conn: &Arc<CdpConnection>,
@@ -2349,6 +2497,9 @@ impl BrowserEngine {
         Ok(result)
     }
 
+    // 【補足】DOM 全体を取得する。戻り値の bool は「完全に一度で取れたか」。
+    // 巨大・深すぎる DOM やタイムアウトで失敗した場合は、深さを段階的に浅くして再試行し、
+    // 取れたら hydrate_semantic_document で欠けた部分を追加取得する（その場合 bool は false）。
     async fn semantic_document(
         &self,
         conn: &Arc<CdpConnection>,
@@ -2402,6 +2553,10 @@ impl BrowserEngine {
         }
     }
 
+    // 【補足】浅い深さで取得した DOM の「子が欠けたノード」を DOM.describeNode で 1 つずつ追加取得し、JSON に埋め戻す。
+    // 制限: 全体で 2 秒、最大 MAX_SEMANTIC_DOM_HYDRATION_CALLS 回、同じノードは 1 回だけ（attempted で管理）。
+    // 制限に達したら途中までの結果を返す（完全でないことは呼び出し側の document_complete=false で伝わる）。
+    // `attempted.insert(x)` は新規追加なら true を返すので、`find` と組み合わせて「未試行の最初のノード」を選べる。
     async fn hydrate_semantic_document(
         &self,
         conn: &Arc<CdpConnection>,
@@ -2472,6 +2627,9 @@ impl BrowserEngine {
         oopif: OopifStatus,
         start_index: u32,
     ) -> (SemanticSnapshotOutcome, HashMap<u32, RefEntry>) {
+        // 【補足】ページ（予算内で選ばれたノード）を参照に変換する。操作（actions）を持つノードは refs、
+        // 持たない本文などは content_refs に分ける。続きがあれば `bc-<UUID>` 形式の継続トークンを発行する。
+        // start_index は継続取得時に既存の参照番号と重ならないようにするための開始番号。
         let mut stored_refs = HashMap::new();
         let mut refs = Vec::new();
         let mut content_refs = Vec::new();
@@ -2513,6 +2671,14 @@ impl BrowserEngine {
         )
     }
 
+    // 【補足】セマンティックスナップショット（アクセシビリティツリーを主体にしたページの要約）を取得する。
+    // 2 つのモードがある:
+    //   A) continuation 指定: 前回の結果の続き（次のページ分）を返す。保存済みの SemanticDocument を再利用し、
+    //      ページ遷移していないか（メインフレームの識別情報）だけを再確認する。scope_ref / query との併用は不可
+    //   B) 新規取得: DOM・レイアウト・アクセシビリティツリーを集めて SemanticDocument を作り（OOPIF の子も合成）、
+    //      scope_ref（部分木）・query（検索語）・既定（ビューポート）のいずれかの範囲で最初のページを返す
+    // どちらも結果の参照は store のスナップショットに保存され、後の操作ツールが ref で要素を指定できる。
+    // 【注意】下のエラーメッセージ文字列には元のソースのまま `\n+` が含まれている（行継続 `\` の書き損じと思われる【推測】）。
     pub(crate) async fn snapshot_tab_semantic(
         &self,
         session: &str,
@@ -2660,6 +2826,8 @@ impl BrowserEngine {
             .await?;
         semantic.complete &= document_complete;
 
+        // 【補足】OOPIF の子ごとに同じ収集を行う。子の識別情報や文書が取れない場合は、全体を失敗させずに
+        // unprovable_frame_count を増やして complete=false にする（取れた部分だけで結果を返す）。
         let oopif = if local_tree.is_some() {
             match self.attached_iframe_children(&conn, &cdp_session).await {
                 Ok(children) => {
@@ -2868,6 +3036,11 @@ fn collect_interactive(
     in_root_frame: bool,
     out: &mut Vec<CollectedNode>,
 ) {
+    // 【補足】nodeType 1 = 要素ノード（ELEMENT_NODE）。9 = 文書、11 = 文書フラグメント（シャドウルート）。
+    // CDP の attributes は ["name1","value1","name2","value2",...] という平坦な配列なので、
+    // `chunks_exact(2)` で 2 個ずつ組にして属性名を探す。
+    // 操作可能と判定する条件: タグ名が INTERACTIVE_TAGS に含まれる、または INTERACTIVE_ATTRS の属性を持つ。
+    // ラベルは LABEL_ATTRS の属性を `key=value` 形式で空白区切りに連結したもの（例: `aria-label=Submit`）。
     let node_type = node.get("nodeType").and_then(Value::as_i64).unwrap_or(0);
     if node_type == 1 {
         let name = node
@@ -2941,6 +3114,8 @@ fn collect_interactive(
 mod tests {
     use super::*;
 
+    // 【補足】ウィンドウ (100,50, 1000x800)、ビューポート 980x700 のとき、横の余白 (1000-980)/2=10、
+    // 上の余白 800-700=100 なので、ページ内 (240,120) → 画面 (100+10+240, 50+100+120) = (350,270) になることを確認する。
     #[test]
     fn viewport_point_maps_below_browser_chrome_in_live_native_bounds() {
         let point = viewport_point_to_screen(
@@ -2957,6 +3132,8 @@ mod tests {
         assert_eq!(point, Some((350.0, 270.0)));
     }
 
+    // 【補足】ビューポートがウィンドウより大きい（余白が負＝計算の前提が崩れている）場合と、
+    // 点がビューポートの外にある場合に None（カーソルを表示しない）となることを確認する。
     #[test]
     fn viewport_point_refuses_untrustworthy_or_out_of_view_geometry() {
         let native = Rect::new(0.0, 0.0, 800.0, 600.0);
@@ -2980,6 +3157,9 @@ mod tests {
         );
     }
 
+    // 【補足】DOM.getDocument の応答を模したテスト用データ。含まれるもの:
+    // 通常のボタン(10)、open シャドウルート内のボタン(20)、user-agent シャドウルートを持つ input(21, 内部の 22 は除外対象)、
+    // 操作不可の span(24)、同一プロセス iframe 内のボタン(30)、contentDocument の無い OOPIF プレースホルダー(14)。
     fn fixture_doc() -> Value {
         json!({
             "nodeType": 9,
@@ -3064,6 +3244,9 @@ mod tests {
         })
     }
 
+    // 【補足】collect_interactive の合成規則を検証する: open シャドウ DOM と同一プロセス iframe は含め、
+    // span・user-agent シャドウの中身・OOPIF プレースホルダーは含めないこと。また、シャドウ DOM 内の要素は
+    // ホストのフレーム（F_MAIN）に、iframe 内の要素は子フレーム（F_IFRAME）に属すると記録されること。
     #[test]
     fn collector_composes_shadow_dom_and_same_process_iframes() {
         let doc = fixture_doc();
@@ -3090,6 +3273,8 @@ mod tests {
         assert_eq!(inner.frame_id.as_deref(), Some("F_IFRAME"));
     }
 
+    // 【補足】フレームツリー解析の検証: frame id と loader id の組が一致するときだけ proves が true になること、
+    // loader id が欠けた子フレームは除外されること、ルートが不正なら解析全体が None になること。
     #[test]
     fn parse_frame_tree_maps_frames_and_omits_malformed_children() {
         let tree = parse_frame_tree(&json!({
@@ -3127,6 +3312,9 @@ mod tests {
         assert!(parse_frame_tree(&json!({})).is_none());
     }
 
+    // 【補足】一時ディレクトリに権限マニフェスト（YAML）を書き出して読み込み、許可オリジン内の URL は通り、
+    // リダイレクト先が範囲外（attacker.example）なら BrowserOriginOutsideScope で拒否されること、
+    // マニフェストが無い場合も拒否されることを確認する。YAML 対応機能が有効なビルドでだけ実行される。
     #[cfg(feature = "yaml")]
     #[test]
     fn live_browser_origin_decision_refuses_redirect_outside_manifest_scope() {
@@ -3149,11 +3337,12 @@ allow:
         .unwrap();
         let manifest = crate::session_manifest::load_manifest(&path).unwrap();
 
-        authorize_live_browser_origin(Some(&manifest), "https://app.example.com/work").unwrap();
+        authorize_live_browser_origin(Some(&manifest), "https://app.example.com/work").unwrap(); // 範囲内なので成功
         let refusal =
-            authorize_live_browser_origin(Some(&manifest), "https://attacker.example/redirected")
+            authorize_live_browser_origin(Some(&manifest), "https://attacker.example/redirected") // 範囲外なので拒否
                 .unwrap_err();
         assert_eq!(refusal.code, BrowserRefusalCode::BrowserOriginOutsideScope);
+        // 【補足】マニフェストが無い場合は拒否される。
         assert!(authorize_live_browser_origin(None, "https://app.example.com").is_err());
     }
 }

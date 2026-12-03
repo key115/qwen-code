@@ -332,7 +332,7 @@ describeE2E('qwen-live M1 — end-to-end voice call', () => {
   it('removes the discovery file on SIGTERM', async () => {
     const discoveryFile = liveDiscoveryPath(stack.discoveryDir);
     expect(existsSync(discoveryFile)).toBe(true);
-    await stack.live.dispose(); // SIGTERM → graceful stop （SIGTERM → 正常停止）
+    await stack.live.dispose(); // SIGTERM → graceful stop （SIGTERM を送って正常に停止させる）
     expect(existsSync(discoveryFile)).toBe(false);
   });
 });

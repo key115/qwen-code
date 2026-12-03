@@ -11,6 +11,14 @@ import {
   QODER_PROVIDER_ID,
 } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: 会話履歴の圧縮（/compact。コンテキストウィンドウが溢れないよう、古い会話を
+// LLM に要約させて短くする処理）が失敗したときに、ユーザーへ見せるエラー文を組み立てる。
+// 主な呼び出し元: ui/commands/compressCommand.ts、ui/hooks/useCompressionProgress.ts、
+// ui/components/messages/CompressionMessage.tsx、thread-manager/thread-session/turn/compactWireFrames.ts。
+
+// 【補足】圧縮失敗の表示に必要な情報。failureReason は分類済みの失敗理由（'quota_exhausted' 等）、
+// providerStatus は HTTP ステータス、providerSource は失敗したモデルプロバイダーの ID、
+// displayErrorCode/errorFallbackMessage はプロバイダー固有のエラーコード表示用。
 export interface CompressionFailureDisplayInfo {
   failureReason?: string;
   providerStatus?: number;
@@ -22,6 +30,8 @@ export interface CompressionFailureDisplayInfo {
 export const COMPACT_NOOP_TEXT =
   'Nothing to compress yet. /compact needs at least one model response in the current conversation.';
 
+// 【補足】圧縮処理の戻りステータスからエラー文を作る（SDK 応答や -p 非対話モード用）。
+// 「モデル呼び出しの失敗」以外のステータスは、数値をそのまま含めた汎用文にする。
 export function getCompactErrorText(
   compressionStatus: number,
   failure: CompressionFailureDisplayInfo = {},
@@ -37,6 +47,7 @@ export function getCompactErrorText(
   return `Compaction returned no result (status=${compressionStatus}).`;
 }
 
+// 【補足】失敗理由ごとの既定メッセージ（クレジット枯渇・混雑・認証・レート制限・その他）。
 function getFailureReasonText(failureReason: string | undefined): string {
   switch (failureReason) {
     case 'quota_exhausted':
@@ -52,6 +63,10 @@ function getFailureReasonText(failureReason: string | undefined): string {
   }
 }
 
+// 【補足】TUI 表示用の失敗文。プロバイダーによって文面を変える:
+// - Qoder 以外のプロバイダー: 認証（403 はアクセス拒否、それ以外は資格情報の不備）とクォータ枯渇は
+//   「プロバイダー側の設定を確認して」という汎用的な文面にする（/usage は Qoder アカウント用のため案内しない）。
+// - Qoder プロバイダー: エラーコード付きの整形メッセージ（formatCompressionFailureText）を返す。
 export function getCompressionModelRequestFailureText(
   failure: CompressionFailureDisplayInfo,
 ): string {
@@ -73,6 +88,8 @@ export function getCompressionModelRequestFailureText(
   );
 }
 
+// 【補足】プロバイダー固有のエラーコードがあれば、core の formatApiErrorDisplayMessage() で
+// 「コード + メッセージ」形式に整形する。無ければ既定の文面をそのまま返す。
 function formatCompressionFailureText(
   failure: CompressionFailureDisplayInfo,
   fallbackText: string,

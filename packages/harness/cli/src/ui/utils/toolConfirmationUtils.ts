@@ -13,6 +13,14 @@ import {
 } from '@qwen-code/core';
 import { ToolCallStatus } from '../types.js';
 
+// 【補足】このファイルの役割: ツール実行の承認ダイアログ（「このツールを実行してよいか」を
+// ユーザーに聞く画面）まわりの小さな判定関数を集めたもの。
+// 主な呼び出し元: ui/components/PendingToolConfirmationQueue.tsx、
+// ui/permissions/PermissionQueue.tsx、ui/components/messages/ToolConfirmationMessage.tsx、
+// ui/components/messages/ToolShared.tsx。
+// AskUser（ユーザーへの質問）や ExitPlanMode（計画モード終了）は通常の「許可/拒否」とは
+// 異なる専用 UI を持つため、ここで特別扱いを判定する。
+
 /** Completed display statuses for which AskUser results should be fully shown. */
 // AskUser の結果をすべて表示する、完了済みの表示ステータス。
 const COMPLETED_STATUSES: ReadonlySet<string> = new Set([
@@ -38,6 +46,8 @@ export function isOwnUITool(type: string): boolean {
 export function getConfirmationTitle(
   details: SerializableConfirmationDetails | undefined,
 ): string {
+  // 【補足】details?.type は「details が undefined なら undefined」となるオプショナルチェーン。
+  // どれにも当たらない通常のツール（シェル実行やファイル編集など）は 'Permission Required'。
   if (details?.type === ASK_USER_TOOL_NAME) return 'Answer Questions';
   if (details?.type === EXIT_PLAN_MODE_TOOL_NAME)
     return 'Ready to start implementation?';

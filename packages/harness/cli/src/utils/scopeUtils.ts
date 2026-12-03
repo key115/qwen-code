@@ -9,6 +9,11 @@ import type { AgentSource } from '@qwen-code/core';
 import { ConfigSource } from '@qwen-code/core';
 import { SettingScope, type LoadableSettingScope } from '../config/settings.js';
 
+// 【補足】このファイルの役割: エージェント・スキル・フックの「どこから読み込まれたか（取得元）」から、
+// 有効/無効などの変更をどの設定ファイル（スコープ）に保存すべきかを決める小さなヘルパー。
+// 主な呼び出し元: ui/components/AgentBrowser.tsx、SkillBrowser.tsx、SkillDetailView.tsx、HookDetailView.tsx。
+// 例: プロジェクトの .qwen/ 配下にあるスキルを無効化したら、プロジェクト設定に書く（他のプロジェクトに影響させない）。
+
 /**
  * Determines the appropriate setting scope based on an agent or skill source.
  *

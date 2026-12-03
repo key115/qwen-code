@@ -12,7 +12,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-/** Session ownership and bounded wire envelope for private MCP controls. */
+/** Session ownership and bounded wire envelope for private MCP controls. （非公開の MCP 制御における Session 所有権の確認と、限定された通信エンベロープ。） */
+// 【補足】このファイルの役割: Runtime 上の MCP（Model Context Protocol: 外部ツール/リソースサーバーとの接続規格）
+// クライアントを管理サーバーから操作する制御メッセージの検証。kind は
+// mcp-configure（設定）/ mcp-discover（ツール・リソースの発見）/ mcp-invoke（リソース読み取り・プロンプト取得）/
+// mcp-status / mcp-cancel / mcp-release（後始末系＝復旧系）。
+// 重要な制約: mcp-invoke で MCP の「ツール呼び出し」はできない。ツール呼び出しは権限確認などを伴う通常の
+// ツール実行経路（ProviderRuntimeProtocol）を通す必要があるため、ここでは resource_read / prompt_get だけを許す。
+// 呼び出し元: runtime-broker の RuntimeBrokerService。
 public final class ManagedMcpProtocol {
     public static final String PATH = "/internal/managed-runtime/v3/mcp";
     public static final String DEFINITIONS_PATH = PATH + "/definitions";
@@ -26,6 +33,10 @@ public final class ManagedMcpProtocol {
     private ManagedMcpProtocol() {
     }
 
+    // 【補足】DEFINITIONS_PATH の応答（Runtime が把握している MCP サーバー定義の一覧）を検証して返す。
+    // 各サーバーは serverId・serverRevision（1〜2^53-1）・definitionDigest（SHA-256 16 進）・transport
+    // （stdio / streamable-http / sse）を持ち、(serverId, revision) の組が重複してはならない。
+    // 重複検出のキーに "\0" を挟むのは、ID と版数の連結が別の組と同じ文字列にならないようにするため。
     public static List<Map<String, Object>> definitions(byte[] bytes) {
         Map<String, Object> envelope = ManagedContextProtocol.parse(bytes);
         if (!envelope.keySet().equals(Set.of("protocolVersion", "servers"))
@@ -80,6 +91,9 @@ public final class ManagedMcpProtocol {
         }
     }
 
+    // 【補足】応答の検証。ManagedHookProtocol.response() と同じ構造で、mcp-status / mcp-cancel では
+    // targetOperationId、それ以外では自身の operationId と応答の operationId が一致する必要がある。
+    // response / catalog は settled のときだけ許可、error は {code} のみ。
     public static Map<String, Object> response(byte[] bytes, RuntimeSession session, Map<String, Object> request) {
         Map<String, Object> envelope = ManagedContextProtocol.parse(bytes);
         Object expectedId = Set.of("mcp-status", "mcp-cancel").contains(request.get("kind"))

@@ -13,11 +13,24 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
+// 【補足】このファイルの役割: exitOrKill.ts の exitOrKill()（process.exit() が終了リスナー内の例外等で
+// 失敗したときの最終手段。cleanup.ts から呼ばれる）を、本物の別プロセス・ワーカースレッドで検証する結合テスト。
+// 重要な仕様:
+//   - Worker スレッド上で CLI が動く場合（デスクトップアプリ等に組み込まれたとき）、ホストと PID を共有するので
+//     SIGKILL を使わず、process.exit() の再試行 → signal-exit のフック解除 → 再度 exit で終了する
+//     （ホストのプロセスまで巻き添えで殺さない）。
+//   - メインスレッドでは診断ログを書いてから自分に SIGKILL を送る。
+//   - 失敗内容は JSON 1 行ずつログに書き、機密情報は伏せ字にし、長さを制限する。
+// テスト内の `...` で囲まれたコードは子プロセス/ワーカーで実行する JavaScript の文字列であり、
+// その中の // も文字列の一部（コメントではない）なので注意。
+
 describe('exitOrKill runtime isolation', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'worker-exit-'));
   const runtime = path.join(dir, 'exit.cjs');
 
   beforeAll(() => {
+    // 【補足】esbuild で exitOrKill.ts と依存（伏せ字処理 redactSecrets、signal-exit の onExit）を
+    // 1 つの CommonJS ファイル（exit.cjs）にまとめる。子プロセスから require() で直接読み込めるようにするため。
     buildSync({
       stdin: {
         contents: `
@@ -37,6 +50,11 @@ describe('exitOrKill runtime isolation', () => {
   });
   afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
+  // 【補足】ホスト用スクリプト（host.cjs）を書き出して別プロセスで起動し、その中で Worker スレッドを作って
+  // setup（終了リスナーの登録など）→ exitOrKill(7, ...) を実行させるヘルパー。
+  // 検証すること: ホストプロセスは生き残り（'host survived:7' を出力して終了コード 0）、
+  // Worker は終了コード 7 で終わる。CLI_TEST_ELECTRON_PATH があれば Electron 上でも同じことを確認する。
+  // readLog=true なら、exitOrKill が書いた JSON Lines 形式のログを読んで返す。
   function runWorker(setup: string, log: string, readLog = true) {
     const worker = `
       const { exitOrKill, onExit } = require(${JSON.stringify(runtime)});
@@ -76,6 +94,8 @@ describe('exitOrKill runtime isolation', () => {
     // Worker errors and stderr are captured separately above and fail stdout.
     // Electron のネイティブの補助プロセスは起動や終了時にメッセージを出すことがある。
     // Worker のエラーと標準エラー出力は上で別途記録する。標準出力は検証失敗として扱う。
+    // 【補足】上の訳の補足: Worker のエラーや標準エラー出力は console.log で標準出力に転記しているので、
+    // 発生すれば標準出力の一致検証（'host survived:7'）が失敗して検出できる、という意味。
     if (!electron) expect(result.stderr).toBe('');
     if (!readLog) return [];
     return readFileSync(log, 'utf8')
@@ -85,6 +105,8 @@ describe('exitOrKill runtime isolation', () => {
   }
 
   it('exits after ordinary and signal-exit callbacks both throw and records both failures', () => {
+    // 【補足】通常の 'exit' リスナーと signal-exit のコールバックの両方が例外を投げても終了でき、
+    // 1 回目（ordinaryCleanup）と 2 回目（signalCleanup。フック解除して再試行）の失敗が両方記録される。
     const records = runWorker(
       `
       onExit(function signalCleanup() { throw new Error('second failure'); });
@@ -102,6 +124,8 @@ describe('exitOrKill runtime isolation', () => {
   });
 
   it('retains base diagnostics and readable fields when error getters throw', () => {
+    // 【補足】例外オブジェクトの name / code / stack のゲッター自体が例外を投げる悪意ある/壊れたエラーでも、
+    // ログ記録処理が失敗せず、読めなかった項目名（unreadableErrorFields）と読めた項目を記録することを確認。
     const records = runWorker(
       `
       onExit(() => {
@@ -140,6 +164,10 @@ describe('exitOrKill runtime isolation', () => {
   });
 
   it('redacts and bounds error fields while preserving callsites after a long message', () => {
+    // 【補足】メッセージ・name・code・スタックに含まれる password= / Bearer / token= などの機密情報が
+    // ログに残らず（REDACTED に置換）、スタックは 2000 文字以内に切り詰めつつ、長いメッセージの後ろにある
+    // 呼び出し元（secretCleanup / injected）の情報は残ることを確認する。
+    // String.raw`...` はエスケープ（\n 等）を解釈しない生のテンプレート文字列。
     const records = runWorker(
       String.raw`
       process.on('exit', function secretCleanup() {
@@ -169,6 +197,9 @@ describe('exitOrKill runtime isolation', () => {
   });
 
   it('keeps the main-thread kill fallback and writes diagnostics before it', () => {
+    // 【補足】メインスレッドで process.exit が EIO（端末が閉じた等）で失敗した場合、診断ログを書いてから
+    // 自分自身に SIGKILL を送ることを確認する。子プロセス内で process.kill を差し替えて、実際には殺さずに
+    // 呼ばれたことだけを出力させている（Windows でも検証できるように）。
     const log = path.join(dir, 'main-exit.log');
     const result = spawnSync(
       process.execPath,
@@ -204,6 +235,9 @@ describe('exitOrKill runtime isolation', () => {
     });
   });
 
+  // 【補足】終了リスナーが例外を投げてもホストは生き残り終了コード 7 が保たれることを、
+  // ログ書き込みが成功する場合と失敗する場合（ログのパスにディレクトリを指定）の両方で確認する。
+  // ログが書けなくても終了処理自体は完了しなければならない。
   it.each([false, true])(
     'preserves the host and exit code after an exit callback throws (log failure: %s)',
     (logFails) => {

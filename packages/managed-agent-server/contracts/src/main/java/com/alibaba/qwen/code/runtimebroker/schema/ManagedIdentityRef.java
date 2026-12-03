@@ -7,13 +7,22 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
-/** Reversible ASCII encoding for a bounded identity tuple. */
+/** Reversible ASCII encoding for a bounded identity tuple. （長さ上限付きの識別子タプルを、元に戻せる（可逆な）ASCII 文字列に符号化する。） */
+// 【補足】このファイルの役割: 複数の ID（例: テナント ID、Session ID、リソース ID）を 1 つの DB キーに
+// まとめるための符号化方式。ハッシュと違って decode() で元の値に戻せ、人間にも読める。
+// 形式: "v1|<要素数>|<要素1>|<要素2>|..."。各要素は "<UTF-8 バイト長>:<パーセントエンコード済み値>"、null は "-"。
+// 具体例: encode(100, "t1", null, "あ") → "v1|3|2:t1|-|3:%E3%81%82"
+// 英数字と . _ ~ : - 以外のバイトは %XX（大文字 16 進）にするので、区切り文字 '|' が値に混ざることはない。
+// 主な呼び出し元: ManagedIdentityRefs の各 xxxRef() メソッド。
 public final class ManagedIdentityRef {
     private static final char[] HEX = "0123456789ABCDEF".toCharArray();
 
     private ManagedIdentityRef() {
     }
 
+    // 【補足】components を上記形式に符号化し、ASCII バイト列で返す。結果が maximumBytes を超えたら例外
+    // （fail-closed: 黙って切り詰めると別の ID と衝突し得るため）。
+    // `String... components` は Java の可変長引数。
     public static byte[] encode(int maximumBytes, String... components) {
         if (maximumBytes <= 0 || components == null || components.length == 0) {
             throw new IllegalArgumentException(
@@ -50,6 +59,11 @@ public final class ManagedIdentityRef {
         return result;
     }
 
+    // 【補足】encode() の逆変換。手順:
+    // 1. "|" で分割し、ヘッダー "v1" と要素数を確認する。
+    // 2. 各要素の宣言長とデコード後のバイト長が一致するか、正しい UTF-8 かを確認する。
+    // 3. 最後に再エンコードして元のバイト列と完全一致するか確認する（正規形チェック）。
+    //    これにより、"%41" と "A" のような同じ値の別表記を拒否し、1 つの ID に 1 つの表現だけを許す。
     public static List<String> decode(byte[] bytes) {
         if (bytes == null) {
             throw new IllegalArgumentException("identity reference is required");
@@ -126,6 +140,7 @@ public final class ManagedIdentityRef {
         return decoded.toByteArray();
     }
 
+    // 【補足】エスケープの 16 進数字は大文字のみ許可（%e3 は不可、%E3 は可）。正規形を一意にするため。
     private static int hex(char value) {
         int digit = Character.digit(value, 16);
         if (digit < 0 || (value >= 'a' && value <= 'f')) {

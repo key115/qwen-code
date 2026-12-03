@@ -11,6 +11,10 @@
  */
 // 概要：ヘッドレスセッションで SDK の目標制御要求を扱う共通処理
 // （`set_goal` / `get_goal` / `clear_goal`）。
+// 【補足】「ゴール（goal）」は、エージェントに長めの目標を与えて、達成するまで複数ターン自律的に
+// 作業を続けさせる機能。core の GoalManager が状態を持ち、ここではその状態を SDK とやり取りする
+// 通信形式（wire 形式: snake_case のキー、文字列の状態値）に変換する。
+// 主な呼び出し元: thread-manager/thread-session/handlers/goalHandlers.ts（toGoalStatus など）。
 
 import { randomUUID } from 'node:crypto';
 import {
@@ -59,6 +63,8 @@ const GOAL_STATUS_TO_WIRE: Record<GoalStatus, SDKGoalStatus> = {
 // 検査する。set_goal ハンドラーでは `isSdkGoalStatus` で
 // 検証後にこれを使い、呼び出し箇所でのキャストを不要にする。
 export function toGoalStatus(status: SDKGoalStatus): GoalStatus {
+  // 【補足】default 節の `const exhaustive: never = status` は網羅性チェックの定番テクニック。
+  // SDKGoalStatus に新しい値が追加されて case を書き忘れると、ここで型エラーになる。
   switch (status) {
     case 'active':
       return GoalStatus.Active;
@@ -91,6 +97,7 @@ export function buildGoalSnapshot(goal: Goal): SDKGoalSnapshot {
     created_at: goal.createdAt,
     updated_at: goal.updatedAt,
   };
+  // 【補足】任意項目は値があるときだけキーを付ける（JSON に "max_turns": undefined を出さないため）。
   if (goal.maxTurns !== undefined) snapshot.max_turns = goal.maxTurns;
   if (goal.creditsBudget !== undefined)
     snapshot.credits_budget = goal.creditsBudget;
@@ -106,6 +113,10 @@ export function buildGoalSnapshot(goal: Goal): SDKGoalSnapshot {
 // SDK の stream-json セッションに目標のライフサイクルイベントを渡すブリッジを設定する。
 // NDJSON ストリームに goal_updated / goal_cleared
 // システムメッセージを書き、後片付け用の購読解除関数を返す。
+// 【補足】core のイベントバス coreEvents の GoalUpdated/GoalCleared を購読し、そのたびに SDK へ
+// system メッセージを 1 行 JSON（NDJSON）で書き出す。戻り値の関数を呼ぶとリスナーを外せる
+// （セッション終了時に呼ばないとリスナーが残り続けメモリリークになる）。
+// 【推測】現時点ではこのファイル以外からの呼び出しが見当たらない（grep で確認）。
 export function installGoalEventBridge(deps: {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   writeNdjson: (msg: any) => void;

@@ -1,5 +1,11 @@
 import type { ScenarioConfig } from '../scenario-runner.js';
 
+// 【補足】このファイルの役割: Markdown 描画（mermaid 図、表、インライン/ディスプレイ数式、
+// タスクリスト、エスケープされた $）の確認用サンプルを LLM に出力させて撮影するシナリオ。
+// 流れ: 1) プロンプト送信しストリーミング撮影 → 2) key '\x1bm'（Alt+M = Meta+M）で
+//   描画モード切替（packages/cli/src/config/keyBindings.ts の TOGGLE_RENDER_MODE）→ 生の Markdown 表示を撮影
+//   → 3) /copy mermaid 1 と /copy latex 1 で図・数式のソースをコピーするコマンドを確認。
+// テンプレートリテラル内の \\\\ は、送信時に \\ になる（LaTeX のバックスラッシュをプロンプトに含めるため）。
 const markdownPrompt = `Output a compact Markdown rendering verification sample with exactly:
 
 1. A mermaid flowchart fenced code block with a branch and a loop.

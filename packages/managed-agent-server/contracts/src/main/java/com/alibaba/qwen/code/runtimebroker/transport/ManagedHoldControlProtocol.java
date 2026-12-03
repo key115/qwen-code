@@ -16,6 +16,16 @@ import java.util.Set;
  * Only the family label, its kinds, and its response error code differ —
  * those stay per-family parameters, and the kinds derive from {@link
  * ManagedHoldFamily} instead of being re-typed here (#13930 R1-21).
+ *
+ * 日本語
+ * 保持（hold）系ファミリーが保守用制御で共有する通信エンベロープ。具体的には、Session 所有権の前提条件、
+ * 通信応答が持つべき限定されたビュー、そして終了（exited）した側が証明すべき証拠（終了コード等）を定める。
+ * ファミリーごとに異なるのはファミリー名、その kind 群、応答エラーコードだけで、それらはファミリーごとの引数として渡す。
+ * kind 群はここで書き直さず {@link ManagedHoldFamily} から導出する（#13930 R1-21）。
+ *
+ * 【補足】このファイルの役割: バックグラウンド Shell / Monitor / Web ターミナルという「長時間動き続けるプロセス」
+ * に対する状態確認・停止操作の共通検証ロジック。ManagedShellProtocol / ManagedMonitorProtocol /
+ * ManagedTerminalProtocol がそれぞれ自分用のインスタンスを static に持って委譲している（継承ではなく委譲で共通化）。
  */
 public final class ManagedHoldControlProtocol {
     private static final Set<String> VIEW_FIELDS = Set.of("operationId",
@@ -41,10 +51,13 @@ public final class ManagedHoldControlProtocol {
                 && kinds.contains(kind);
     }
 
+    // 【補足】hold 系の操作（status / stop）はすべて既存プロセスの追跡・後始末なので、復旧系として扱う。
     public boolean isRecovery(Map<String, Object> operation) {
         return isOperation(operation);
     }
 
+    // 【補足】操作の sessionKey（テナント/Workspace/Session）が確保中の Session と一致し、
+    // operationId と対象の targetOperationId が空でない 512 文字以下の文字列であることを確認する。
     public void validateSession(RuntimeSession session,
             Map<String, Object> operation) {
         if (!BrokerValues.isWellFormedJson(operation)) {
@@ -65,6 +78,11 @@ public final class ManagedHoldControlProtocol {
         }
     }
 
+    // 【補足】Runtime の応答を検証し、operation ビューを返す。state ごとのルール:
+    // - running: unitName（プロセスの実行単位名）が必須、evidence は不可
+    // - exited: evidence（exitCode か exitSignal の少なくとも一方）が必須
+    // - unknown: unitName も evidence も不可
+    // operationId が要求の targetOperationId と一致しなければ、別プロセスの応答とみなして 502。
     public Map<String, Object> response(byte[] bytes, RuntimeSession session,
             Map<String, Object> request) {
         Map<String, Object> envelope = ManagedContextProtocol.parse(bytes);

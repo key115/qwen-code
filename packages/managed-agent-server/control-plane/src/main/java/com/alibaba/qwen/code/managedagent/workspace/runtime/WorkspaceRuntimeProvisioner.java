@@ -17,6 +17,15 @@ import com.alibaba.qwen.code.runtimebroker.WorkspaceExecutionProfile;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 
+// 【補足】このファイルの役割: ワーカー（ツールを実行するプロセス）を起動・停止する RuntimeProvisioner を包む
+// デコレーター（Decorator パターン: 同じインターフェースを実装し、大半の処理は delegate へそのまま委譲する）。
+// Workspace（管理されたストレージ）を使うセッション向けに、次の安全確認を追加する:
+// - createRequest: 要求に Workspace のストレージ ID を書き込む
+// - provision / ensureResource: 起動直前に、セッションと Workspace・ストレージの対応が今も有効か確認（requireReady）
+// - stopDrained: ストレージをまだ使っている実行が残っていれば停止を拒否
+// - recoverResources: 失われたワーカーのストレージ保持を解放
+// 生成元: server の config/runtime/EmbeddedRuntimeBroker.java（Workspace Runtime がある構成のみ）。
+// 対になる通信側のデコレーターは同じパッケージの WorkspaceRuntimeTransport。
 public final class WorkspaceRuntimeProvisioner implements RuntimeProvisioner {
     private final RuntimeProvisioner delegate;
     private final WorkspaceRuntimeResolver resolver;
@@ -41,6 +50,9 @@ public final class WorkspaceRuntimeProvisioner implements RuntimeProvisioner {
         return createRequest(scope, isolationKey, isolationKey);
     }
 
+    // 【補足】ワーカー起動要求を作る。capabilityDigest（ワーカーの機能の指紋）が Workspace 実行用でなければ
+    // 通常のプロビジョナーにそのまま任せる。Workspace 実行用なら、セッションから解決し直したスコープが
+    // 渡された scope と一致することを確認し（ずれていれば使用不可）、要求にストレージ ID を付けて返す。
     @Override
     public RuntimeProvisionRequest createRequest(RuntimeScope scope, String isolationKey, String harnessSessionId) {
         if (!WorkspaceExecutionProfile.admitsCapabilityDigest(scope.getCapabilityDigest())) {
@@ -95,6 +107,10 @@ public final class WorkspaceRuntimeProvisioner implements RuntimeProvisioner {
         return delegate.ensureResource(request, seed, knownHandle);
     }
 
+    // 【補足】ワーカー起動直前の確認。管理されたコンテキストでない、または検証付き回復が無効なら何もしない。
+    // - isolationKey（所有セッション ID）がある: セッションを解決し直し、記録済みのスコープ・ストレージ ID と一致するか
+    // - 無い（Workspace 単位で共有するワーカー）: Workspace とストレージのマウント対応が最新か
+    // 不一致なら起動しない（古い情報で別のストレージをマウントしてしまうのを防ぐ）。
     private void requireReady(RuntimeProvisionRequest request) {
         if (!request.isManagedContext() || !executionStore.verifiedRecoveryEnabled()) {
             return;
@@ -135,6 +151,12 @@ public final class WorkspaceRuntimeProvisioner implements RuntimeProvisioner {
         return delegate.supportsDrainedStop(binding);
     }
 
+    // 【補足】ドレイン（新規受付停止）済みのワーカーを止める前に、ストレージの利用者が残っていないかを確認する。
+    // 要求の種類で確認方法が変わる（三項演算子の入れ子）:
+    // - 外部 Workspace: バインディングリポジトリがあり、canStopExternalDrained が true であること
+    // - 管理されたコンテキスト: canStopDrained が true であること（未確定のツール実行が無い等）
+    // - それ以外: hasHolder（ストレージ利用者）がいないこと
+    // 条件を満たさなければ 409 workspace_close_execution_unsettled で停止しない。
     @Override
     public CompletionStage<RuntimeDrainReceipt> stopDrained(RuntimeBindingRecord binding) {
         boolean external = WorkspaceExecutionProfile
@@ -153,6 +175,8 @@ public final class WorkspaceRuntimeProvisioner implements RuntimeProvisioner {
         return delegate.supportsStartupRecovery(handle);
     }
 
+    // 【補足】管理されたコンテキストのワーカーが失われた場合は、プロセスの後始末ではなく
+    // ストレージの保持を解放するだけで完了とする（releaseLost）。それ以外は通常のプロビジョナーに任せる。
     @Override
     public CompletionStage<Void> recoverResources(RuntimeBindingRecord binding) {
         if (!binding.getRequest().isManagedContext()) {

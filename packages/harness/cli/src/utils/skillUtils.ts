@@ -24,6 +24,12 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 import { randomUUID } from 'node:crypto';
 
+// 【補足】このファイルの役割: スキル（SKILL.md で定義されるエージェント拡張）のインストール・リンク・アンインストールと、
+// 有効化/無効化結果のメッセージ生成を行う共通ロジック。
+// 主な呼び出し元: commands/skills/install.ts・link.ts・uninstall.ts・enable.ts・disable.ts（`qwen skills ...` サブコマンド）、
+// ui/commands/skillsCommand.tsx（TUI の /skills コマンド）。
+// 外部から取得したファイルを扱うため、パストラバーサルや危険なシンボリックリンクを防ぐ検査が多く入っている。
+
 /** Canonical display labels for each skill source, shared across CLI and UI. */
 // CLI と UI が共有する、スキルの取得元ごとの標準表示名。
 export const SKILL_SOURCE_LABELS: Record<SkillSource, string> = {
@@ -97,6 +103,7 @@ export function renderSkillActionFeedback(
 // リモートのスキル ZIP のダウンロード上限（100 MB）。
 const MAX_REMOTE_SKILL_ZIP_BYTES = 100 * 1024 * 1024;
 
+// 【補足】インストール元の種類（文字列リテラルのユニオン型。Java の enum に近い使い方）。
 type SourceKind = 'remote-zip' | 'git' | 'local-archive' | 'local-dir';
 
 /**
@@ -150,6 +157,14 @@ export async function installSkill(
     targetDir: string,
   ) => Promise<boolean> = () => Promise.resolve(true),
 ): Promise<Array<{ name: string; location: string }>> {
+  // 【補足】全体の流れ:
+  //   1. 取得元の種類に応じて一時ディレクトリへダウンロード/クローン/展開する（ローカルディレクトリはそのまま使う）
+  //   2. subpath を解決し、一時ディレクトリの外を指していないか検査する
+  //   3. スキルを探索し、各スキルがルート内に収まり危険な symlink がないか検査する
+  //   4. requestConsent でユーザーの同意を得る
+  //   5. スキルごとに一時名へコピー → 既存を退避 → rename で入れ替え（原子的な置き換え）
+  //   6. finally で一時ディレクトリを必ず削除する
+  // scope が 'workspace' ならプロジェクトのスキルディレクトリ、'user' ならユーザー共通のディレクトリへ入れる。
   let sourcePath = source;
   let tempDirToClean: string | undefined = undefined;
 
@@ -157,6 +172,7 @@ export async function installSkill(
 
   try {
     if (kind === 'remote-zip') {
+      // 【補足】改ざん防止のため、ZIP の直接ダウンロードは HTTPS のみ許可する。
       if (source.startsWith('http://')) {
         throw new Error('Remote skill install requires an HTTPS URL.');
       }
@@ -174,6 +190,7 @@ export async function installSkill(
       );
 
       onLog(`Extracting skill from ${source}...`);
+      // 【補足】symlinkPolicy 'allow-contained': 展開先の内側を指すシンボリックリンクだけを許可する（外部ファイル参照を防ぐ）。
       await extractArchiveSafely(zipPath, extractDir, {
         symlinkPolicy: 'allow-contained',
       });
@@ -216,6 +233,7 @@ export async function installSkill(
 
     // Prevent directory traversal out of the temp root (e.g. via subpath).
     // サブパスなどを通じて一時ディレクトリの外側を参照するのを防ぐ。
+    // 【補足】文字列上のパスと、symlink を解決した実パス（realpath）の両方で検査し、リンク経由の脱出も防ぐ。
     if (tempDirToClean) {
       assertInside(tempDirToClean, sourcePath);
       assertInside(
@@ -249,6 +267,7 @@ export async function installSkill(
       await assertContainedSymlinks(skillDir);
     }
 
+    // 【補足】インストール先: 'workspace' は現在のプロジェクト配下、'user' はホームディレクトリ配下のスキルディレクトリ。
     const workspaceDir = process.cwd();
     const storage = new Storage(workspaceDir);
     const targetDir =
@@ -280,6 +299,7 @@ export async function installSkill(
       );
       let backupPath: string | undefined;
       try {
+        // 【補足】ルート外を指す symlink はコピー時にスキップされる。1 つでもあれば安全でないとしてインストールを拒否する。
         const copyResult = await copyContainedTree(skillDir, stagingPath);
         if (copyResult.skippedSymlinks > 0) {
           throw new Error(
@@ -314,6 +334,7 @@ export async function installSkill(
           throw err;
         }
       } finally {
+        // 【補足】成功時は stagingPath は rename 済みで存在しないため、force: true により rm は何もしない。
         await fs.rm(stagingPath, { recursive: true, force: true });
         if (backupPath) {
           await fs.rm(backupPath, { recursive: true, force: true });
@@ -344,6 +365,8 @@ export async function linkSkill(
     targetDir: string,
   ) => Promise<boolean> = () => Promise.resolve(true),
 ): Promise<Array<{ name: string; location: string }>> {
+  // 【補足】installSkill() と異なりコピーせず、インストール先にシンボリックリンクを作る（開発中のスキルを即時反映させる用途）。
+  // そのためリンク元の外側への依存も許容され、ルート内検査は行わない。
   const sourcePath = path.resolve(source);
 
   onLog(`Searching for skills in ${sourcePath}...`);

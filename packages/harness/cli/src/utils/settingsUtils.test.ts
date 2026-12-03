@@ -41,6 +41,12 @@ import {
 } from '../config/settingsSchema.js';
 import { normalizePermissionModeValue } from '../config/permissionMode.js';
 
+// 【補足】このファイルの役割: settingsUtils.ts の単体テスト。settingsUtils.ts は設定スキーマ（settingsSchema.ts）を
+// 「ui.accessibility.enableLoadingPhrases」のようなドット区切りキーの平坦な一覧に変換し、カテゴリ分け・既定値・
+// 再起動要否・設定ダイアログへの表示可否・表示用文字列（getDisplayValue）を提供する。主な利用者は
+// ui/components/SettingsDialog.tsx（/settings で開く設定画面）。
+// 【補足】本物のスキーマは項目が多く変わりやすいので、getSettingsSchema() だけをモックにし、
+// beforeEach で小さなテスト用スキーマを返すようにしている（他のエクスポートは importOriginal で本物を使う）。
 vi.mock('../config/settingsSchema.js', async (importOriginal) => {
   const original =
     await importOriginal<typeof import('../config/settingsSchema.js')>();
@@ -50,11 +56,17 @@ vi.mock('../config/settingsSchema.js', async (importOriginal) => {
   };
 });
 
+// 【補足】任意のオブジェクトを Settings 型として扱うためのヘルパー（型のキャストのみで、検証はしない）。
 function makeMockSettings(settings: unknown): Settings {
   return settings as Settings;
 }
 
 describe('SettingsUtils', () => {
+  // 【補足】テスト用の最小スキーマ。トップレベル（test, mcpServers）と入れ子（ui.accessibility.enableLoadingPhrases,
+  // tools.shell.pager, advanced.autoConfigureMemory）、ダイアログ表示あり/なし、再起動要否ありなしを混ぜて、
+  // 各ユーティリティの分岐を網羅できるようにしている。
+  // `as const satisfies SettingsSchema` は「値をリテラル型のまま保持しつつ、SettingsSchema の形に合っているかを
+  // コンパイル時に検査する」TypeScript の書き方（Java にはない、型注釈で値の型を広げないための工夫）。
   beforeEach(() => {
     const SETTINGS_SCHEMA = {
       mcpServers: {
@@ -179,12 +191,15 @@ describe('SettingsUtils', () => {
       SETTINGS_SCHEMA as unknown as SettingsSchemaType,
     );
   });
+  // 【補足】settingsUtils.ts は平坦化したスキーマをキャッシュしているため、テストごとにクリアして
+  // 次のテストのモックスキーマが確実に反映されるようにする（TEST_ONLY はテスト専用に公開された関数群）。
   afterEach(() => {
     TEST_ONLY.clearFlattenedSchema();
     vi.clearAllMocks();
     vi.resetAllMocks();
   });
 
+  // 【補足】スキーマを読むだけの関数群（カテゴリ分け、定義取得、再起動要否、既定値、型別抽出、ダイアログ表示可否）を検証する。
   describe('Schema Utilities', () => {
     describe('getSettingsByCategory', () => {
       it('should group settings by category', () => {
@@ -250,6 +265,7 @@ describe('SettingsUtils', () => {
       });
     });
 
+    // 【補足】getEffectiveValue: 設定に値があればその値、なければスキーマの既定値を返す。
     describe('getEffectiveValue', () => {
       it('should return value from settings when set', () => {
         const settings = makeMockSettings({ ui: { requiresRestart: true } });
@@ -262,7 +278,7 @@ describe('SettingsUtils', () => {
         const settings = makeMockSettings({});
 
         const value = getEffectiveValue('ui.requiresRestart', settings);
-        expect(value).toBe(false); // default value （既定値）
+        expect(value).toBe(false); // default value （既定値になる）
       });
 
       it('should handle nested settings correctly', () => {
@@ -340,6 +356,7 @@ describe('SettingsUtils', () => {
       });
     });
 
+    // 【補足】showInDialog の指定どおりに判定し、スキーマにないキーは true（表示する）を既定とする。
     describe('shouldShowInDialog', () => {
       it('should return true for settings marked to show in dialog', () => {
         expect(shouldShowInDialog('ui.requiresRestart')).toBe(true);
@@ -356,6 +373,8 @@ describe('SettingsUtils', () => {
       });
     });
 
+    // 【補足】以下の getDialog* 系は、設定画面に並べる項目の抽出。showInDialog: true の項目だけが対象で、
+    // 親オブジェクトが非表示でも子が表示指定なら含まれる（例: advanced.autoConfigureMemory）。
     describe('getDialogSettingsByCategory', () => {
       it('should only return settings marked for dialog display', async () => {
         const categories = getDialogSettingsByCategory();
@@ -402,8 +421,8 @@ describe('SettingsUtils', () => {
         const keys = booleanSettings.map((s) => s.key);
         expect(keys).toContain('ui.requiresRestart');
         expect(keys).toContain('ui.accessibility.enableLoadingPhrases');
-        expect(keys).not.toContain('security.auth.selectedType'); // Advanced setting （詳細設定）
-        expect(keys).not.toContain('security.auth.useExternal'); // Advanced setting （詳細設定）
+        expect(keys).not.toContain('security.auth.selectedType'); // Advanced setting （詳細設定のため含まれない）
+        expect(keys).not.toContain('security.auth.useExternal'); // Advanced setting （詳細設定のため含まれない）
       });
 
       it('should return only string dialog settings', () => {
@@ -414,7 +433,7 @@ describe('SettingsUtils', () => {
         // 現在、ダイアログには theme と preferredEditor を表示しない。
         expect(keys).not.toContain('ui.theme'); // Now marked false （現在は false を指定している。）
         expect(keys).not.toContain('general.preferredEditor'); // Now marked false （現在は false を指定している。）
-        expect(keys).not.toContain('security.auth.selectedType'); // Advanced setting （詳細設定）
+        expect(keys).not.toContain('security.auth.selectedType'); // Advanced setting （詳細設定のため含まれない）
 
         // Check that user-facing tool settings are included
         // ユーザー向けのツール設定が含まれていることを確認する。
@@ -440,7 +459,7 @@ describe('SettingsUtils', () => {
 
         // Should NOT include settings marked as hidden
         // 非表示指定の設定は含めない。
-        expect(dialogKeys).not.toContain('ui.theme'); // Hidden （非表示）
+        expect(dialogKeys).not.toContain('ui.theme'); // Hidden （非表示のため含まれない）
       });
 
       it('should return fewer keys than getAllSettingKeys', () => {
@@ -451,6 +470,8 @@ describe('SettingsUtils', () => {
         expect(dialogKeys.length).toBeGreaterThan(0);
       });
 
+      // 【補足】3 階層の入れ子（context → fileFiltering → respectGitIgnore）でも、末端の表示指定が
+      // ダイアログのキー一覧に反映されることを確認するための専用スキーマ。
       const nestedDialogKey = 'context.fileFiltering.respectGitIgnore';
 
       function mockNestedDialogSchema() {
@@ -498,7 +519,10 @@ describe('SettingsUtils', () => {
     });
   });
 
+  // 【補足】設定値の有無判定と、設定画面に出す表示文字列を作る関数を検証する。
   describe('Business Logic Utilities', () => {
+    // 【補足】isInSettingsScope: 指定スコープ（ユーザー/プロジェクトなどの 1 つの設定ファイル）にそのキーが
+    // 明示的に書かれているか。親オブジェクトだけあって子がない場合は false。
     describe('isInSettingsScope', () => {
       it('should return true for top-level settings that exist', () => {
         const settings = makeMockSettings({ ui: { requiresRestart: true } });
@@ -534,8 +558,13 @@ describe('SettingsUtils', () => {
       });
     });
 
+    // 【補足】getDisplayValue(key, scopeSettings, mergedSettings) の表示ルール:
+    //   - 現在のスコープに明示的な値があれば、その値の後ろに '*' を付ける（「このスコープで設定済み」の印）。
+    //   - なければスキーマの既定値を表示する（他スコープから継承されたマージ後の値ではない）。
+    //   - enum やオプション付き文字列は内部値ではなくラベル（例: 'bar' → 'Bar'）で表示する。
     describe('getDisplayValue', () => {
       describe('enum behavior', () => {
+        // 【補足】TypeScript の enum。文字列値の enum と数値の enum の両方で表示を確認する。
         enum StringEnum {
           FOO = 'foo',
           BAR = 'bar',
@@ -572,6 +601,7 @@ describe('SettingsUtils', () => {
           showInDialog: false,
         };
 
+        // 【補足】数値 enum の値 3 をラベル 'Three' で表示し、スコープ内の値なので '*' を付ける。
         it('handles display of number-based enums', () => {
           vi.mocked(getSettingsSchema).mockReturnValue({
             ui: {
@@ -656,6 +686,7 @@ describe('SettingsUtils', () => {
           expect(result).toBe('Bar*');
         });
 
+        // 【補足】選択肢にない値（手で書き換えた設定など）は、そのまま表示する（エラーにしない）。
         it('passes through unknown values verbatim', () => {
           vi.mocked(getSettingsSchema).mockReturnValue({
             ui: {
@@ -688,6 +719,7 @@ describe('SettingsUtils', () => {
           expect(result).toBe('Bar');
         });
 
+        // 【補足】type が 'string' でも options を持つ設定は、ラベル表示となり、ダイアログでは選択式（enum）の入力になる。
         it('uses enum labels and dialog selection for option-backed strings', () => {
           const stringSetting = {
             ...SETTING,
@@ -711,6 +743,8 @@ describe('SettingsUtils', () => {
           expect(getDialogInputType(stringSetting)).toBe('enum');
         });
 
+        // 【補足】権限モードの別名（'acceptEdits'）は normalizeOptionValue で正式な値（'accept_edits'）に正規化してから
+        // ラベル 'Accept Edits' を表示する。
         it('uses the canonical label for a permission mode alias', () => {
           vi.mocked(getSettingsSchema).mockReturnValue({
             general: {
@@ -790,6 +824,8 @@ describe('SettingsUtils', () => {
         expect(result).toBe('false*');
       });
 
+      // 【補足】他スコープから継承した値（true）ではなくスキーマ既定値（false）を表示する。
+      // そのスコープで値を設定していないことを利用者に正しく伝えるため。
       it('should show schema default (not inherited merged value) when key is not in scope', () => {
         const settings = makeMockSettings({}); // no setting in current scope （現在のスコープには設定がない。）
         const mergedSettings = makeMockSettings({
@@ -804,6 +840,7 @@ describe('SettingsUtils', () => {
         expect(result).toBe('false');
       });
 
+      // 【補足】オブジェクト型の設定値は JSON.stringify で表示する。素朴に文字列化すると '[object Object]' になってしまうため。
       it('should display objects as JSON strings, not "[object Object]"', () => {
         vi.mocked(getSettingsSchema).mockReturnValue({
           experimental: {
@@ -852,6 +889,7 @@ describe('SettingsUtils', () => {
       });
     });
 
+    // 【補足】単位（unit）付き数値の表示。'%' の場合は 0.8 → '0.8 (80%)' のように割合を併記し、それ以外は値の後ろに単位を付ける。
     describe('getDisplayValue with units', () => {
       it('should format percentage correctly when unit is %', () => {
         vi.mocked(getSettingsSchema).mockReturnValue({

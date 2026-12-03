@@ -13,6 +13,11 @@ import {
 } from '@qwen-code/core';
 import { exitCli } from './exitCli.js';
 
+// 【補足】このファイルの役割: `qwen --list-models` で利用可能なモデルの一覧を標準出力に表示して終了する。
+// 主な呼び出し元: startup/options/modelList.ts。出力は "MODEL" ヘッダー + 1 行 1 モデルの単純な
+// テキストで、シェルスクリプトから扱いやすい形式にしている（警告・エラーは stderr に分ける）。
+
+// 【補足】モデルキーを括弧内に添えるときの最大表示幅。超えた分は末尾を "…" にして切り詰める。
 const KEY_MAX_WIDTH = 40;
 
 function truncateKey(key: string): string {
@@ -55,6 +60,8 @@ export async function runModelListCommand(
   // キューに積まれた UserFeedback の出力を抑える。
   coreEvents.on(CoreEvent.UserFeedback, () => {});
 
+  // 【補足】ModelProviderManager から全モデルを取得し、設定で無効化（enabled: false）されたものを除く。
+  // 0 件なら警告だけ出して正常終了、取得失敗なら終了コード 1。どの経路でも exitCli() でプロセスを終える。
   try {
     const models = (
       await options.config.getModelProviderManager().listModels()

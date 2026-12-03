@@ -1,4 +1,11 @@
 package com.alibaba.qwen.code.managedagent;
+// 【補足】このファイルの役割: Runtime バインディング（Session を実際に動かす実行環境＝Runtime との結び付き）の
+// 保持期間掃除（retention sweep, JdbcRuntimeRetention.sweep）と、同時にそのバインディングへの「参照」を新規作成する
+// 書き込み処理との競合（race condition）を検証するテスト。
+// - 掃除は古く使われていないバインディングを削除するが、削除と同時に参照が作られると、存在しないバインディングを
+//   指す「宙に浮いた参照（dangling reference）」ができてしまう。これを防ぐのが ManagedRuntimeRetentionGuard。
+// - 参照の種類（Reference）ごとに、別スレッドとラッチ（CountDownLatch）で実行順序を強制して競合を再現する。
+// 既定は H2。ManagedRuntimeRetentionRaceMySqlIT が dataSource() を差し替えて MySQL でも同じ検証を行う。
 
 import com.alibaba.qwen.code.managedagent.persistence.JdbcWorkspaceExecutionStore;
 import com.alibaba.qwen.code.managedagent.persistence.ManagedRuntimeRetentionGuard;
@@ -52,6 +59,11 @@ class ManagedRuntimeRetentionRaceTest {
     private static final Instant OLD = Instant.parse("2000-01-01T00:00:00Z");
     private static final ObjectMapper JSON = new ObjectMapper();
 
+    // 【補足】バインディングを参照する 3 種類の書き込みと、その参照が入るテーブル:
+    // - PUBLICATION: 出力キャプチャ（ma_output_capture）の公開予約。
+    // - HOLDER: ワークスペース実行権の保持者（ma_runtime_session の execution_storage_id）。
+    // - OPERATOR: オペレーターによる Hosted Shell 復旧操作（ma_operation の WORKSPACE_OPERATOR_RECOVERY）。
+    // Java の enum はコンストラクタとフィールドを持てる（ここでは参照先テーブル名）。
     enum Reference {
         PUBLICATION("ma_output_capture"), HOLDER("ma_runtime_session"),
         OPERATOR("ma_operation");
@@ -59,6 +71,14 @@ class ManagedRuntimeRetentionRaceTest {
         Reference(String table) { this.table = table; }
     }
 
+    // 【補足】「掃除トランザクションの開始後にコミットされた参照」を掃除が見落とさないことを検証する。
+    // 1. DelegatingDataSource と動的プロキシ（java.lang.reflect.Proxy）で Connection を包み、掃除側が最初に
+    //    setAutoCommit(false)（＝トランザクション開始）した直後に割り込む。
+    // 2. その時点で分離レベルが READ_COMMITTED であることを確認し、参照テーブルを実際に読んで 0 件のスナップショットを作る。
+    //    （REPEATABLE_READ だと後から来たコミットが見えず、参照を見落として削除してしまう。）
+    // 3. started を解除 → メインスレッドで参照を書き込み（1 件）、バインディングを退役状態にしてから committed を解除。
+    // 4. 掃除は 1 件走査するが、新しい参照が見えるので何も削除しない（バインディングも参照も残る）。
+    // try-with-resources の ExecutorService は Java 19+ で AutoCloseable になり、close() で完了を待つ。
     @ParameterizedTest
     @EnumSource(Reference.class)
     void seesReferencesCommittedAfterTheSweepTransactionStarted(Reference reference) throws Exception {
@@ -116,6 +136,13 @@ class ManagedRuntimeRetentionRaceTest {
         }
     }
 
+    // 【補足】逆順のケース: 掃除が先に退役バインディングをロックした後に書き込みが来た場合を検証する。
+    // 1. バインディングを退役させ、既存の保持者・参照を外して「削除してよい」状態にする。
+    // 2. ReferenceGuard を包み、掃除が bindingReferenced() を呼んだ時点（＝行ロック取得後）で release まで停止させる。
+    // 3. その間に別スレッドで書き込みを開始 → 150ms 以内には終わらない（ロック待ちでブロックされる）ことと、
+    //    参照がまだ 0 件であることを確認する。
+    // 4. 掃除を再開するとバインディングが 1 件削除され、書き込みは参照種別ごとの決まったメッセージで失敗する。
+    //    結果としてバインディングも参照も残らない（宙に浮いた参照が作られない）。
     @ParameterizedTest
     @EnumSource(Reference.class)
     void writersCannotCreateDanglingReferencesAfterTheSweepLocksTheRetiredBinding(Reference reference) throws Exception {
@@ -175,6 +202,8 @@ class ManagedRuntimeRetentionRaceTest {
         }
     }
 
+    // 【補足】既定の DB（H2・MySQL 互換モード）。LOCK_TIMEOUT=10000 でロック待ちを 10 秒まで許し、
+    // 2 番目のテストで書き込みが即座に失敗せず「待たされる」ようにしている。MySQL 版 IT がこのメソッドを上書きする。
     DataSource dataSource() {
         var source = new JdbcDataSource();
         source.setURL("jdbc:h2:mem:retention-race-" + UUID.randomUUID()
@@ -187,6 +216,7 @@ class ManagedRuntimeRetentionRaceTest {
                 new JdbcRuntimeBindingRepository(source, new AesGcmSecretProtector("key", new byte[32])), guard);
     }
 
+    // 【補足】ラッチを最大 5 秒待つ補助メソッド。タイムアウトしたらテスト失敗にしてデッドロックで止まらないようにする。
     private static void await(CountDownLatch latch) {
         try {
             assertThat(latch.await(5, TimeUnit.SECONDS)).isTrue();
@@ -196,6 +226,12 @@ class ManagedRuntimeRetentionRaceTest {
         }
     }
 
+    // 【補足】テスト用の初期データ一式を作るクラス。参照種別ごとに、生きたバインディング（binding）と、
+    // そのバインディングへの参照を作る本番コードの書き込み処理（write）を用意する。
+    // - PUBLICATION: PublicationJournalFixture で出力公開用のバインディングを作り、write は reserve()。
+    // - HOLDER: バインディング → Runtime Session を作り、write はワークスペース実行権の claim()。
+    // - OPERATOR: 実行権を claim し、ツール実行（キャプチャが producer_lost で部分的）を終わらせた上で、
+    //   write はオペレーター復旧の prepare()。
     private static final class Fixture {
         final DataSource source;
         final JdbcTemplate jdbc;
@@ -224,7 +260,7 @@ class ManagedRuntimeRetentionRaceTest {
             var claim = bindings.claimOperation(initial.getBindingId(), "fixture", Duration.ofMinutes(1));
             var seed = claim.getProvisionSeed();
             binding = bindings.compareAndSet(claim, claim.withAttestation(new RuntimeLease(seed.getProvisionalRuntimeId(),
-                    URI.create("http://127.0.0.1:9"), seed.getToken(), seed.getLeaseId(), seed.getEpoch()),
+                    URI.create("http://127.0.0.1:9"), seed.getToken(), seed.getLeaseId(), seed.getEpoch()), // 【補足】接続しないダミー URL（9 番は discard ポート）
                     new RuntimeResourceHandle("local-process", 2, Map.of("fixture", "retention")), Instant.now(), Instant.now()));
             var sessions = new JdbcRuntimeSessionRepository(source);
             var session = bindings.admitSession(sessions, new RuntimeSessionRecord(
@@ -250,6 +286,9 @@ class ManagedRuntimeRetentionRaceTest {
             write = () -> recovery.prepare(binding.getBindingId(), binding.getGeneration(), holder, "operator", "incident");
         }
 
+        // 【補足】バインディングを「退役済み・十分古い」状態にする: 未完了のツール実行を not_started で確定し、
+        // バインディング・スロット・Runtime Session・ツール実行の各行を RELEASED／2000 年の日時に書き換える。
+        // これで掃除（保持期間 30 日）の削除対象になる。
         void retire() {
             var executions = new JdbcToolExecutionRepository(source);
             for (var execution : executions.findByBinding(binding.getBindingId(), binding.getGeneration(), null, 100)) {
@@ -278,6 +317,7 @@ class ManagedRuntimeRetentionRaceTest {
             }
         }
 
+        // 【補足】参照テーブルの「有効な参照」の件数を数える。テーブルごとに参照ありとみなす条件（WHERE）が異なる。
         long count(String table) {
             String where = switch (table) {
                 case "ma_storage_owner" -> " WHERE binding_id IS NOT NULL";

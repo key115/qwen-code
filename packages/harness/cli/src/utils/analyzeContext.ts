@@ -27,6 +27,14 @@
 // システムメッセージ（local_command_output /
 // local_command）は表示用に記録するが、`total` に加算しない。
 // UI 専用の注記でモデルには送られないため、API 使用量の推定に含めない。
+//
+// 【補足】このファイルの役割: /context コマンドなどで表示する「コンテキストウィンドウの内訳」を作るための
+// トークン概算ロジック。会話履歴（Message[]）を走査し、ツール呼び出し/結果、ユーザー/アシスタント文、
+// thinking、添付（attachment）、Skill 注入量、同一ファイルの重複読み取りによる無駄、などに分類して数える。
+// - 主な呼び出し元: services/contextUsage/contextUsageCollector.ts（analyzeContext()/roughEstimate()）、
+//   ui/components/ContextWindowPanel.tsx（getModelMessageTokens()）。
+// - トークン数は実際のトークナイザーではなく core の estimateTextTokens()/estimateRequestBlockTokens()
+//   による推定値。正確な値ではなく「どこが重いか」を示すための目安である。
 
 import {
   READ_FILE_TOOL_NAME,
@@ -115,9 +123,17 @@ export interface TokenStats {
   // toolResults + attachments + other）。
   // localCommandOutputs はモデルに送られないため、
   // コンテキスト使用量の推定から除く。
+  // 【補足】上の訳は英語の列挙を一部省略している。正確には humanMessages + assistantMessages +
+  // thinkingTokens + toolRequests + toolResults + attachments + other の合計。
+  // ただし実装（analyzeContext()）では、ツール呼び出しは assistantMessages にも、ツール結果は
+  // humanMessages にも同時に加算され、total へはブロックごとに 1 回だけ加算している。つまり
+  // toolRequests/toolResults は「assistant/human の内訳」であり、単純に全カテゴリを足すと二重計上になる。
   total: number;
 }
 
+// 【補足】モデルに送るメッセージ部分のトークン合計（human + assistant + thinking + 添付）を返す。
+// toolRequests/toolResults を足していないのは、それらが既に assistantMessages/humanMessages に
+// 含まれているため（二重計上の回避）。ContextWindowPanel.tsx や contextUsageCollector.ts で使用。
 export function getModelMessageTokens(stats: TokenStats): number {
   const attachmentTokens = [...stats.attachments.values()].reduce(
     (sum, tokens) => sum + tokens,
@@ -142,6 +158,8 @@ export function estimateString(s: string): number {
   return Math.round(estimateTextTokens(s));
 }
 
+// 【補足】メッセージ本文のトークン数を概算する。content は「文字列」または「ブロック配列」
+// （text / image / thinking など）のどちらか（ユニオン型）なので typeof で分岐している。
 function estimateContent(content: ModelStreamMessage['content']): number {
   return typeof content === 'string'
     ? estimateString(content)
@@ -173,6 +191,7 @@ export function roughEstimate(value: unknown): number {
 // ---------------------------------------------------------------------------
 // 非公開の補助関数
 
+// 【補足】Map の値に delta を加算する（キーが無ければ 0 から）。Java の map.merge(key, delta, Integer::sum) 相当。
 function increment(map: Map<string, number>, key: string, delta: number): void {
   map.set(key, (map.get(key) ?? 0) + delta);
 }
@@ -188,6 +207,18 @@ function increment(map: Map<string, number>, key: string, delta: number): void {
  * @param messages 会话历史；模型分类只读取标准请求消息，宿主注释单独统计。
  */
 // 会話履歴を分析し、分類別に推定トークン数を返す。
+// @param messages（上の中国語の訳）会話履歴。モデル向けの分類では標準的なリクエスト用メッセージだけを読み、
+//   ホスト側の注記（UI 用の system メッセージなど）は別枠で集計する。
+// 【補足】処理の流れ:
+//  1. 1 周目: attachment メッセージを API 形式に正規化してトークンを数え、attachments と total に加算。
+//     local_command 系の system メッセージは localCommandOutputs にだけ加算（total には入れない）。
+//  2. attachment 以外を normalizeMessagesForAPI() で「実際にプロバイダーへ送る形」に変換し 2 周目を回す。
+//     - assistant: 本文（text は assistantMessages、それ以外のブロックは thinkingTokens）と toolCalls を数える。
+//       toolCalls は id→ツール名を覚え、read_file ならファイルパス、Skill ならスキル名も覚えておく。
+//     - tool（ツール結果）: toolCallId から元のツール名を引いて toolResults に加算。read_file なら
+//       ファイルごとの読み取り回数を、Skill ならスキルごとの注入トークンを記録する。
+//     - user: text は humanMessages、画像などそれ以外のブロックは other。
+//  3. 同じファイルを 2 回以上読んだものについて、平均トークン × (回数 - 1) を「無駄」として算出する。
 export function analyzeContext(messages: readonly Message[]): TokenStats {
   const stats: TokenStats = {
     toolRequests: new Map(),
@@ -273,9 +304,13 @@ export function analyzeContext(messages: readonly Message[]): TokenStats {
           }
         } catch {
           // 未完成的 JSON 仍计入请求量，但没有可用的文件或技能归属。
+          // （訳）不完全な JSON（ストリーミング途中で切れた引数など）でもリクエスト量には数えるが、
+          // ファイルやスキルへの紐付けはできないので記録しない。
         }
       }
     } else if (message.role === 'tool') {
+      // 【補足】ツール結果はプロバイダー API 上は user 側から送る扱いのため humanMessages にも加算する。
+      // 対応する tool_use が見つからない（履歴が圧縮で切られた等）場合はツール名 'unknown' で集計。
       const tokens = estimateContent(message.content);
       const toolName = toolIds.get(message.toolCallId) ?? 'unknown';
       stats.humanMessages += tokens;

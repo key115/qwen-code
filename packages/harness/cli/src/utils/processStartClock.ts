@@ -15,6 +15,11 @@
 // `main()` の早い段階で開始時刻を記録する。
 // その後の起動処理やローカルの構造化ログで、各関数の引数に時刻を渡さずに経過時間を
 // 測れる。
+// 【補足】このファイルの役割: 起動性能計測のための「時計」をモジュールレベルの変数として保持する。
+// 主な呼び出し元: src/qwen.tsx（markProcessStart()/endCliStartup()）、startup/rootCommandHandler.ts
+// （sinceProcessStartMs()）。startupProfiler は core の起動プロファイラーで、start() でフェーズ計測を始め、
+// 返ってきたハンドルの end() で終了時刻を記録する（'cli_startup' 全体と 'parse_arguments' 引数解析）。
+// ES モジュールのトップレベル変数はモジュール内で 1 つだけ存在するので、Java の static フィールドに近い。
 import { startupProfiler, type StartupPhaseHandle } from '@qwen-code/core';
 
 let mainStartTime: number | undefined;
@@ -36,11 +41,13 @@ export function sinceProcessStartMs(): number | undefined {
   return mainStartTime === undefined ? undefined : Date.now() - mainStartTime;
 }
 
+// 【補足】起動フェーズ（cli_startup）の計測を終える。2 回呼んでも安全（ハンドルを undefined に戻すため）。
 export function endCliStartup(): void {
   cliStartupPhaseHandle?.end();
   cliStartupPhaseHandle = undefined;
 }
 
+// 【補足】コマンドライン引数解析（parse_arguments）フェーズの計測開始／終了。
 export function startParseArgsTimer(): void {
   stopParseArgsTimer();
   parseArgsTimerHandle = startupProfiler.start('parse_arguments');

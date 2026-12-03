@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: MCP サーバーを OAuth 付きで登録する際（`qwen mcp add` 系コマンド）に
+// 必要な OAuth クライアントシークレットを取得する。シークレットをコマンドライン引数で渡すと
+// シェル履歴やプロセス一覧に残ってしまうため、環境変数か、画面に表示しない対話入力で受け取る。
+// 主な呼び出し元: commands/mcp/add.ts、commands/mcp/addJson.ts。
+
 /**
  * Read an OAuth client secret:
  *   1. If the `MCP_CLIENT_SECRET` env var is set, return it.
@@ -32,6 +37,14 @@ export async function readClientSecret(): Promise<string> {
     );
   }
 
+  // 【補足】raw モード: 端末が Enter を待たず 1 キーずつ data イベントで届け、入力文字のエコー（表示）も
+  // しない。これによりシークレットを画面に出さずに入力できる。Promise はコールバック型の入力処理を
+  // async/await で待てる形に包むためのもの（Java の CompletableFuture を手動で complete するのに近い）。
+  //  - Enter（\n / \r）: raw モードを戻しリスナーを外して resolve。
+  //  - Ctrl-C（\u0003）: raw モード中は SIGINT にならないので自前で検知して reject。
+  //  - Backspace（\u007F / \b）: 最後の 1 文字を削除。
+  //  - それ以外: 入力に追加（貼り付けで複数文字がまとめて届いた場合もそのまま連結）。
+  // `setRawMode?.(true)` の `?.` はメソッドが存在する場合だけ呼ぶオプショナルチェーン。
   return new Promise<string>((resolve, reject) => {
     process.stderr.write('Enter OAuth client secret: ');
     process.stdin.setRawMode?.(true);
@@ -45,6 +58,7 @@ export async function readClientSecret(): Promise<string> {
         resolve(secret);
       } else if (c === '\u0003') {
         // Ctrl-C
+        // （訳）Ctrl-C が押された（入力の中止）
         process.stdin.setRawMode?.(false);
         process.stdin.removeListener('data', onData);
         reject(new Error('Cancelled'));

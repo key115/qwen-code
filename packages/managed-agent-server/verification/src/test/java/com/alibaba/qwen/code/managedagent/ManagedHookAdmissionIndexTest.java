@@ -1,4 +1,11 @@
 package com.alibaba.qwen.code.managedagent;
+// 【補足】このファイルの役割: Hook 実行レコード（hook_execution）をジャーナルに受け付ける際の重複チェックが、
+// 履歴全体を読み直すのではなく ma_session_record の索引列（hook_once_key / hook_occurrence_id / hook_ordinal）と
+// 一意インデックス（unique index）で効率よく行われることを検証するテスト。
+// - once キー: 「1 回だけ実行する」Hook の消費済み印。同じキーは二度使えない。
+// - 発生（occurrence）と通し番号（ordinal）: 1 つのイベント発生に対する何番目の Hook 実行か。同じ組は重複不可。
+// - HookAdmissionHistory（同ディレクトリのヘルパー）が、実行 i を「発生 i/4 の ordinal i%4、奇数 i は once キーを消費」
+//   という規則で大量に受け付け、その際の SQL 実行回数を数える。
 
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
@@ -36,6 +43,8 @@ class ManagedHookAdmissionIndexTest {
     private static final String TENANT = "tenant-hook-index";
     private static final String WORKSPACE = "workspace-hook-index";
 
+    // 【補足】履歴が 9 件のときと 401 件のときで、1 回の受付に要する SELECT 数・SQL 文の数が同じであることを確認する。
+    // 履歴量に比例して問い合わせが増える（O(n)）実装になっていない＝索引で O(1) に判定できていることの検証。
     @Test
     void admitsWithoutReadingTheAccumulatedHistory() throws Exception {
         JdbcDataSource dataSource = migrated();
@@ -60,6 +69,11 @@ class ManagedHookAdmissionIndexTest {
         assertThat(late.statements()).isEqualTo(early.statements());
     }
 
+    // 【補足】200 件の履歴がある状態で、次の不正な受付がすべて拒否され、リビジョン総数が変わらないことを確認する:
+    // 1. 最古の once キー once-1 の再利用 → "onceKey"。
+    // 2. 発生 0 の使用済み ordinal 2 の再利用、イベント名を変えた同じ発生 → "unique ordinals"。
+    // 3. 存在するが別の計画（plan）を指す同じ発生 → "unique ordinals"。
+    // 4. カタログ置き換え後: 既存の発生を新しい登録に付け替えるのは拒否、新しい発生と、元の登録のままの次の ordinal は受理（+2 件）。
     @Test
     void refusesConsumedOnceKeysAndOrdinalsAcrossALongHistory() throws Exception {
         JdbcDataSource dataSource = migrated();
@@ -136,6 +150,8 @@ class ManagedHookAdmissionIndexTest {
         assertThat(revisions(jdbc, sessionId)).isEqualTo(committed + 2);
     }
 
+    // 【補足】once キーや発生 ID は Session ごとの名前空間であることを確認する。2 つの Session に同じ名前のキーを
+    // 使わせても衝突せず、それぞれに once キー付きの行が 2 件（実行 1 と 3）ずつ記録される。
     @Test
     void consumesOnceKeysAndOrdinalsPerSession() throws Exception {
         JdbcDataSource dataSource = migrated();
@@ -166,6 +182,10 @@ class ManagedHookAdmissionIndexTest {
         JdbcTemplate jdbc = new JdbcTemplate(dataSource);
         // A row written past the store's checks, as a concurrent writer
         // that skipped them would, collides with the committed projection.
+        // ストアの検査を経ずに書かれた行（検査をすり抜けた並行書き込みが書くような行）は、
+        // コミット済みの投影と衝突する。
+        // 【補足】アプリ側の検査が漏れても、DB の一意インデックスが最後の防衛線として DuplicateKeyException を
+        // 出すことを、INSERT ... SELECT で既存行の once キー（または発生 ID＋ordinal）を複製して確かめている。
         for (String column : List.of("hook_once_key", "hook_occurrence_id")) {
             assertThatThrownBy(
                             () ->
@@ -193,6 +213,12 @@ class ManagedHookAdmissionIndexTest {
         }
     }
 
+    // 【補足】競合（race）のケース: アプリの検査では空いていた once キーが、INSERT の直前に別の書き込み（intruder）に
+    // 取られた場合を interleaveOnceKey() で再現する。
+    // 1. 受付は ERROR_REJECTED で拒否され、ma_session_record の行数は変わらない（トランザクション全体がロールバック）。
+    // 2. ログ（Logback の ListAppender で捕捉）には WARN でインデックス名 uk_ma_hook_once が出るが、
+    //    クライアントへの拒否メッセージには内部のインデックス名を含めない（内部構造を漏らさない）。
+    // 3. 割り込みが無くなった後の再試行は成功し、intruder の行は残っていない。
     @Test
     void refusesAndRollsBackAnAdmissionThatLosesARaceToTheIndex() throws Exception {
         JdbcDataSource dataSource = migrated();
@@ -246,6 +272,8 @@ class ManagedHookAdmissionIndexTest {
                 .doesNotContain("intruder");
     }
 
+    // 【補足】ManagedSchema.initialize() をもう一度実行しても（サーバー再起動に相当）、既存レコードは作り直されず、
+    // 消費済みの once キーも引き続き拒否されることを確認する。
     @Test
     void reinitializationPreservesHookKeysAndDoesNotRebuildHistory() throws Exception {
         JdbcDataSource source = migrated();
@@ -261,6 +289,9 @@ class ManagedHookAdmissionIndexTest {
         assertRefused(history, "reused-after-init", reused, "onceKey");
     }
 
+    // 【補足】旧形式のテーブル（qwen_managed_session_extension_record）にデータが残っている DB では、スキーマ初期化が
+    // IllegalStateException で中止され、旧データ（witness=42）も壊さず、新しいテーブルを 1 つも作らない
+    // （public スキーマのテーブル数が 1 のまま）ことを確認する。中途半端な移行で旧データを失わないため。
     @Test
     void refusesLegacyHookCatalogBeforeAttemptingAnyBackfill() {
         JdbcDataSource source = new JdbcDataSource();
@@ -286,6 +317,7 @@ class ManagedHookAdmissionIndexTest {
                 .isEqualTo(1);
     }
 
+    // 【補足】hook_execution のコミットが ERROR_REJECTED コードで拒否され、メッセージに message を含むことを確認する補助メソッド。
     private static void assertRefused(
             HookAdmissionHistory history, String commandId, ObjectNode execution, String message) {
         assertThatThrownBy(() -> history.commit(commandId, "hook_execution", execution, List.of()))
@@ -298,6 +330,7 @@ class ManagedHookAdmissionIndexTest {
                 .hasMessageContaining(message);
     }
 
+    // 【補足】新しい H2 インメモリ DB を作り、最新スキーマを適用して返す。
     private static JdbcDataSource migrated() {
         JdbcDataSource source = new JdbcDataSource();
         source.setURL(
@@ -308,6 +341,7 @@ class ManagedHookAdmissionIndexTest {
         return source;
     }
 
+    // 【補足】Session のドメインレコードのリビジョン合計。拒否された受付で何も書かれていないことの確認に使う。
     private static int revisions(JdbcTemplate jdbc, String sessionId) {
         Integer total =
                 jdbc.queryForObject(

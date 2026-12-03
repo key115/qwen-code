@@ -11,6 +11,13 @@ import {
 } from '../constants.js';
 import { CoreToolCallStatus } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: 会話履歴に表示するツール結果（ファイル内容、シェル出力など）を
+// 何行まで表示するかを、端末の高さと表示モードから計算する。
+// 主な利用先: ui/components/messages/ToolResultDisplay.tsx（calculateToolContentMaxLines）、
+// ui/components/messages/ToolGroupMessage.tsx・CodeModeDisplay.tsx（TOOL_OUTPUT_COMPACT_MAX_LINES）。
+// 「ASB」は代替スクリーンバッファ（Alternate Screen Buffer。全画面モード）の略で、
+// 通常モード（Standard。端末のスクロールバックに追記していく）とは予約行数が異なる。
+
 /**
  * Constants used for calculating available height for tool results.
  * These MUST be kept in sync between ToolGroupMessage (for overflow detection)
@@ -18,6 +25,8 @@ import { CoreToolCallStatus } from '@qwen-code/core';
  */
 // ツール結果に使える高さを計算する定数。
 // あふれを検出する ToolGroupMessage と表示を実際に切り詰める ToolResultDisplay で、必ず同じ値を使う。
+// 【補足】STATIC_HEIGHT: ツール名・状態行の 1 行。ASB_RESERVED / STANDARD_RESERVED: 各モードで
+// 案内表示や余白のために空けておく行数。MIN_LINES_SHOWN: 端末が小さくても最低限見せる行数。
 export const TOOL_RESULT_STATIC_HEIGHT = 1;
 export const TOOL_RESULT_ASB_RESERVED_LINE_COUNT = 6;
 export const TOOL_RESULT_STANDARD_RESERVED_LINE_COUNT = 2;
@@ -58,6 +67,9 @@ export function calculateToolContentMaxLines(options: {
   maxLinesLimit?: number;
 }): number | undefined {
   const { availableTerminalHeight, isAlternateBuffer, maxLinesLimit } = options;
+  // 【補足】戻り値 undefined は「行数制限なし（全部表示）」を意味する。
+  // 例: 通常モードで利用可能な高さ 20 行なら 20 - 1 - 2 = 17 行。高さが極端に小さくても
+  // MIN_LINES_SHOWN + 1 = 3 行は確保し、maxLinesLimit があればさらにその値以下に抑える。
 
   const reservedLines = isAlternateBuffer
     ? TOOL_RESULT_ASB_RESERVED_LINE_COUNT
@@ -103,6 +115,9 @@ export function calculateShellMaxLines(options: {
     availableTerminalHeight,
     constrainHeight,
   } = options;
+  // 【補足】options.isExpandable は型には含まれるが、ここでは分割代入しておらず計算に使われていない。
+  // 実行中のシェルは ACTIVE_SHELL_MAX_LINES（10 行）、完了後は COMPLETED_SHELL_MAX_LINES（8 行）を
+  // 上限とし、どちらも枠線・見出し分（SHELL_CONTENT_OVERHEAD = 3 行）を差し引いた値になる。
 
   // 1. Unconstrained views render the complete output.
   // 1. 高さ制限がない表示では全出力を描く。

@@ -1,4 +1,12 @@
 package com.alibaba.qwen.code.managedagent;
+// 【補足】このファイルの役割: Session の「モデルコンテキスト情報」（直近のモデル呼び出しで使った入力トークン数と
+// コンテキストウィンドウの大きさ＝ Web Shell のコンテキスト使用量バッジ）と「モデル診断・統計」（トークン統計など）を、
+// Harness が書くジャーナル（model.attempt イベント＋使用量リソース）から投影・読み出す処理を検証するテスト。
+// - 書き込み側: ExtensionRecordJournal で、Harness と同じ形式のトランザクション（hostedModelAttempt）をコミットする。
+// - 読み出し側: JdbcManagedExtensionRecordStore.findModelContexts() / findModelDiagnostics()。
+// - 方針: 不明・不正・古いデータを「既知の古い値」で埋め合わせない（分からないものは null）。外部へ漏らしてよい項目だけ返す。
+// - 準備で Connection を動的プロキシで包み、prepareStatement の回数（statements）を数えて、一括読み出しが 1 クエリで済むかも確認する。
+// MySQL 版は ManagedModelDiagnosticsMySqlIT（dataSource() を上書き）。
 
 import com.alibaba.qwen.code.managedagent.config.ManagedAgentProperties;
 import com.alibaba.qwen.code.managedagent.contracts.harness.HarnessConnector;
@@ -51,6 +59,8 @@ class ManagedModelContextTest {
     private JdbcManagedExtensionRecordStore records;
     private TransactionTemplate transactions;
 
+    // 【補足】スキーマを作り、DataSource を DelegatingDataSource＋動的プロキシで包んで SQL 文の準備回数を数えられるようにした上で、
+    // レコードストア・Session ストア・トランザクションを組み立てる。
     @BeforeEach
     void setUp() {
         var source = dataSource();
@@ -79,6 +89,7 @@ class ManagedModelContextTest {
         transactions = new TransactionTemplate(new DataSourceTransactionManager(counted));
     }
 
+    // 【補足】DB を差し替えるためのフック（既定はテストごとの H2 インメモリ DB）。
     protected javax.sql.DataSource dataSource() {
         var source = new JdbcDataSource();
         source.setURL("jdbc:h2:mem:model-context-" + UUID.randomUUID()
@@ -86,6 +97,10 @@ class ManagedModelContextTest {
         return source;
     }
 
+    // 【補足】診断データは 2 種類の運び手（carrier）で届く: Turn 完了時の統計（STATS_KIND, turn.settled）と、
+    // メインのモデル呼び出し（MAIN_KIND, model.attempt）。統計 1 → メイン 2 → 古い統計 1 の再到着、の順にコミットしても、
+    // 最新の snapshotRevision=2 が保たれ（巻き戻らない）、レコード・参照行は 2 件のまま（同じ参照を二重に数えない）。
+    // 他テナントからは見えない。
     @Test
     void diagnosticsFoldAcrossCarriersWithoutRewindingOrCountingAReferenceAgain() throws Exception {
         var journal = open(TENANT, "diagnostics", true);
@@ -109,6 +124,8 @@ class ManagedModelContextTest {
         assertThat(records.findModelDiagnostics("another-tenant", "diagnostics").statistics()).isNull();
     }
 
+    // 【補足】中断（abandoned）された呼び出しは、統計（エラー件数 1）は更新するが、コンテキスト（使用量）は
+    // 直前に確定した呼び出しのものを保持する（失敗した呼び出しの不完全な値で上書きしない）。
     @Test
     void anAbandonedInvocationUpdatesStatisticsAndKeepsThePreviousCommittedContext() throws Exception {
         var journal = open(TENANT, "failed-diagnostic", true);
@@ -123,6 +140,8 @@ class ManagedModelContextTest {
         assertThat(saved.statistics().path("totals").path("requests").path("error").longValue()).isEqualTo(1);
     }
 
+    // 【補足】同じ snapshotRevision で内容が違う統計（observedAt だけ変えたもの）は "conflicting" で拒否され、
+    // トランザクション全体がロールバックされる（readRevision も統計値も元のまま）。
     @Test
     void conflictingStatisticsRevisionRollsBackTheOriginalTransaction() throws Exception {
         var journal = open(TENANT, "stats-conflict", true);
@@ -137,6 +156,8 @@ class ManagedModelContextTest {
         assertThat(records.findModelDiagnostics(TENANT, "stats-conflict").statistics().path("observedAt").longValue()).isEqualTo(0);
     }
 
+    // 【補足】累積カウンター（overflow のリクエスト数）が減るような更新は "cannot decrease" で拒否・ロールバックされる。
+    // 累積値は単調増加でなければならないため。
     @Test
     void decreasingOverflowStatisticsRollBackTheOriginalTransaction() throws Exception {
         var journal = open(TENANT, "overflow-regression", true);
@@ -157,6 +178,8 @@ class ManagedModelContextTest {
         assertThat(saved.statistics().at("/overflow/requests/total").longValue()).isEqualTo(2);
     }
 
+    // 【補足】小数を含む累積値（rawOutputTokensTotal 38.75 → 38.25）でも減少は拒否される。decimalValue() で比較し、
+    // 浮動小数点の丸めで値が変わっていないことも確認する。
     @Test
     void decreasingFractionalRawOutputRollsBackTheOriginalTransaction() throws Exception {
         var journal = open(TENANT, "raw-output-regression", true);
@@ -175,6 +198,8 @@ class ManagedModelContextTest {
         assertThat(saved.statistics().path("rawOutputTokensTotal").decimalValue()).isEqualByComparingTo("38.75");
     }
 
+    // 【補足】コンテキスト圧縮（context.compacted イベント）の後、診断のコンテキストは読めるが stale=true になり、
+    // Web Shell 用のコンテキスト情報は null（バッジを隠す）。次のモデル呼び出しが確定すると stale が解除され、バッジが戻る。
     @Test
     void staleContextRemainsReadableAfterCompactionAndTheBadgeReturnsAfterTheNextModel() throws Exception {
         var journal = open(TENANT, "stale-diagnostic", true);
@@ -197,6 +222,8 @@ class ManagedModelContextTest {
         assertThat(context("stale-diagnostic")).isNotNull();
     }
 
+    // 【補足】最新のメイン呼び出しがコンテキスト無し（null）なら、古い既知の値に戻らず null になる。
+    // contextSequence は最新呼び出しの位置を指し、統計は最新の snapshotRevision=2 になる。
     @Test
     void theLatestMainOutputWithoutContextReplacesAnOlderKnownSnapshot() throws Exception {
         var journal = open(TENANT, "missing-context", true);
@@ -211,6 +238,8 @@ class ManagedModelContextTest {
         assertThat(context("missing-context")).isNull();
     }
 
+    // 【補足】開始しただけ（started）の呼び出しはコンテキストも統計も作らず、coverageGaps（網羅性の欠け）も付けない。
+    // ジャーナルのリビジョンが進んでいるだけで「旧形式の履歴がある」と誤推定しないことの確認。
     @Test
     void aStartedAttemptDoesNotInferLegacyCoverageFromItsJournalRevision() {
         var journal = open(TENANT, "started-diagnostics", true);
@@ -229,6 +258,8 @@ class ManagedModelContextTest {
         assertThat(read.coverageGaps()).isEmpty();
     }
 
+    // 【補足】記録が無い Session と、旧形式の使用量しか無い Session では、観測時刻 observedAt を null のままにする
+    // （でっち上げない）。旧形式の場合は coverageGaps に legacy_history が付く。
     @Test
     void absentAndLegacyDiagnosticsKeepUnknownObservationTimes() {
         var missing = records.findModelDiagnostics(TENANT, "absent");
@@ -244,6 +275,8 @@ class ManagedModelContextTest {
         assertThat(legacy.coverageGaps()).containsExactly("legacy_history");
     }
 
+    // 【補足】確定したメイン呼び出しの使用量は永続化され、attempts 配列の「最後」の要素（最新のリクエスト）だけを使う。
+    // 予算（budget）・秘密のハンドル・モデル別合計などの内部項目は返さない。タスク一覧には現れず、参照行は 1 件。
     @Test
     void committedMainUsageIsDurableAndUsesOnlyTheLatestRequest() {
         var journal = open(TENANT, "main", true);
@@ -263,6 +296,8 @@ class ManagedModelContextTest {
                 + " 'SESSION_RECORD'", Integer.class)).isEqualTo(1);
     }
 
+    // 【補足】first → second の順に確定した後で first を再送しても（replayed）、新しい観測（second）は置き換わらない。
+    // 投影行の revision は second の位置、first_sequence は最初の記録位置のまま固定、参照行の owner_revision も second。
     @Test
     void replayCannotReplaceANewerObservationAndFirstSequenceStaysFixed() {
         var journal = open(TENANT, "replay", true);
@@ -287,6 +322,8 @@ class ManagedModelContextTest {
                 + " owner_kind = 'SESSION_RECORD'", Long.class)).isEqualTo(second.lastSequence());
     }
 
+    // 【補足】次の呼び出しはコンテキスト観測を作らない: started / abandoned（未確定）、hook（Hook 用モデル呼び出し）、
+    // unbound（ワークスペースに結び付かない Session）、control（制御用 Session）。投影行も 0 件。
     @ParameterizedTest
     @ValueSource(strings = {"started", "abandoned", "hook", "unbound", "control"})
     void unrelatedAttemptsNeverCreateAnObservation(String shape) {
@@ -301,6 +338,9 @@ class ManagedModelContextTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_session_record", Integer.class)).isZero();
     }
 
+    // 【補足】既知の観測の後に「新しいが一部不明」な観測が来た場合、古い既知の値へフォールバックしない:
+    // old=ウィンドウサイズ無し、null-last=最後の要素が null、invalid-counts=負数など、では不明部分を null にしてモデル名・時刻は新しい値。
+    // invalid-json / invalid-model（JSON 破損・空のモデル名）では全体が null。いずれも投影行のリビジョンは新しい記録の位置。
     @ParameterizedTest
     @ValueSource(strings = {"old", "null-last", "invalid-counts", "invalid-json", "invalid-model"})
     void newerUnknownNeverFallsBackToAnOlderKnownSnapshot(String shape) {
@@ -336,6 +376,7 @@ class ManagedModelContextTest {
                 + " 'hosted_context_usage'", Long.class)).isEqualTo(request.lastSequence());
     }
 
+    // 【補足】JavaScript で安全に扱えない値（2^53、小数、文字列、null、負数）のトークン数・ウィンドウサイズは不明（null）として扱う。
     @ParameterizedTest
     @ValueSource(strings = {"9007199254740992", "1.5", "\"123\"", "null", "-1"})
     void unsafeTokenValuesAreUnknown(String value) throws Exception {
@@ -348,6 +389,7 @@ class ManagedModelContextTest {
         assertThat(context("unsafe")).isEqualTo(new WebShellModelContext("model", null, null, 1_000));
     }
 
+    // 【補足】0 と、安全な整数の上限 9_007_199_254_740_991（2^53-1）はそのまま保持される（境界値の確認）。
     @Test
     void zeroUsageAndSafeIntegerCeilingsArePreserved() {
         var journal = open(TENANT, "zero", true);
@@ -357,6 +399,7 @@ class ManagedModelContextTest {
                 9_007_199_254_740_991L, 1_000));
     }
 
+    // 【補足】12.0 のような「整数値の小数表記」は有効な整数として扱う。一方、version が 64bit を超える巨大値なら観測全体を不明（null）にする。
     @Test
     void integralJsonNumbersRemainValidAndOverflowingVersionsAreUnknown() throws Exception {
         var journal = open(TENANT, "numeric", true);
@@ -371,6 +414,8 @@ class ManagedModelContextTest {
         assertThat(context("numeric")).isNull();
     }
 
+    // 【補足】使用量リソースへの参照（usageRef）が、ダイジェスト不一致・別ワークスペース・未知のフィールド・存在しない ID のいずれかなら、
+    // トランザクション全体が拒否され、レコードもリソースも書かれない（ジャーナルは genesis の 1 件のみ）。
     @ParameterizedTest
     @ValueSource(strings = {"digest", "scope", "missing", "fields"})
     void conflictingUsageReferencesRollBackTheWholeTransaction(String shape) {
@@ -394,6 +439,8 @@ class ManagedModelContextTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_session_journal_tx", Integer.class)).isEqualTo(1);
     }
 
+    // 【補足】複数 Session の一括読み出しは SQL 1 回で済み（N+1 問題が無い）、他テナントの Session（foreign-session）は含まない。
+    // 空のリストなら SQL を 1 回も発行しない。
     @Test
     void batchReadIsOneQueryAndNeverCrossesTenantOrSession() {
         for (String session : List.of("first", "second", "excluded")) {
@@ -413,6 +460,7 @@ class ManagedModelContextTest {
         assertThat(statements.get()).isZero();
     }
 
+    // 【補足】保存済みの本体がダイジェスト不一致・64KiB 超・スコープ違い・種別違いに改ざんされていたら、何も返さない（空）。
     @ParameterizedTest
     @ValueSource(strings = {"digest", "oversized", "scope", "kind"})
     void corruptedOrOversizedBodiesAreNotExposed(String corruption) {
@@ -430,6 +478,8 @@ class ManagedModelContextTest {
         assertThat(records.findModelContexts(TENANT, List.of("corrupt"))).isEmpty();
     }
 
+    // 【補足】Web Shell の Session 取得 API と一覧 API が同じコンテキスト情報を返し、権限の無い利用者（stranger）には
+    // 取得は例外、一覧は空になる。JSON に変換したときの modelId も正しいことを確認する。
     @Test
     void webShellGetAndListReadTheSameAuthorizedObservation() {
         var journal = open(TENANT, "summary", true);
@@ -451,6 +501,9 @@ class ManagedModelContextTest {
                 .path("modelContext").path("modelId").textValue()).isEqualTo("actual-model");
     }
 
+    // 【補足】コンテキスト圧縮のコミットで、(1) 圧縮リビジョンが圧縮イベントの位置に進み、(2) それ以前の使用量は無効化（null）される。
+    // ma_session の context_revision（【推測】ワークスペースのコンテキスト設定のリビジョンで、圧縮リビジョンとは別物）は 1 のまま変わらない。圧縮後の新しい使用量（after）は、
+    // 圧縮トランザクションを再送しても再び無効化されない（無効化はちょうど 1 回だけ）。
     @Test
     void compactionCommitsItsIndependentRevisionAndInvalidatesUsageExactlyOnce() {
         var journal = open(TENANT, "compaction", true);
@@ -484,6 +537,9 @@ class ManagedModelContextTest {
                 .isEqualTo(compaction.firstSequence());
     }
 
+    // 【補足】旧バージョンで記録された圧縮（投影行 hosted_context_compaction が無い状態）でも、新しいストアは
+    // ジャーナルから圧縮リビジョンを復元できる。その際、圧縮より後の新しい使用量（newer）を消さない。
+    // ジャーナル行を削除した後も、一度復元した圧縮リビジョンは保たれる。
     @Test
     void upgradesRecoverTheCompactionRevisionWithoutClearingANewerUsageObservation() {
         var journal = open(TENANT, "old-compaction", true);
@@ -513,6 +569,12 @@ class ManagedModelContextTest {
                 .isEqualTo(compaction.firstSequence());
     }
 
+    // 【補足】手動のコンテキスト圧縮（history_maintenance レコード）の確定が権限剥奪で拒否された場合:
+    // 1. admitted → generating → candidate（要約候補あり）まで進める。
+    // 2. 確定（settled＋context.compacted イベント）を、guard（モックの権限確認）が拒否 → 例外。レコードは candidate のまま残り、
+    //    圧縮の投影も作られない（候補は失われず、後で再開できる）。
+    // 3. 権限が戻っても、圧縮 ID が操作 ID と違うと "atomically" を含むエラー（レコードとイベントの一致を要求）。
+    // 4. 正しい ID で再コミットすると outcome=compressed になり、圧縮の投影リビジョンはその確定トランザクションの位置になる。
     @Test
     void aRefusedNativeCommitKeepsItsDurableCandidateAndCanContinueAfterAuthorityReturns() {
         var allowed = new java.util.concurrent.atomic.AtomicBoolean(false);
@@ -585,6 +647,8 @@ class ManagedModelContextTest {
                 + " 'hosted_context_compaction'", Long.class)).isEqualTo(terminal.firstSequence());
     }
 
+    // 【補足】Session を作ってジャーナルを開く補助メソッド。bound=true ならワークスペースと READER 権限（reader）を用意し、
+    // ワークスペースに結び付いた Session を作る。false なら結び付きの無い Session を作る。
     private ExtensionRecordJournal open(String tenant, String session, boolean bound) {
         if (bound) {
             jdbc.update("INSERT IGNORE INTO ma_workspace (tenant_id, workspace_id, workspace_generation,"
@@ -606,6 +670,7 @@ class ManagedModelContextTest {
         return transactions.execute(status -> new ExtensionRecordJournal(sessions, tenant, WORKSPACE, session).open());
     }
 
+    // 【補足】旧形式の使用量本体（version 1・モデル名・attempts 1 件）を作る。totalTokenCount は返してはならない内部項目の例。
     private ObjectNode usage(String model, long input, long window) {
         ObjectNode body = json.createObjectNode().put("version", 1).put("model", model);
         body.putArray("attempts").addObject().put("promptTokenCount", input)
@@ -613,6 +678,7 @@ class ManagedModelContextTest {
         return body;
     }
 
+    // 【補足】共有フィクスチャ managed-model-statistics-v1 から名前で診断本体を取り出し、snapshotRevision を指定値にする。
     private ObjectNode diagnosticBody(String fixture, long revision) throws Exception {
         JsonNode fixtures = json.readTree(VerificationFixtures.moduleRoot()
                 .resolve("../core/src/managed-runtime/contracts/managed-model-statistics-v1.fixtures.json").toFile());
@@ -626,6 +692,8 @@ class ManagedModelContextTest {
         throw new IllegalArgumentException("Unknown diagnostics fixture");
     }
 
+    // 【補足】診断データのコミット要求を作る。STATS_KIND なら turn.settled イベントとして、MAIN_KIND なら model.attempt イベントに
+    // ルート情報（managed-hosted-model-route リソース）を添えて作る。record 型は不変なので、resources だけ差し替えた新しいインスタンスを組み立てている。
     private CommitTransactionRequest diagnosticRequest(ExtensionRecordJournal journal, String command,
             ObjectNode body, String kind, String state) {
         if (ManagedModelDiagnostics.STATS_KIND.equals(kind)) {
@@ -657,6 +725,8 @@ class ManagedModelContextTest {
                 base.recordDigest(), List.of(base.resources().getFirst(), resource));
     }
 
+    // 【補足】request() の 2 つのオーバーロード: 下の JsonNode 版は簡易版で、その下の byte[] 版が本体。
+    // model.attempt イベント（状態 state）と使用量リソース（種別 kind）からなるコミット要求を作り、edit でイベントを追加加工できる（不正な参照を作るため）。
     private CommitTransactionRequest request(ExtensionRecordJournal journal, String command,
             JsonNode body, String kind, String state, long at) {
         return request(journal, command, ExtensionRecordJournal.bytes(body), kind, state, at, event -> {});
@@ -682,11 +752,13 @@ class ManagedModelContextTest {
                         body.length, ExtensionRecordJournal.sha256(body), Base64.getEncoder().encodeToString(body))));
     }
 
+    // 【補足】トランザクション内でコミットし、完了を記録する補助メソッド。
     private void commit(ExtensionRecordJournal journal, CommitTransactionRequest request) {
         transactions.executeWithoutResult(status -> journal.commit(request));
         journal.committed(request);
     }
 
+    // 【補足】1 Session 分の Web Shell 用コンテキスト情報を読む（無ければ null）。
     private WebShellModelContext context(String session) {
         return records.findModelContexts(TENANT, List.of(session)).get(session);
     }

@@ -33,15 +33,26 @@ import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
 
+// 【補足】このファイルの役割: 「アクション（Action）」＝ エージェントが実行中に利用者へ求める確認
+// （ツール実行の許可 permission / 選択式・記述式の質問 question）の一覧・取得・応答受付を行うサービス。
+// - 呼び出し元: server の api/ManagedActionController（公開 API /v1/agents/sessions/{id}/actions... と
+//   Web Shell 用 API /api/agent/web-shell/v1/actions/...）、SessionLifecycleService。
+// - 応答は respond() で「操作（operation）」として冪等に DB へ受け付け、実際の Harness への配送は
+//   ActionResponseCoordinator.dispatch() が非同期に行う（受付と配送を分離）。
+// - 同じデータを 2 種類の API 形式で返す: 公開 API は snake_case（input_preview）、Web Shell は camelCase（inputPreview）。
+//   多くのメソッドの引数 web=true が Web Shell 形式を意味する。
 @Service
 public class ManagedActionService {
     private static final Logger LOG =
             LoggerFactory.getLogger(ManagedActionService.class);
+    // 【補足】許可確認画面で利用者に見せる「ツール入力のプレビュー」の最大バイト数（exit_plan_mode のみ 64 KiB）。
     private static final int INPUT_PREVIEW_BYTES = 8192;
     private static final int MAX_CURSOR_LENGTH = 512;
     private static final Pattern CURSOR_TIMESTAMP = Pattern.compile("0|[1-9][0-9]{0,18}");
     private static final Pattern CURSOR_SESSION = Pattern.compile("[0-9a-f-]{36}");
     private static final Pattern UPPERCASE_LETTER = Pattern.compile("([A-Z])");
+    // 【補足】camelCase → snake_case 変換用（例: inputRevision → input_revision）。PREVIEW_TOOLS は入力プレビューを
+    // 表示してよいツール名の許可リスト（ここに無いツールの入力は表示しない）。
     private static final Set<String> PREVIEW_TOOLS =
             Set.of("web_fetch", "read_file", "write_file", "edit", "run_shell_command",
                     "todo_write", "loop_wakeup", "cron_create", "cron_list", "cron_delete", "context_search", "context_remember", "context_get", "context_forget",
@@ -73,6 +84,8 @@ public class ManagedActionService {
         this.json = json;
     }
 
+    // 【補足】一覧のページングは「limit + 1 件読み、limit を超えたら続きあり（more）」という定番の方法。
+    // 次ページのカーソルはページ最後の行の (作成時刻, アクション ID) を Base64URL にしたもの。
     public PublicActionList listPublic(
             String tenant, String actor, String session, String cursor, int limit) {
         List<Action> rows = page(tenant, actor, session, cursor, limit);
@@ -84,6 +97,8 @@ public class ManagedActionService {
                 more ? cursor(page.get(page.size() - 1)) : null);
     }
 
+    // 【補足】includeChildren=true なら、子セッション（サブエージェント）のアクションもまとめて一覧する。
+    // 子を含む場合はカーソルにセッション ID も含める（複数セッションの行を一意に並べるため）。
     public PublicActionList listPublic(String tenant, String actor, String session,
             String cursor, int limit, boolean includeChildren) {
         if (!includeChildren) {
@@ -108,10 +123,15 @@ public class ManagedActionService {
                 more ? childCursor(tenant, session, page.getLast()) : null, more);
     }
 
+    // 【補足】子込みカーソルの接頭辞。(テナント, セッション) のハッシュを含めることで、別セッションのカーソルを
+    // 流用できないようにする（"\u0000" は区切り文字で、値の連結が曖昧にならないようにするため）。
     private String childCursorScope(String tenant, String session) {
         return "children:" + DigestUtils.sha256Hex(tenant + "\u0000" + session) + ":";
     }
 
+    // 【補足】子込み一覧の 1 ページを読む。ルートが子エージェント公開機能（version 1）に対応していなければ 400。
+    // カーソル "children:<hash>:作成時刻:セッションID:アクションID" を検証して続きの位置を得る。
+    // 読んだ行に含まれる各子セッションについて、利用者の閲覧権限を 1 回ずつ確認する（権限の無い子が混ざれば例外）。
     private List<ManagedActionStore.ScopedAction> childPage(String tenant, String actor, String session,
             String cursor, int limit) {
         var root = sessions.requireReadableSession(tenant, actor, session);
@@ -172,6 +192,7 @@ public class ManagedActionService {
                 more);
     }
 
+    // 【補足】アクション 1 件を取得する。存在しなければ HTTP 404 action_not_found。
     public JsonNode get(String tenant, String actor, String session, String id, boolean web) {
         sessions.requireReadableSession(tenant, actor, session);
         return view(
@@ -203,6 +224,15 @@ public class ManagedActionService {
     public OperationAdmission respond(
             String tenant, String actor, String session, String id, String key,
             String kind, JsonNode revision, String policy, String option, JsonNode answers, boolean publicNames) {
+        // 【補足】利用者の応答を受け付ける。引数:
+        //   key=冪等キー（同じキーの再送は同じ結果を返す）、kind="permission" か "question"、
+        //   revision=応答対象のアクション入力の版（古い画面からの応答を検出するため）、policy=ポリシーの版、
+        //   option=許可確認で選んだ選択肢 ID、answers=質問への回答、publicNames=回答 JSON が公開 API の命名か。
+        // 手順:
+        //   1. 閲覧権限・冪等キー・kind・revision（整数）を検証
+        //   2. question なら元の質問と照合して回答を正規化（canonicalAnswers）、permission なら optionId を設定
+        //   3. actions.admit() で操作を冪等に保存（同じキーで内容が違えばストア側でエラー）
+        //   4. まだ完了/失敗していなければ ActionResponseCoordinator.dispatch() で Harness への非同期配送を開始
         sessions.requireReadableSession(tenant, actor, session);
         ManagedAgentService.validateIdempotencyKey(key);
         if (!("permission".equals(kind) || "question".equals(kind))
@@ -250,6 +280,8 @@ public class ManagedActionService {
         return admitted;
     }
 
+    // 【補足】受け付けた操作（operation）を API 応答形式に変換する。replay=true は「冪等キーの再送で既存の結果を返した」こと。
+    // resolution は Harness で決定が確定（decisionReceiptId あり）した場合だけ設定される。
     public PublicCommandOperation publicOperation(OperationRecord op, boolean replay) {
         var response = actions.response(op.tenantId(), op.sessionId(), op.operationId());
         return new PublicCommandOperation(
@@ -294,6 +326,7 @@ public class ManagedActionService {
                         response.decisionReceiptId());
     }
 
+    // 【補足】単一セッションの一覧ページを読む。カーソル "作成時刻:アクションID" を検証し、limit+1 件を取得する。
     private List<Action> page(
             String tenant, String actor, String session, String cursor, int limit) {
         sessions.requireReadableSession(tenant, actor, session);
@@ -333,6 +366,9 @@ public class ManagedActionService {
                                 .getBytes(StandardCharsets.UTF_8));
     }
 
+    // 【補足】保存されたアクション（options に元データの JSON）を API 応答の JSON に組み立てる。
+    // kind（question/permission）、発生元のツール呼び出し、版・期限などの項目、質問または選択肢、入力プレビュー、
+    // 決定済みなら decisionReceiptId を含める。公開 API 形式では項目名を snake_case に変換する。
     private JsonNode view(String tenant, String session, Action action, boolean web) {
         JsonNode options = action.options();
         ObjectNode result =
@@ -382,6 +418,12 @@ public class ManagedActionService {
         return result;
     }
 
+    // 【補足】許可確認の判断材料として、ツールに渡される入力（引数 JSON）の先頭部分を返す。
+    // 条件: 状態が requested（未回答）、options の形式 v=3、ツールが PREVIEW_TOOLS に含まれること。
+    // 保存済み入力リソース（inputRef が指す）を読み、形式（ツール入力 or 拡張コマンド入力）とセッション ID 等が
+    // 期待どおりか厳格に検証する。1 つでも合わなければプレビューなし（null）。
+    // 切り詰めは UTF-8 のバイト単位で行い、マルチバイト文字の途中（継続バイト 10xxxxxx）で切らないよう end を戻す。
+    // 例: 「あ」(E3 81 82) の 2 バイト目で切れそうなら、その文字の先頭まで戻して文字化けを防ぐ。
     private JsonNode inputPreview(String tenant, String session, Action action, boolean web) {
         JsonNode options = action.options();
         String tool = options.path("toolName").asText();

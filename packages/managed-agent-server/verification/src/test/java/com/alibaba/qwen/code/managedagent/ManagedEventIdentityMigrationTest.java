@@ -1,4 +1,9 @@
 package com.alibaba.qwen.code.managedagent;
+// 【補足】このファイルの役割: 公開イベント（ma_public_event）と、それを集約した「メッセージ」表示（投影 projection）の
+// 間で、同じテキスト出力に同じ識別子（item_id / content_part_id）が付くことを検証するテスト。
+// ストリーミング出力は細かな差分イベント（item.output_text.delta）として大量に記録され、後でバッチ処理
+// （materializeNextBatch）によってメッセージ単位にまとめられる。両者の ID がずれると、クライアントがイベントと
+// メッセージを突き合わせられず、表示が重複・欠落する。
 
 import com.alibaba.qwen.code.managedagent.config.ManagedAgentProperties;
 import com.alibaba.qwen.code.managedagent.persistence.JdbcManagedWorkspaceRegistry;
@@ -18,6 +23,14 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class ManagedEventIdentityMigrationTest {
+    // 【補足】手順:
+    // 1. H2 に ManagedSchema.initialize() でスキーマを作り、Session を 1 つ作成する。
+    // 2. 同じ Turn に 1 文字ずつの delta イベントを 1200 件追記する（source-i は重複防止用の発生元キー）。
+    // 3. materializeNextBatch(…, 200) を advanced=false になるまで繰り返し（200 件ずつ複数バッチに分かれる）、
+    //    さらに 1 回余分に呼んで「進むものが無いときに何も壊さない」ことも確かめる。
+    // 4. delta イベントに付いた (item_id, content_part_id) が 1 種類だけであること＝バッチをまたいでも ID が安定していること。
+    // 5. メッセージ一覧の項目がその ID を持ち、1200 文字が 1 つのパートに連結されていること。
+    // 6. lastSequence は 1201（【推測】Session 作成時のイベント 1 件 + delta 1200 件）、リプレイ窓の下限は 0（まだ何も切り捨てていない）。
     @Test
     void freshEventsAndBatchedMessageProjectionKeepTheSameStablePartIdentity() {
         var source = new JdbcDataSource();

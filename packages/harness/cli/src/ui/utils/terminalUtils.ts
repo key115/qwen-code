@@ -8,6 +8,19 @@
 import process from 'node:process';
 import { getTuiEnvironment } from './tuiEnvironment.js';
 
+// 【補足】このファイルの役割: 実行中の端末（ターミナル）の能力を環境変数から判定する
+// 小さなユーティリティ群。色深度（TrueColor/256 色）、macOS ターミナル.app か、SSH 経由か、
+// Unicode の罫線・記号を描けるか、を返す。
+// 主な利用先: isLowColorDepth → ui/components/shared/InputFrame.tsx、
+// isAppleTerminal → ui/contexts/KeypressContext.tsx・ui/utils/terminalSetup.ts、
+// isSSH → ui/utils/terminalSetup.ts・ui/utils/commandUtils.ts、
+// isUnicodeSupported → ui/utils/figures.ts・ui/utils/borderStyles.ts・ink/render-border.ts。
+// 判定結果はプロセス内で変わらない前提でモジュール変数にキャッシュし、
+// テスト用に reset*Cache() でキャッシュを消せるようにしている。
+
+// 【補足】GNU screen（またはその互換層）の中で動いているかを判定する。
+// screen はセッション内で STY 環境変数を設定し、TERM を screen / screen-* にする。
+// screen は 24 ビット色をそのまま通さないことがあるため、後続の色深度判定で 8 ビットに抑える。
 function isGnuScreenCompatibilityLayer(): boolean {
   if (process.env['STY']) {
     return true;
@@ -29,6 +42,8 @@ function isGnuScreenCompatibilityLayer(): boolean {
   );
 }
 
+// 【補足】起動時に configureTuiEnvironment() で trueColor: true が明示されていれば、
+// screen 内でも TrueColor を信用する（色数を落とさない）。
 function shouldTrustGnuScreenTrueColor(): boolean {
   return getTuiEnvironment().trueColor === true;
 }
@@ -48,6 +63,11 @@ function shouldUseGnuScreenColorFallback(): boolean {
 // 現在の端末の色深度を返す。
 // 不明な場合や TTY でない場合は24ビット（TrueColor）。
 // 代替画面や CC Ink では WriteStream が COLORTERM や TERM を認識せず、process.stdout.getColorDepth() が実際より少ない色数を返すことがあるため、環境変数も明示的に確認する。
+// 【補足】判定の優先順位:
+// 1. COLORTERM が truecolor/24bit → 24（screen 内で信用しない場合を除く）
+// 2. TERM に 256color を含む → 通常は 24、screen 内なら 8
+// 3. それ以外は Node.js の process.stdout.getColorDepth() の値（screen 内なら最大 8）
+// 戻り値はビット数（1/4/8/24）で、isLowColorDepth() などで色の代替表示の要否に使う。
 export function getColorDepth(): number {
   const useGnuScreenColorFallback = shouldUseGnuScreenColorFallback();
 
@@ -146,6 +166,8 @@ export function resetSSHCache(): void {
   cachedIsSSH = undefined;
 }
 
+// 【補足】false の場合、figures.ts や borderStyles.ts は ASCII の代替文字
+// （例: ╭ の代わりに +）を使い、文字化けを避ける。
 let cachedIsUnicodeSupported: boolean | undefined;
 
 /**
@@ -192,6 +214,7 @@ export function isUnicodeSupported(): boolean {
     // VS Code の統合端末。
     process.env['TERM_PROGRAM'] === 'vscode' ||
     // ConEmu / Cmder
+    // ConEmu と Cmder。
     process.env['ConEmuANSI'] === 'ON' ||
     Boolean(process.env['ConEmuTask']) ||
     // Terminus (Sublime Text plugin)
@@ -206,8 +229,10 @@ export function isUnicodeSupported(): boolean {
     process.env['TERM'] === 'xterm-256color' ||
     process.env['TERM'] === 'xterm' ||
     // Alacritty
+    // Alacritty の端末。
     process.env['TERM'] === 'alacritty' ||
     // WezTerm
+    // WezTerm の端末。
     process.env['TERM_PROGRAM'] === 'WezTerm' ||
     // Hyper terminal
     // Hyper の端末。

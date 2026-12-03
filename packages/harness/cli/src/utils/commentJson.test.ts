@@ -13,7 +13,17 @@ import {
   setCommentJsonProperty,
   toPlainJsonValue,
 } from './commentJson.js';
+// 【補足】このファイルの役割: commentJson.ts のテスト。settings.json はコメント付き JSON（JSONC）なので、
+// 設定を書き換えるときにユーザーが書いたコメントを消さないよう、comment-json ライブラリ
+// （コメントをオブジェクトの隠しプロパティとして保持する parse / stringify）を使って編集する。
+// 主な利用箇所は config/settings.ts。ここでは set / get / delete の各ヘルパーが
+// 「コメントを保ったまま値だけを変える」ことを検証する。
+// 注意: テスト中のテンプレート文字列（`...`）内の // はコメントではなく、入力データの一部（JSONC のコメント）。
 // 仅验证显式替换一个对象路径的 JSONC 行为，不提供整文件持久化入口。
+// （上の中国語コメントの訳）1 つのオブジェクトパスを明示的に置き換えたときの JSONC の動作だけを検証する。
+// ファイル全体を保存するための入口は用意しない。
+// 【補足】parse した内容を { value: ... } で包み、ルート全体を 'value' キーとして置き換えるヘルパー。
+// 置き換え後の JSONC 文字列を返すので、テストは文字列にコメントや値が含まれるかで判定する。
 function replaceObject(content: string, value: Record<string, unknown>): string {
   const root = { value: parse(content) };
   setCommentJsonProperty(root, 'value', value);
@@ -22,6 +32,8 @@ function replaceObject(content: string, value: Record<string, unknown>): string 
 
 describe('commentJson', () => {
   describe('explicit object replacement', () => {
+    // 【補足】オブジェクト全体を新しい値で置き換えたとき、変わらなかった/残ったキーのコメントは保持され、
+    // 新しい値に無いキーは削除される（同期 = sync）ことを検証するグループ。
     it('should preserve comments when updating settings', () => {
       const originalContent = `{
         // Model configuration
@@ -169,6 +181,8 @@ describe('commentJson', () => {
     });
 
     it('should handle mcpServers field deletion properly', () => {
+      // 【補足】削除したキー（oldServer）の直前にあったコメントも残る、という comment-json の挙動を
+      // 仕様として固定している（ユーザーのメモを勝手に消さない方を優先）。
       const originalContent = `{
         "model": "gemini-2.5-pro",
         "mcpServers": {
@@ -204,6 +218,8 @@ describe('commentJson', () => {
     });
 
     it('preserves sibling-level commented-out blocks when removing another key', () => {
+      // 【補足】ユーザーがコメントアウトして一時的に無効化した MCP サーバー設定（// "sleep": {...}）が、
+      // 隣のキー（playwright）を削除しても消えないことを確認する。消えると設定の退避が失われてしまう。
       const originalContent = `{
         "mcpServers": {
           // "sleep": {
@@ -293,7 +309,10 @@ describe('commentJson', () => {
   });
 
   describe('path mutations', () => {
+    // 【補足】パス（文字列の配列）を指定して 1 か所だけ取得・設定・削除するヘルパーのテスト。
     it('treats explicit path segments as map keys even when they contain dots', () => {
+      // 【補足】配列で渡したパスの各要素は、'.' を含んでいてもそのまま 1 つのキーとして扱う
+      // （'model.v2/fast' を model → v2/fast と分割しない）。モデル名にはドットが含まれることが多いため。
       const parsed = parse('{ "model": { "preferences": {} } }') as Record<
         string,
         unknown
@@ -360,6 +379,8 @@ describe('commentJson', () => {
     });
 
     it('treats prototype-shaped path segments as ordinary own keys', () => {
+      // 【補足】'__proto__' というキー名でも、プロトタイプ汚染（Object.prototype への書き込み）を起こさず、
+      // 通常の自分自身のプロパティとして保存・取得できることを確認する（MCP サーバー名は利用者が自由に付けるため）。
       const parsed = parse('{}') as Record<string, unknown>;
 
       expect(

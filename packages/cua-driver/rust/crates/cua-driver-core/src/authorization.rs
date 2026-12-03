@@ -12,6 +12,18 @@
 //! 同意も必要かを決める。モードはデーモン起動時に一度だけ
 //! 確定し、ツール呼び出しや通信引数では変更できない。
 
+// 【補足】このファイルの役割: cua-driver（Computer Use Agent 用のデスクトップ／ブラウザ操作デーモン）の
+// 「認可（authorization）」の中心。AI エージェントから届いたツール呼び出しを実行してよいかを判定する。
+//   - 権限モード（PermissionMode: standard / bounded / unrestricted）の解析と固定
+//   - ツールごとのリスク区分（RiskClass: R0〜R4）の割り当て（advertised_risk_for / classify_tool_call）
+//   - リソースアダプター一覧（ENFORCEMENT_ADAPTERS）: どの操作にどの同意・許可ルールが掛かるか
+//   - 認可の入口 authorize_tool_call / authorize_tool_call_with_context
+// 主な呼び出し元: crates/cua-driver-core/src/tool.rs（ツールディスパッチ時の認可）、
+// crates/cua-driver/src/serve.rs と main.rs（起動時の validate_startup_authorization）。
+// 関連: policy.rs（機能ポリシー）、session_manifest.rs（機能マニフェスト）、
+// session_authorization.rs（セッション単位の認可コンテキスト）。
+// Java で言えば「静的な定数テーブル + 認可サービスのユーティリティクラス」に近い。
+
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
@@ -23,6 +35,11 @@ pub const DANGEROUS_BYPASS_ENV: &str = "CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS"
 pub const DISABLE_UNRESTRICTED_ENV: &str = "CUA_DRIVER_DISABLE_UNRESTRICTED";
 pub const RISK_METADATA_VERSION: &str = "1";
 
+// 【補足】上の定数は、起動時に読む環境変数名（権限モード、危険な承認バイパス、
+// 管理者による unrestricted 無効化）と、ツール一覧に付けるリスク情報の形式バージョン。
+// LAUNCH_GRANTS は起動側（crates/cua-driver/src/main.rs）が一度だけ設定する許可の集合。
+// OnceLock は「一度だけ書き込めるスレッド安全なグローバル変数」で、Java の
+// static final を遅延初期化するイメージ。2 回目の set はエラーになる。
 static LAUNCH_GRANTS: OnceLock<BTreeSet<String>> = OnceLock::new();
 
 /// Install immutable launcher grants before the action runtime is created.
@@ -34,6 +51,11 @@ static LAUNCH_GRANTS: OnceLock<BTreeSet<String>> = OnceLock::new();
 ///
 /// これらの許可はプロセス内だけで有効な信頼済みの設定である。
 /// 環境変数から読み取ったり、ツールの引数として受け取ったりはしない。
+///
+/// 【補足】crates/cua-driver/src/main.rs から起動直後に呼ばれる。現在受け付ける許可は
+/// "existing-profile"（既存のブラウザプロファイルを使う許可）だけで、表記ゆれ（- と _）を
+/// "existing_profile" に正規化する。空文字や未知の値はエラーにして起動を止める
+/// （設定ミスを黙って無視すると、意図しない権限状態で動いてしまうため）。
 pub fn configure_launch_grants(grants: &[String]) -> Result<(), String> {
     let mut normalized = BTreeSet::new();
     for grant in grants {
@@ -50,6 +72,8 @@ pub fn configure_launch_grants(grants: &[String]) -> Result<(), String> {
         .map_err(|_| "launch grants were already configured".to_owned())
 }
 
+// 【補足】指定の起動許可が設定済みかを返す。未設定（get() が None）の場合は false。
+// browser/prepare.rs で、standard モードの既存プロファイル利用を許すかの判定に使われる。
 pub fn launch_grant_enabled(grant: &str) -> bool {
     LAUNCH_GRANTS
         .get()
@@ -61,6 +85,11 @@ pub fn launch_grant_enabled(grant: &str) -> bool {
 ///
 /// 型で区別されるツール操作に、レビュー時に割り当てたリスク。`Unclassified` は
 /// 安全側に倒して拒否するための値であり、操作を実行できるリスク区分ではない。
+///
+/// 【補足】R0 が最も低く R4 が最も高い。目安は advertised_risk_for() のコメントのとおり:
+/// R0 = 利用者のデータを含まないメタ情報、R1 = ローカルで元に戻せる操作、
+/// R2 = 機密情報の閲覧や認証済み状態の操作、R3 = ファイル／外部への副作用。
+/// derive の PartialOrd/Ord により R0 < R1 < ... の大小比較ができる（宣言順で比較される）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RiskClass {
@@ -94,6 +123,9 @@ impl RiskClass {
 /// 規則をすでに適用するかどうか。メタデータだけの項目も
 /// クライアントとポリシーの作成者には見えるが、リソース、出力、
 /// 外部送信、失効の各アダプターが揃うまでは互換動作を保つ。
+///
+/// 【補足】Active = 実際に同意／許可の検査を行う、MetadataOnly = リスク情報を公開する
+/// だけで検査はまだしない、NotExposed = その機能自体をツールとして公開していない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RiskEnforcement {
@@ -121,6 +153,15 @@ impl RiskEnforcement {
 /// 利用者のコンテンツは含まない。この一覧をステータスと
 /// ツール探索の情報源とし、適用済みの規則、レビュー済みの
 /// メタデータ、まったく公開しない機能を区別する。
+///
+/// 【補足】主なフィールドの意味:
+/// - operations: 対象操作のセレクター。"tool名[引数=値]" 形式で、引数次第で対象になる操作も表す
+/// - scope_keys: 許可（grant）を束縛するキー（PID、セッション、ポリシーのハッシュなど）。
+///   これらが変わると許可は使い回せない
+/// - grant_type / idle_ttl_seconds / absolute_ttl_seconds: 許可の種類と、無操作時・絶対の有効期限
+/// - revocation_triggers: 許可を失効させるイベント（セッション終了、ポリシー変更など）
+/// - refusal_code: 拒否時にクライアントへ返すエラーコード
+/// すべて &'static（プログラム全体で生きる静的データ）なので、一覧はコンパイル時に固定される。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct EnforcementAdapterDescriptor {
     pub id: &'static str,
@@ -151,6 +192,8 @@ pub struct EnforcementAdapterDescriptor {
     pub profile_behavior: AdapterProfileBehavior,
 }
 
+// 【補足】権限モードごとの RiskEnforcement を保持する小さな構造体。
+// uniform() は全モード同じ値で作るヘルパー、for_mode() はモードに対応する値を取り出す。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct AdapterEnforcement {
     pub standard: RiskEnforcement,
@@ -176,6 +219,9 @@ impl AdapterEnforcement {
     }
 }
 
+// 【補足】あるモードで操作をどう扱うかの結論。Allow = そのまま許可、Deny = 拒否、
+// RequireGrant = 人の同意（grant）が必要、AllowWithoutGrant = bounded モードで同意なしに許可
+// （ただし起動時に承認された機能マニフェストの範囲内に限る）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModeBehavior {
@@ -193,6 +239,15 @@ pub enum ModeBehavior {
     AllowWithoutGrant,
 }
 
+// 【補足】アダプターの「性格」を表す区分。for_mode() でモードと組み合わせて ModeBehavior に変換する。
+// 対応表（standard / bounded / unrestricted）:
+//   Routine               → Allow        / manifest / Allow
+//   GrantInStandard       → RequireGrant / manifest / Allow
+//   BoundedOrUnrestricted → Deny         / manifest / Allow
+//   UnrestrictedOnly      → Deny         / Deny     / Allow
+//   Denied                → 常に Deny
+// Rust の match はタプル (self, mode) で網羅的に分岐でき、漏れがあるとコンパイルエラーになる
+// （Java の switch より厳密）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AdapterProfileBehavior {
@@ -225,6 +280,9 @@ impl AdapterProfileBehavior {
     }
 }
 
+// 【補足】以下の *_OPERATIONS / *_SCOPE_KEYS / *_REVOCATION 定数は、下の ENFORCEMENT_ADAPTERS
+// の各エントリが参照する部品。*_OPERATIONS は対象ツール（セレクター）、*_SCOPE_KEYS は許可を
+// 束縛するキー、*_REVOCATION は許可の失効条件を並べたもの。
 const EXISTING_PROFILE_OPERATIONS: &[&str] = &["browser_prepare[strategy.kind=existing_profile]"];
 const ISOLATED_BROWSER_OPERATIONS: &[&str] = &["browser_prepare[profile.mode=isolated]"];
 const ISOLATED_BROWSER_SCOPE_KEYS: &[&str] = &[
@@ -415,6 +473,11 @@ const SESSION_REVOCATION: &[&str] = &[
     "daemon_restart",
 ];
 
+// 【補足】全リソースアダプターの静的な一覧（このファイルの中核データ）。
+// status_json() のステータス出力、tool.rs での実行時チェック（enforcement_adapters_for_call 経由）、
+// ツール一覧のリスク公開（advertised_enforcement_for）がすべてこの一覧を情報源にする。
+// アダプターを追加・変更したら、下のテスト enforcement_inventory_is_unique_and_truthful などの
+// 期待値も更新が必要。
 pub const ENFORCEMENT_ADAPTERS: &[EnforcementAdapterDescriptor] = &[
     EnforcementAdapterDescriptor {
         id: "browser_prepare.isolated",
@@ -671,6 +734,9 @@ pub const ENFORCEMENT_ADAPTERS: &[EnforcementAdapterDescriptor] = &[
     },
 ];
 
+// 【補足】アダプター一覧を JSON 配列に変換する。各要素には構造体のフィールドに加え、
+// モードごとの最終的な挙動 "behavior_by_mode"（例: {"standard":"require_grant", ...}）を追加する。
+// expect() は失敗時に panic する。静的データのシリアライズなので失敗しない前提。
 pub fn enforcement_adapter_inventory_json() -> Value {
     Value::Array(
         ENFORCEMENT_ADAPTERS
@@ -695,6 +761,9 @@ pub fn enforcement_adapter_inventory_json() -> Value {
     )
 }
 
+// 【補足】指定の状態（standard モード基準の state）を持つアダプター ID を宣言順に返す。
+// 下の _for_mode 版は、指定モードでの状態（enforcement_by_mode）で絞り込む。
+// どちらも status_json_with_provider() のステータス出力に使われる。
 pub fn adapter_ids_with_state(state: RiskEnforcement) -> Vec<&'static str> {
     ENFORCEMENT_ADAPTERS
         .iter()
@@ -729,6 +798,16 @@ pub fn adapter_ids_with_state_for_mode(
 /// 操作履歴の記録も観測とファイル出力を兼ねる。任意のページスクリプトには
 /// 重大な影響があり、その範囲も明示的に無制限である。実行を受け付けるには、
 /// 最も高いリスクだけを選ぶのでなく、関係する条件をすべて満たす必要がある。
+///
+/// 【補足】呼び出し元: tool.rs のツールディスパッチ処理、cua-driver-sdk の runtime.rs。
+/// 処理の流れ:
+/// 1. ツール名と引数（JSON）を見て、該当するアダプター ID を順に add() する
+///    （同じ ID は重複追加しない）
+/// 2. 例: get_desktop_state に screenshot_out_file があれば
+///    "private_observation" と "file_transfer_and_output" の 2 つが返る
+/// 3. 最後に ID を ENFORCEMENT_ADAPTERS の実体へ引き当てる。一覧に無い ID を書くと
+///    expect() で panic する（マッピングと一覧の不整合をすぐ検出するため）
+/// どのアダプターにも当たらなければ空の Vec を返す（追加の検査なし）。
 pub fn enforcement_adapters_for_call(
     tool: &str,
     args: &Value,
@@ -850,6 +929,8 @@ pub fn enforcement_adapters_for_call(
         .collect()
 }
 
+// 【補足】リスク評価の結果。class = リスク区分、enforcement = 規則の適用状態、
+// operation_sensitive = 機密性のある操作か（R2 以上なら true が基本）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RiskAssessment {
     pub class: RiskClass,
@@ -857,6 +938,9 @@ pub struct RiskAssessment {
     pub operation_sensitive: bool,
 }
 
+// 【補足】ツール一覧で公開する enforcement を決める。Active なアダプターのセレクターに
+// このツール名が一致（"tool" そのもの、または "tool[...]" の形）すれば Active、
+// それ以外は MetadataOnly。引数で操作が変わる複合ツールでは、どれか一つでも Active なら Active になる。
 fn advertised_enforcement_for(tool: &str) -> RiskEnforcement {
     let selector_matches = |selector: &&str| {
         *selector == tool
@@ -878,6 +962,10 @@ fn advertised_enforcement_for(tool: &str) -> RiskEnforcement {
 ///
 /// ツールについて公開する、レビュー済みの最大リスク。実行時の認可は [`classify_tool_call`] を
 /// 使い、複数の操作を持つツールでも型付きの個別操作まで絞り込む。
+///
+/// 【補足】引数を見ずにツール名だけで決める「最大見積もり」。tools/list でクライアント
+/// （AI エージェント側）に公開される。一覧にないツール名は Unclassified になり、
+/// authorize_tool_call_with_context() で拒否される（安全側に倒す fail-closed 設計）。
 pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
     let class = match tool {
         // Public driver/OS metadata with no user-content payload.
@@ -992,6 +1080,13 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
 /// 共通のディスパッチ境界で特定できる、型付きの
 /// 個別操作のリスク。戻り値にはページの本文、セレクター、
 /// 入力テキスト、パスなどのコンテンツを保持しない。
+///
+/// 【補足】引数を見て実際のリスクを決める。例:
+/// - browser_prepare: 既存プロファイル利用なら R2、隔離プロファイルなら R1
+/// - page: get_text / query_dom（読み取り）は R2、それ以外（スクリプト実行など）は R3
+/// - get_desktop_state: screenshot_out_file 指定（ファイルへ書き出し）なら R3、なければ R2
+/// - clipboard_write: テキストだけなら R1、画像／ファイルパス指定なら R3
+/// 個別ルールが無いツールは advertised_risk_for() の結果をそのまま使う。
 pub fn classify_tool_call(tool: &str, args: &Value) -> RiskAssessment {
     match tool {
         "browser_prepare" => {
@@ -1120,6 +1215,8 @@ pub fn classify_tool_call(tool: &str, args: &Value) -> RiskAssessment {
                 operation_sensitive: confirmed,
             }
         }
+        // 【補足】`tool if 条件 =>` はマッチガード。デスクトップ入力系ツールは公開時のリスク区分を
+        // 使いつつ、desktop_input アダプターで実際に検査されるので enforcement を Active に上書きする。
         tool if DESKTOP_INPUT_OPERATIONS.contains(&tool) && tool != "replay_trajectory" => {
             let mut risk = advertised_risk_for(tool);
             risk.enforcement = RiskEnforcement::Active;
@@ -1129,6 +1226,8 @@ pub fn classify_tool_call(tool: &str, args: &Value) -> RiskAssessment {
     }
 }
 
+// 【補足】ツール定義に添付する "risk" メタデータ JSON を作る。tool.rs のツール一覧生成や
+// crates/cua-driver/src/proxy.rs から呼ばれ、クライアントがツールの危険度を事前に知るために使う。
 pub fn risk_metadata_json(tool: &str) -> Value {
     let risk = advertised_risk_for(tool);
     serde_json::json!({
@@ -1148,6 +1247,10 @@ pub fn risk_metadata_json(tool: &str) -> Value {
 /// 未知または未レビューのツールはレジストリに渡す前に拒否する。
 /// 移行済みのリソースアダプターは、この調整処理が呼び出し
 /// を受け入れた後に、操作の型に応じて許可を検査する。
+///
+/// 【補足】セッション情報を持たない経路（crates/cua-driver/src/serve.rs、server.rs）向け。
+/// プロセスのレジストリから従来互換（legacy）のコンテキストを取り出し、
+/// authorize_tool_call_with_context() に委譲するだけ。`?` は Err なら即 return する演算子。
 pub fn authorize_tool_call(
     tool: &str,
     args: &Value,
@@ -1165,6 +1268,17 @@ pub fn authorize_tool_call(
 /// コンテキストを受け取る認可処理の入口。そのコンテキストは
 /// プロセスが所有するレジストリから取得する。呼び出し元が
 /// 与えたセッション文字列やツール引数を認可の根拠にはしない。
+///
+/// 【補足】tool.rs のディスパッチ処理から呼ばれる。検査の順序:
+/// 1. enforce_hard_invariants: 自分自身のプロセスを狙う操作は無条件に拒否
+/// 2. コンテキストの有効期限切れなら拒否
+/// 3. policy.rs の機能ポリシー（利用者／管理者ポリシー）で許可範囲を検査
+/// 4. リスク分類が Unclassified（未レビューのツール）なら拒否
+/// 5. bounded モードなのに機能マニフェストが無ければエラー（bounded はマニフェスト前提）
+/// 6. マニフェストがあれば、そのモードで有効か検証し、ツールが Allow かつ引数が範囲内か確認。
+///    Deny / Ask / Undeclared（未宣言）はすべて拒否
+/// ここを通っても、人の同意が必要な操作（RequireGrant）は各リソースアダプター側で別途検査される。
+/// 戻り値の RiskAssessment は後続のアダプター処理で使われる。
 pub fn authorize_tool_call_with_context(
     tool: &str,
     args: &Value,
@@ -1252,6 +1366,9 @@ fn enforce_hard_invariants(
             | "page"
             | "browser_prepare"
     );
+    // 【補足】引数 pid が自分自身のプロセス ID（std::process::id()）と同じなら拒否する。
+    // これがないと、エージェントが認可ダイアログ等のデーモン自身の UI をクリックして
+    // 同意を自己承認できてしまう恐れがある。
     if process_targeting_tool
         && args.get("pid").and_then(Value::as_i64) == Some(i64::from(std::process::id()))
     {
@@ -1263,6 +1380,11 @@ fn enforce_hard_invariants(
     Ok(())
 }
 
+// 【補足】デーモン全体の権限モード。
+// - Standard（既定）: 機密性の高い操作には人の同意が必要
+// - Bounded: 起動時に承認された機能マニフェストの範囲内なら同意なしで自律実行できる
+//   （旧名 "autonomous" も serde の alias で受け付ける）
+// - Unrestricted: 承認を省略する危険なモード。起動時の明示的な承認フラグが必須
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionMode {
@@ -1282,6 +1404,8 @@ impl PermissionMode {
     }
 }
 
+// 【補足】権限モード設定の誤りを表すエラー。thiserror の #[error("...")] で Display の文言を定義する
+// （Java の例外クラス + getMessage() に相当）。起動時検証で返り、デーモンの起動を中止させる。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PermissionModeError {
     #[error("unknown permission mode '{0}'; expected standard, bounded, or unrestricted")]
@@ -1304,6 +1428,9 @@ pub enum PermissionModeError {
     UnrestrictedDisabled,
 }
 
+// 【補足】モード文字列と「危険な承認バイパス」フラグの組み合わせを検証する。
+// 未指定なら standard、"yolo" は unrestricted の別名。unrestricted にはバイパスフラグが必須で、
+// 逆に他のモードにバイパスフラグを付けるのもエラー（意図の食い違いを起動時に検出するため）。
 fn parse_permission_mode(
     configured: Option<&str>,
     dangerous_bypass: bool,
@@ -1325,6 +1452,7 @@ fn parse_permission_mode(
     }
 }
 
+// 【補足】環境変数が "1" / "true" / "yes" / "on"（大文字小文字・前後空白は無視）なら true。
 fn env_flag(name: &str) -> bool {
     std::env::var(name).is_ok_and(|value| {
         matches!(
@@ -1339,6 +1467,9 @@ static CONFIGURED_PERMISSION_MODE: OnceLock<Result<PermissionMode, String>> = On
 /// Return the immutable process permission mode. An unset mode is `standard`.
 ///
 /// プロセスで固定された権限モードを返す。未設定なら `standard` とする。
+///
+/// 【補足】get_or_init により初回呼び出し時だけ環境変数を読み、結果（エラーも含む）を
+/// キャッシュする。以降に環境変数が変わってもモードは変わらない（「起動後は変更不可」の実装）。
 pub fn configured_permission_mode() -> Result<PermissionMode, String> {
     CONFIGURED_PERMISSION_MODE
         .get_or_init(|| {
@@ -1356,6 +1487,11 @@ pub fn configured_permission_mode() -> Result<PermissionMode, String> {
 /// アクションのエンドポイントをバインドする前に、変更不可の認可入力を
 /// すべて検証する。利用者ポリシーが未設定なら従来どおり動作し、
 /// 明示的に設定されたポリシーやモードが無効なら致命的エラーとする。
+///
+/// 【補足】crates/cua-driver/src/main.rs と serve.rs の起動処理から呼ばれ、Err ならデーモンは起動しない。
+/// 検査内容: ポリシーの妥当性 → モードの解析 → 管理者が unrestricted を禁止していないか →
+/// bounded ならマニフェスト必須 → マニフェストがあれば起動時承認が必須（逆に承認だけあるのも不可）→
+/// マニフェストがそのモードで有効か。
 pub fn validate_startup_authorization() -> anyhow::Result<()> {
     crate::policy::validate_configured_policy()?;
     let mode = configured_permission_mode().map_err(anyhow::Error::msg)?;
@@ -1399,6 +1535,11 @@ pub fn status_json() -> serde_json::Value {
 ///
 /// プロバイダーの識別情報はランタイムごとに保持する。直接実行するランタイムごとに
 /// 別々の信頼済みホストを登録できるため、プロセス全体で最初に書き込んだ値を共用しない。
+///
+/// 【補足】tool.rs（同意を仲介する approval_broker のプロバイダー ID を渡す）と serve.rs から呼ばれる。
+/// 権限モード、ポリシーの有無と SHA-256、アダプターの状態一覧、機能マニフェストの概要を 1 つの
+/// JSON にまとめ、最後に session_authorization::status_json() の内容をマージする。
+/// 利用者のコンテンツ（パスや入力文字列など）は含めないので、診断情報として外部に出せる。
 pub fn status_json_with_provider(authorization_host: Option<&'static str>) -> serde_json::Value {
     let authorization_host_assurance = match authorization_host {
         Some(_) => "host_provided",
@@ -1488,10 +1629,17 @@ pub fn status_json_with_provider(authorization_host: Option<&'static str>) -> se
     status
 }
 
+// 【補足】ユニットテスト。#[cfg(test)] によりテストビルド時だけコンパイルされる
+// （Java で src/test に置くテストクラスを同じファイル内に書く Rust の慣習）。
+// 前半は権限モード解析の組み合わせ、中盤はツールごとのリスク分類、
+// 後半はアダプター一覧とステータス出力の整合性を検証する。
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // 【補足】以下 6 件は parse_permission_mode の検証: 既定は standard、bounded はフラグ不要、
+    // autonomous は bounded の別名、unrestricted は承認フラグ必須、承認フラグで他モードを
+    // 弱められない、yolo は承認フラグ付きの unrestricted の別名にすぎない、ことを確認する。
     #[test]
     fn standard_is_the_default() {
         assert_eq!(
@@ -1552,6 +1700,8 @@ mod tests {
         );
     }
 
+    // 【補足】ここからリスク分類のテスト。browser_prepare は公開時に Active と広告され、
+    // 引数により既存プロファイル（R2）と隔離プロファイル（R1）に分かれることを確認する。
     #[test]
     fn browser_prepare_operations_are_actively_enforced() {
         assert_eq!(
@@ -1587,6 +1737,8 @@ mod tests {
         }
     }
 
+    // 【補足】未レビューのツール名は Unclassified となり、認可で必ず拒否される（fail-closed）ことの確認。
+    // 新しいツールを追加してリスク表への登録を忘れても、勝手に実行可能にならないことを保証する。
     #[test]
     fn unknown_tools_are_unclassified_and_denied() {
         let error = authorize_tool_call("new_unreviewed_tool", &serde_json::json!({}))
@@ -1612,6 +1764,8 @@ mod tests {
         assert!(!risk.operation_sensitive);
     }
 
+    // 【補足】paste / select_text が desktop_input と同じ扱い（R1・Active）で、
+    // 自プロセスを対象にすると不変条件で拒否されることを確認する。
     #[test]
     fn native_text_operations_use_the_existing_desktop_input_adapter() {
         for tool in ["paste", "select_text"] {
@@ -1625,6 +1779,8 @@ mod tests {
         }
     }
 
+    // 【補足】スクリーンショットをファイルへ書き出す場合は「外部への持ち出し（egress）」として
+    // R3 に上がり、書き出さない観測だけなら R2 のままであることを確認する。
     #[test]
     fn screenshot_file_output_is_classified_as_egress() {
         for tool in ["get_desktop_state", "get_window_state"] {
@@ -1643,6 +1799,8 @@ mod tests {
         }
     }
 
+    // 【補足】クリップボード: 読み取り R2、テキスト書き込み R1、ローカルファイル（画像/ファイルパス）
+    // を使う書き込み R3、と引数で区分が変わることを確認する。
     #[test]
     fn clipboard_risk_distinguishes_reads_text_writes_and_local_files() {
         let read = classify_tool_call("clipboard_read", &serde_json::json!({}));
@@ -1679,6 +1837,8 @@ mod tests {
         assert_eq!(advertised_risk_for("verify_state").class, RiskClass::R2);
     }
 
+    // 【補足】check_permissions は prompt=true（OS の権限ダイアログを出す）のときだけ R2 になり、
+    // 単なる状態確認は R0 であることを確認する。
     #[test]
     fn os_permission_prompt_is_argument_sensitive() {
         for args in [serde_json::json!({}), serde_json::json!({"prompt": false})] {
@@ -1696,6 +1856,8 @@ mod tests {
         );
     }
 
+    // 【補足】pid にテスト実行中の自プロセス ID を渡した click が拒否されることで、
+    // enforce_hard_invariants の自己防衛が認可の入口から効いていることを確認する。
     #[test]
     fn process_targeted_tools_cannot_target_the_authorization_daemon() {
         let error = authorize_tool_call(
@@ -1706,6 +1868,9 @@ mod tests {
         assert!(error.to_string().contains("authorization process"));
     }
 
+    // 【補足】アダプター一覧の整合性: ID の重複なし、セレクターが空でない、従来の state が
+    // standard モードの値と一致する、状態別 ID の並びが期待どおり、既存プロファイルの有効期限
+    // （無操作 30 分・絶対 8 時間）と拒否コードが仕様どおり、をまとめて確認する。
     #[test]
     fn enforcement_inventory_is_unique_and_truthful() {
         let mut ids = std::collections::BTreeSet::new();
@@ -1779,6 +1944,9 @@ mod tests {
         assert_eq!(existing.refusal_code, Some("browser_consent_required"));
     }
 
+    // 【補足】AdapterProfileBehavior::for_mode の対応表が製品仕様どおりかを検証する。
+    // 例: 既存プロファイルは standard で同意必須、プロセス制御は standard で拒否、
+    // 無制限スクリプトは bounded で拒否、OS 権限ダイアログは unrestricted でも拒否。
     #[test]
     fn adapter_mode_behavior_matches_the_product_contract() {
         let behavior = |id: &str, mode| {
@@ -1828,6 +1996,9 @@ mod tests {
         );
     }
 
+    // 【補足】「マニフェストを追加しても権限が広がることはない（単調性）」の検証。
+    // authority は Deny=0 < RequireGrant=1 < Allow=2 の強さで、マニフェスト適用後の強さが
+    // 適用前を超えないことを全組み合わせで確かめる。
     #[test]
     fn adding_a_manifest_is_monotonic_for_standard_and_unrestricted_profile_behavior() {
         let authority = |behavior| match behavior {
@@ -1871,6 +2042,10 @@ mod tests {
         }
     }
 
+    // 【補足】一時ファイルに書いたマニフェスト（pid 42 / window_id 7 の既存プロファイルだけ許可）を
+    // 読み込み、standard モードのコンテキストで認可する。window_id 7 は通り、8 は
+    // 「マニフェスト範囲外」で拒否されることから、同意の確認より先にマニフェストの範囲検査が
+    // 行われることを確認している。
     #[test]
     fn standard_manifest_scope_is_checked_before_existing_profile_approval() {
         use std::io::Write as _;
@@ -1913,6 +2088,9 @@ mod tests {
             .contains("outside the capability manifest"));
     }
 
+    // 【補足】enforcement_adapters_for_call が呼び出しごとに正しいアダプターの組を返すかの網羅テスト。
+    // 1 つの呼び出しに複数アダプター（観測 + ファイル出力など）が重なるケースと、
+    // 該当なし（空）のケース（page の未知アクション、confirm なしの install_ffmpeg など）を確認する。
     #[test]
     fn exact_call_inventory_composes_overlapping_resource_boundaries() {
         let ids = |tool, args: Value| {
@@ -2028,6 +2206,9 @@ mod tests {
         }
     }
 
+    // 【補足】status_json の各サマリーが ENFORCEMENT_ADAPTERS から導出されていること、
+    // プロバイダー指定の有無で authorization_host_assurance が変わること、
+    // セッション認可側（session_authorization）の既定ステータスがマージされていることを確認する。
     #[test]
     fn status_derives_adapter_summaries_from_the_inventory() {
         let status = status_json();

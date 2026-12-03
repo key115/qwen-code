@@ -1,4 +1,11 @@
 package com.alibaba.qwen.code.managedagent;
+// 【補足】このファイルの役割: Web Shell（ブラウザ UI）から Session の使用モデルを選ぶ機能
+// （ホストが公開するモデルカタログ model-a / model-b から選択し、リビジョン付きで保存する）を検証するテスト。
+// - 選択は ma_session の model_id / model_revision に保存され、各 Turn は受付時点の選択を固定（pin）して実行する。
+// - 変更 API（changeWebShellSessionModel）は冪等性キー・期待リビジョン（楽観的排他）・権限・Session 状態を確認する。
+// - Session 作成時に初期モデルを指定するケース、子 Session に親の選択が引き継がれないこと、
+//   コンテキスト使用量の診断データとの関係、テナント配置ロックを待たないことも確認する。
+// HarnessConnector はモックで、supportsModelSelection() などの機能対応を切り替えて振る舞いを確かめる。
 
 import com.alibaba.qwen.code.daemon.SubmitHarnessTurn;
 import com.alibaba.qwen.code.managedagent.config.ManagedAgentProperties;
@@ -61,6 +68,8 @@ class ManagedModelSelectionTest {
     private ManagedAgentService service;
     private HarnessConnector harness;
 
+    // 【補足】準備: テナントごとにワークスペース ws と actor の OWNER 権限を登録し、カタログ付きのストアと
+    // サービスを作って、Session を 1 つ作成する（モデル未選択＝リビジョン 0）。
     @BeforeEach
     void setup() {
         tenant = UUID.randomUUID().toString();
@@ -76,6 +85,10 @@ class ManagedModelSelectionTest {
                 "qwen-code", null, null, null, List.of(), new WorkspaceSelection("ws", "."))).sessionId();
     }
 
+    // 【補足】承認モード 3 種それぞれで、初期モデル付き・最初の入力付きで Session を作成したとき:
+    // 1. エージェント ID は既定の qwen-code のまま、承認モードは指定どおり、最初の Turn にモデル（リビジョン 1）が固定される。
+    // 2. Turn の承認モード・承認リビジョン（0）も固定される。
+    // 3. 後で Harness がモデル選択非対応になっても、同じキーの再送は同じ Session を返す。モデルを変えた再送は idempotency_conflict。
     @ParameterizedTest
     @ValueSource(strings = {"default", "auto-edit", "yolo"})
     void creationFreezesPublishedModelAndApprovalBeforeFirstTurn(String mode) {
@@ -108,6 +121,9 @@ class ManagedModelSelectionTest {
         }
     }
 
+    // 【補足】初期モデル指定と、公開の子エージェント機能（public child agents）の受付が両立することを確認する。
+    // 作成時に Harness が子エージェント対応なら publicChildAgentsVersion=1、非対応なら 0 で固定され、
+    // 後で対応状況が変わっても再送は同じ Session・同じ値を返す（作成時の判断を後から変えない）。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void initialModelSelectionPreservesPublicChildAdmission(boolean childrenSupported) {
@@ -138,6 +154,9 @@ class ManagedModelSelectionTest {
                 .isEqualTo(childrenSupported ? 1 : 0);
     }
 
+    // 【補足】作成時の初期モデル指定が拒否されるケース: カタログに無いモデル → unsupported_model、Harness 非対応 →
+    // unsupported_feature、カスタムエージェント（agent-custom）との組み合わせ → unsupported_feature。
+    // いずれも Session は作られない。Session オプション照会ではモデル選択対応と表示される。
     @Test
     void initialModelRefusesUnsupportedCatalogCapabilityAndCustomAgentWithoutCreatingSession() {
         int before = jdbc.queryForObject("SELECT COUNT(*) FROM ma_session WHERE tenant_id=?", Integer.class, tenant);
@@ -157,6 +176,9 @@ class ManagedModelSelectionTest {
         assertThat(service.queryWebShellSessionOptions(tenant, "actor", "qwen-code").modelSelectionSupported()).isTrue();
     }
 
+    // 【補足】モデル一覧はホストのカタログ（model-a, model-b）だけ。選択を変えるとリビジョン 1 で保存され、
+    // エージェント ID・リビジョン・定義ダイジェスト・承認モードは変わらない（モデルだけを差し替える）。
+    // 新しいストアからの読み出し・Session 概要・Session 一覧のいずれにも同じ選択が反映される。
     @Test
     void publishesOnlyHostCatalogAndPersistsSelectionWithoutChangingAgentIdentity() {
         var before = store.requireSession(tenant, session);
@@ -180,6 +202,8 @@ class ManagedModelSelectionTest {
                 .satisfies(row -> assertThat(row.modelSelection()).isEqualTo(changed.modelSelection()));
     }
 
+    // 【補足】親で model-a を選んでから子 Session（workflow_launch）を作っても、子の Session も最初の Turn もモデル未選択
+    // （null / リビジョン 0）で、親の選択は親にだけ残ることを確認する。
     @Test
     void workflowChildFirstTurnDoesNotInheritTheParentsSelectedModel() {
         change("actor", "selected-parent", "model-a", 0);
@@ -198,6 +222,8 @@ class ManagedModelSelectionTest {
                 .containsEntry(session, new WebShellModelSelection("model-a", 1));
     }
 
+    // 【補足】完了済み変更の再送は、現在のカタログ（空）・権限（READER へ降格）・Harness 非対応・リビジョンの判定より先に
+    // 「再生」として当時の結果を返す。現在の選択（model-b, リビジョン 2）は変わらない。同じキーで内容を変えると idempotency_conflict。
     @Test
     void completedReplayPrecedesCurrentCatalogRoleAndRevisionGates() {
         var original = change("actor", "first", "model-a", 0);
@@ -216,6 +242,8 @@ class ManagedModelSelectionTest {
                         error -> assertThat(error.getCode()).isEqualTo("idempotency_conflict"));
     }
 
+    // 【補足】冪等性キーは利用者（actor）ごとの名前空間: actor と operator が同じキー "shared" を使っても別の変更として扱われる。
+    // operator のアクセス権を消すと、自分の過去の変更の再送でも session_not_found（読めない人には再生も見せない）。
     @Test
     void actorsHaveIndependentKeysAndRevocationCannotReplayWithoutReadAccess() {
         change("actor", "shared", "model-a", 0);
@@ -225,6 +253,9 @@ class ManagedModelSelectionTest {
         assertCode(() -> change("operator", "shared", "model-b", 1), "session_not_found");
     }
 
+    // 【補足】実行中（RUNNING）の Turn があっても選択は変更でき、実行中の Turn は受付時のモデル（model-a, 1）のまま。
+    // 完了後もその Turn の記録は model-a。次に受け付けた Turn は新しい選択（model-b, 2）を使う。
+    // 最初の Turn の再送は再生扱いになり、新しいモデルで作り直されない。
     @Test
     void activeTurnPinsItsModelAndFutureTurnsTakeTheNewSelection() {
         change("actor", "first", "model-a", 0);
@@ -252,6 +283,7 @@ class ManagedModelSelectionTest {
                 "digest-a", session, input, SubmitHarnessTurn.computePayloadDigest(input))).replayed()).isTrue();
     }
 
+    // 【補足】承認待ち（requested 状態の ACTION レコード）があってもモデル変更はブロックされず、承認待ちの状態も変わらない。
     @Test
     void pendingApprovalDoesNotBlockFutureModelSelectionOrResolveTheAction() {
         jdbc.update("INSERT INTO ma_session_record (tenant_id,session_id,"
@@ -334,6 +366,11 @@ class ManagedModelSelectionTest {
                 .isEqualTo(new WebShellModelSelection("model-a", 1));
     }
 
+    // 【補足】変更が拒否される各ケースと期待するエラーコード（拒否時は受付記録 SET_MODEL を残さず、選択も保存されない）:
+    // reader=READER 権限 → session_operation_forbidden、stranger=権限なし → session_not_found、protocol=Harness 非対応 →
+    // unsupported_feature、model=カタログ外 → unsupported_model、revision=期待リビジョン不一致 → model_selection_conflict、
+    // closed=CLOSED の Session → session_state_conflict、recovery（Session 復旧待ち）/ turn-recovery（Turn 復旧待ち）/
+    // cwd（作業ディレクトリ変更の操作中）→ session_context_busy。
     @ParameterizedTest
     @ValueSource(strings = {"reader", "stranger", "protocol", "model", "revision", "recovery", "turn-recovery", "cwd", "closed"})
     void refusesUnpublishedUnauthorizedOrBusyChangesWithoutAReceipt(String shape) {
@@ -376,6 +413,8 @@ class ManagedModelSelectionTest {
         assertThat(store.findModelSelections(tenant, List.of(session))).isEmpty();
     }
 
+    // 【補足】同じ期待リビジョン 0 で 2 スレッドが同時に変更すると、片方だけが成功（リビジョン 1）し、
+    // もう片方は model_selection_conflict になる（楽観的排他で二重に勝たない）。
     @Test
     void concurrentChangesCannotBothWinTheSameRevision() throws Exception {
         CountDownLatch start = new CountDownLatch(1);
@@ -395,6 +434,11 @@ class ManagedModelSelectionTest {
         }
     }
 
+    // 【補足】Session 概要の読み出し中にモデル選択が確定した場合の整合性を確認する。
+    // 1. コンテキスト使用量（hosted_context_usage）の記録を用意し、読み出せる状態にする。
+    // 2. Mockito の spy で findModelSelections() の呼び出し直前に選択変更を割り込ませる。
+    // 3. 概要には新しい選択（model-a, 1）が載り、変更前のモデルのコンテキスト情報は返さない（null）。
+    //    古いモデルのトークン使用量を新しいモデルのものとして見せないため。
     @Test
     void aSelectionCommittedDuringSummaryReadCannotReviveThePreviousContext() {
         byte[] bytes = "{\"version\":1,\"model\":\"model-a\",\"attempts\":[{\"promptTokenCount\":12,\"contextWindowSize\":100}]}"
@@ -418,6 +462,11 @@ class ManagedModelSelectionTest {
         assertThat(summary.modelContext()).isNull();
     }
 
+    // 【補足】モデル切り替え時のコンテキスト使用量レコードの扱い（kind で旧形式 v1 と診断付き v2 を切り替える）:
+    // - v1: 切り替えでレコードを削除する（0 件）。
+    // - v2（診断データ付き）: レコードは残すが settled_at を NULL にして「古い（stale）」印を付ける。
+    // その後、新しい使用量（new-usage, リビジョン 2）が記録された状態で過去の変更 again-a を再送しても、
+    // 再生では無効化処理を再実行せず、新しい使用量を消したり stale に戻したりしないことを確認する。
     @ParameterizedTest
     @ValueSource(strings = {"managed-hosted-model-usage", "managed-hosted-model-usage-v2"})
     void switchingPreservesStaleDiagnosticsAndNeverReplaysInvalidation(String kind) throws Exception {
@@ -464,6 +513,7 @@ class ManagedModelSelectionTest {
                 Long.class, tenant, session)).isEqualTo(2);
     }
 
+    // 【補足】ストアを作る補助メソッド。catalog=true ならモデルカタログ（model-a, model-b）を設定し、false なら空にする。
     private ManagedAgentStore store(boolean catalog) {
         var properties = new ManagedAgentProperties();
         properties.getHarness().setWorkspaceFilesEnabled(true);
@@ -486,6 +536,8 @@ class ManagedModelSelectionTest {
         return new ManagedAgentService(source, new RequestDigests(), mock(HarnessCoordinator.class), harness, registry, new com.alibaba.qwen.code.managedagent.harness.SdkHarnessRules());
     }
 
+    // 【補足】別接続でテナントの配置ロック（Runtime の配置を直列化するためのロック、lockPlacementDomain）を握ったままでも、
+    // モデル変更はそのロックを待たずに完了することを確認する（無関係な重いロックでモデル変更が止まらないように）。
     @Test
     void modelChangeDoesNotWaitForTheTenantPlacementGuard() throws Exception {
         try (var holder = java.util.Objects.requireNonNull(jdbc.getDataSource()).getConnection()) {
@@ -500,6 +552,7 @@ class ManagedModelSelectionTest {
         }
     }
 
+    // 【補足】同様に、配置ロック中でもワークスペース Session の作成はブロックされない。
     @Test
     void workspaceSessionCreationDoesNotWaitForTheTenantPlacementGuard() throws Exception {
         try (var holder = java.util.Objects.requireNonNull(jdbc.getDataSource()).getConnection()) {
@@ -516,6 +569,8 @@ class ManagedModelSelectionTest {
         }
     }
 
+    // 【補足】以下は補助メソッド: change()=指定の利用者・冪等性キー・モデル・期待リビジョンで選択を変更、
+    // grant()=ワークスペース権限を付け直す、transaction()=TransactionTemplate、assertCode()=エラーコードの確認。
     private WebShellModelChangeResult change(String actor, String key, String model, long revision) {
         return transaction().execute(status -> service.changeWebShellSessionModel(tenant, actor, session, key, model, revision));
     }

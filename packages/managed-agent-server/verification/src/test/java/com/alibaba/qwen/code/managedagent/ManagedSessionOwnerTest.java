@@ -1,4 +1,9 @@
 package com.alibaba.qwen.code.managedagent;
+// 【補足】このファイルの役割: Session を作成するすべての経路で、所有者（owner_actor_key）が作成者
+// （creator_actor_key）と同じ値で ma_session テーブルに書き込まれることを検証するテスト。
+// 所有者は後で「誰がこの Session を読める／操作できるか」の判定に使われるため、作成経路ごとに漏れがあると
+// 認可が崩れる。Spring は起動せず、H2（MySQL 互換モード）＋ Flyway マイグレーションで本番と同じスキーマを作り、
+// VerificationFixtures.managedAgentStore() でストアを直接組み立てる。
 
 import com.alibaba.qwen.code.managedagent.config.ManagedAgentProperties;
 import com.alibaba.qwen.code.managedagent.contracts.session.SessionCreationCommand;
@@ -21,6 +26,12 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class ManagedSessionOwnerTest {
+    // 【補足】検証する 3 つの作成経路:
+    // 1. ワークスペース付き作成 insertWorkspaceSessionCommand（actor 指定あり）→ owner = creator = "actor"。
+    //    事前に ma_workspace と ma_workspace_access（actor に OPERATOR 権限）を INSERT しておく必要がある。
+    // 2. 従来の insertSessionCommand（actor 指定あり）→ owner = creator（この時点で一致する行が 2 件）。
+    // 3. actor 無しのオーバーロード（匿名作成）→ owner も creator も NULL（1 件）。
+    // actor ID は DB 上ではバイト列（byte[]、UTF-8）で保存されている点に注意。
     @Test
     void writesTheOwnerAsTheCreatorOnEveryCreationPath() {
         JdbcDataSource source = new JdbcDataSource();

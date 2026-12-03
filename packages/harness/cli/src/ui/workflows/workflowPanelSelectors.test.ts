@@ -13,6 +13,20 @@ import {
   getWorkflowRailSummary,
 } from './workflowPanelSelectors.js';
 
+// 【補足】このファイルの役割: workflowPanelSelectors.ts のテスト。ワークフロー（複数のサブエージェントを
+// フェーズごとに動かす仕組み）の実行状態 WorkflowUnifiedTask を、TUI のパネル
+// （ui/components/WorkflowPanel.tsx）やサイドレール（AgentSessionRail.tsx）向けの表示用データに
+// 変換するセレクター関数を検証する。
+
+// 【補足】2 フェーズ（Scope / Search）・2 エージェントの実行中タスクを作るヘルパー。progress は
+// イベントの時系列ログで、次の状況を表す:
+//   - フェーズ 1 の開始イベント
+//   - エージェント 1（scope）: 完了（done）。モデル名や出力パスなどの詳細情報付き
+//   - エージェント 2（search:docs）: start イベントの後に progress イベント。同じ index のイベントは
+//     セレクター側で 1 つに合成される（progress に無い prompt 等は start の値を引き継ぐ）
+// startTime=1_000、最後の進捗が 30_500 なので、now=31_000 なら経過 30 秒になる。
+// 数値の `1_000` は桁区切り付きの数値リテラル（Java の 1_000 と同じ）。
+
 function makeTask(): WorkflowUnifiedTask {
   return {
     id: 'wf-task',
@@ -94,6 +108,10 @@ function makeTask(): WorkflowUnifiedTask {
 
 describe('workflowPanelSelectors', () => {
   it('builds phase and agent view models with detail metadata', () => {
+    // 【補足】フェーズごとの完了数・状態（Scope は done、Search は running）、エージェントごとの詳細
+    // （start と progress の合成結果を含む）が正しく組み立てられることを確認。
+    // 最後の not.toContain('36000') は、タスク全体の合計トークン数（totalTokens）をビューに
+    // 持ち込まない（表示しない）仕様の確認。
     const view = buildWorkflowRunView(makeTask(), 31_000);
 
     expect(view.name).toBe('Deep Research');
@@ -140,6 +158,7 @@ describe('workflowPanelSelectors', () => {
   });
 
   it('filters agents by phase', () => {
+    // 【補足】パネルのフェーズ絞り込み（フェーズ ID は 1 始まりの文字列）で、該当フェーズのエージェントだけが返る。
     const view = buildWorkflowRunView(makeTask(), 31_000);
 
     expect(filterWorkflowAgentsByPhase(view, '1').map((a) => a.label)).toEqual([
@@ -151,6 +170,7 @@ describe('workflowPanelSelectors', () => {
   });
 
   it('builds rail summary without tokens', () => {
+    // 【補足】サイドレールの 1 行要約は名前・説明・完了数・経過時間（"30s"）だけで、トークン情報を含まない。
     const summary = getWorkflowRailSummary(makeTask(), 31_000);
 
     expect(summary).toMatchObject({
@@ -165,6 +185,8 @@ describe('workflowPanelSelectors', () => {
   });
 
   it('freezes elapsed time at the pause transition', () => {
+    // 【補足】一時停止（paused）したタスクは endTime で経過時間を止める。now=99_000 でも
+    // 12_500 - 1_000 = 11_500ms（表示 "11s"）のまま増えないことを確認する。
     const task = makeTask();
     task.status = 'paused';
     task.endTime = 12_500;

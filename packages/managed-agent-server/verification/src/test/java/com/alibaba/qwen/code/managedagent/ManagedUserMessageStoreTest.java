@@ -50,6 +50,17 @@ import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: ユーザーメッセージキュー（エージェントのターン実行中に送られた追加入力を
+// 順番に溜め、次のターンで配送する仕組み）の永続化実装 JdbcManagedUserMessageStore
+// （persistence モジュール）を、Spring Boot コンテキスト上で H2 DB を使って検証するテスト。
+// システムプロパティ qwen.queue-test.* を渡すと別の DB（MySQL 等）で実行でき、サブクラス
+// ManagedUserMessageMySqlIT が実 MySQL 版として同じテストを再利用している。
+// 【補足】テスト全体の前提:
+// - @Transactional により各テストは 1 トランザクション内で実行され、終了時にロールバックされる
+//   （＝テスト間でデータが残らない）。一部のテストは独自の TransactionTemplate で入れ子/別トランザクションを作る。
+// - 用語: queued（キュー待ち）→ claimed（ターンに取り込まれた）→ consumed（ジャーナルにコミットされ消費済み）。
+//   withdrawn（撤回）と recovery_blocked（配送されたか不明で、自動回復を止めている状態）もある。
+// - 冪等キー（idempotency key）が同じ要求は記録済みの結果を再生し、内容が違えば idempotency_conflict になる。
 @SpringBootTest(properties = {
         "spring.datasource.url=${qwen.queue-test.jdbc-url:jdbc:h2:mem:managed-user-message-queue;"
                 + "MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE}",
@@ -78,6 +89,9 @@ class ManagedUserMessageStoreTest {
     private JdbcManagedUserMessageStore messages;
     private String session;
 
+    // 【補足】各テストの前に新しいセッションを作り、テスト対象の JdbcManagedUserMessageStore を組み立てる。
+    // ManagedAgentService はモックにして「キュー機能が有効」と答えさせ、入力変換（userMessageInput）だけは
+    // 本物のサービスに委譲する。これでキューの永続化ロジックだけを独立して検証できる。
     @BeforeEach
     void setUp() {
         session = agents.createSession(TENANT, "create-" + UUID.randomUUID(),
@@ -89,6 +103,9 @@ class ManagedUserMessageStoreTest {
         messages = com.alibaba.qwen.code.managedagent.VerificationFixtures.configure(new JdbcManagedUserMessageStore(jdbc, json, digests, queueAgents));
     }
 
+    // 【補足】外部ワークスペース用ツールプロファイル（EXTERNAL_FILES）のセッションでは添付ファイル入力を扱えないため、
+    // submit / edit の時点で workspace_unavailable として拒否し、キューに不正な入力（後で処理できず詰まる要素）を
+    // 入れないことを検証する。拒否後もキューの状態は変わらず、テキスト入力なら通常どおり配送される。
     @Test
     void refusesExternalAttachmentsBeforeSubmitOrEditCanPoisonTheQueue() {
         jdbc.update("UPDATE ma_session SET tool_profile = ? WHERE tenant_id = ? AND session_id = ?",
@@ -111,6 +128,8 @@ class ManagedUserMessageStoreTest {
                 .containsExactly("edited", "second");
     }
 
+    // 【補足】外部プロファイル以外では添付ファイルの submit / edit が従来どおり使え、input_file が
+    // resource 型ブロックに変換されることを検証する（上のテストの拒否が過剰に効いていないことの確認）。
     @Test
     void preservesAttachmentSubmitAndEditForOtherProfiles() {
         List<InputBlock> attachment = List.of(new InputBlock("input_file", "contents", "text/plain", null, "notes.txt"));
@@ -123,6 +142,9 @@ class ManagedUserMessageStoreTest {
                 .extracting(Message::id).containsExactly(first.id(), second.id());
     }
 
+    // 【補足】ロック順序の検証。キュー操作は ma_session 行を先にロックしてから ma_turn を扱う必要がある
+    // （他の処理と順序が逆だとデッドロックになる）。StoreLockTrace でロック取得順を記録し、
+    // assertSessionBeforeTurn で「セッション → ターン」の順になっていることを確かめる。
     @Test
     void queueCommandsLockTheirSessionBeforeReconcilingTurns() {
         var source = new org.springframework.jdbc.datasource.DriverManagerDataSource(
@@ -144,6 +166,8 @@ class ManagedUserMessageStoreTest {
         trace.assertSessionBeforeTurn(TENANT, session);
     }
 
+    // 【補足】メッセージが FIFO（先入れ先出し）で sequence 1, 2 と採番されること、同じキーの再送は当時のスナップショットを
+    // そのまま返して二重登録しないこと、同じキーで内容を変えると idempotency_conflict になることを検証する。
     @Test
     void persistsFifoAndReplaysOriginalCommandSnapshotWithoutDuplicateAdmission() {
         Command first = submit("first");
@@ -159,6 +183,8 @@ class ManagedUserMessageStoreTest {
         assertCode("idempotency_conflict", () -> command("first-key", submit("changed")));
     }
 
+    // 【補足】セッションを閉じた後でも、既に受理済みのキーの再送は記録済み結果を返す（クライアントの再試行が
+    // 失敗扱いにならない）が、新しいキーの要求は session_not_active で拒否されることを検証する。
     @Test
     void replaysCommittedReceiptAfterSessionClosesButRefusesFreshCommands() {
         Command first = submit("first");
@@ -170,6 +196,11 @@ class ManagedUserMessageStoreTest {
         assertCode("session_not_active", () -> command("new-key", first));
     }
 
+    // 【補足】キューとターン受付の境界（barrier）を検証する:
+    //   1. キューにメッセージが残っている間は、通常のターン送信は user_message_queue_pending で拒否される
+    //      （キューを追い越して別の入力が先に実行されるのを防ぐ）。
+    //   2. claimed にしたメッセージを "user-queue:<id>" キーで投入するとターンとして受理される。
+    //   3. 会話境界（mainInputBoundary、サイドクエリ会話が本線入力のどこまでを見たか）は 1 のまま二重に進まない。
     @Test
     void admitsClaimedSeedThroughTheRealSchemaAdapterAndKeepsTheQueueBarrier() throws Exception {
         seedConversationBoundary();
@@ -187,6 +218,8 @@ class ManagedUserMessageStoreTest {
         assertThat(conversationBoundary()).isEqualTo(1);
     }
 
+    // 【補足】キーが "user-queue:" で始まっていても、実際にキュー由来でない通常入力なら会話境界を正しく進めることを検証する
+    // （キーの見た目だけでキュー由来と誤判定しないこと）。
     @Test
     void ordinaryInputWithAQueueLikeIdempotencyKeyStillAdvancesTheBoundary() throws Exception {
         seedConversationBoundary();
@@ -196,6 +229,9 @@ class ManagedUserMessageStoreTest {
         assertThat(conversationBoundary()).isEqualTo(1);
     }
 
+    // 【補足】別接続（holder）がテナントの配置ロック（placement domain、ランタイム割り当て用のロック）を保持している間でも、
+    // startNext が次のキューメッセージをターンとして開始でき、メッセージが claimed になることを検証する。
+    // この配置ロックを待つ実装だとキュー処理が止まってしまうため。
     @Test
     void startsTheNextQueuedTurnWhileTheTenantPlacementGuardIsHeld() throws Exception {
         Message first = command("guarded", submit("guarded")).messages().getFirst();
@@ -219,6 +255,9 @@ class ManagedUserMessageStoreTest {
         });
     }
 
+    // 【補足】edit は順番（sequence）を保ったまま内容とリビジョンだけを更新すること、古いリビジョン指定の
+    // edit / withdraw は user_message_conflict で拒否されること（楽観的排他制御、optimistic locking）、
+    // 正しいリビジョンなら撤回できることを検証する。
     @Test
     void editsInPlaceAndRejectsStaleRevisionBeforeWithdrawing() {
         Message first = command("first", submit("first")).messages().getFirst();
@@ -239,6 +278,8 @@ class ManagedUserMessageStoreTest {
         assertThat(state(first)).isEqualTo("withdrawn");
     }
 
+    // 【補足】未処理メッセージの上限は 32 件で、33 件目は user_message_queue_full になる。1 件撤回すると空きができて
+    // 追加できるが、sequence は再利用されず 33 になる（採番は単調増加）ことを検証する。
     @Test
     void limitsOutstandingMessagesTo32AndReusesWithdrawnCapacity() {
         Message first = null;
@@ -255,6 +296,11 @@ class ManagedUserMessageStoreTest {
         assertThat(accepted.messages().getLast().sequence()).isEqualTo(33);
     }
 
+    // 【補足】claim と capture（消費確定）を検証する:
+    //   1. 実行中ターンへ全 queued メッセージを取り込み、同じ prompt での再 claim は同じ結果を返す（応答喪失時の再試行に備える）。
+    //   2. claimed のメッセージは撤回できない（既にモデルへ渡っている可能性があるため）。
+    //   3. capture は "<messageId>:<revision>" が一致するときだけ consumed にし、リビジョン違い（:2）は無視する。
+    //   4. 同じものを 2 回 capture しても最初のジャーナル番号（consumed_sequence=8）が保たれる。
     @Test
     void claimsOnlyLiveTurnAndCapturesMatchingVersionOnce() throws Exception {
         Message first = command("first", submit("first")).messages().getFirst();
@@ -278,6 +324,8 @@ class ManagedUserMessageStoreTest {
                 TENANT, session, first.id())).isEqualTo(8);
     }
 
+    // 【補足】ターンが失敗するとキューは一時停止（paused）し、新規メッセージは積めるが配送はされない。
+    // 明示的な resume コマンドの後でだけ再び claim できることを検証する（失敗直後に勝手に次を流さないため）。
     @Test
     void pausesAfterFailureAndRequiresExplicitResumeBeforeNewClaims() {
         command("first", submit("first"));
@@ -291,6 +339,9 @@ class ManagedUserMessageStoreTest {
         assertThat(messages.claim(TENANT, session, prompt, false)).hasSize(2);
     }
 
+    // 【補足】claimed 後にターンが終了済み（COMPLETED）になったが消費確定（capture）が届いていない場合、
+    // メッセージがモデルに届いたか証明できないので recovery_blocked にし、resume も拒否する
+    // （勝手に再送すると二重入力になるおそれがあるため）。
     @Test
     void neverClaimsOnTerminalTurnAndBlocksUnprovenClaimRecovery() {
         Message first = command("first", submit("first")).messages().getFirst();
@@ -306,6 +357,8 @@ class ManagedUserMessageStoreTest {
                 new Command("resume", null, null, null)));
     }
 
+    // 【補足】配送不明（recovery_blocked）のメッセージはユーザーが撤回（discard）でき、その後 resume しても再配送されない。
+    // ただし後から遅れて届いたコミット記録（late receipt）は受け入れて consumed にする（実際には届いていた場合の整合性）。
     @Test
     void discardsUnknownDeliveryWithoutReplayingAndStillAcceptsItsLateReceipt() throws Exception {
         Message first = command("first", submit("first")).messages().getFirst();
@@ -324,6 +377,8 @@ class ManagedUserMessageStoreTest {
         assertThat(state(first)).isEqualTo("consumed");
     }
 
+    // 【補足】ジャーナルの messageId が不正形式（リビジョンなし・数字でない・桁あふれ・0・無関係な ID）でも例外にせず無視し、
+    // 他のコミット処理を壊さないことを検証する。正しい形式が来たときだけ consumed になる。
     @Test
     void ignoresMalformedQueueIdentitiesWithoutBreakingOtherJournalCommits() throws Exception {
         Message first = command("first", submit("first")).messages().getFirst();
@@ -337,6 +392,7 @@ class ManagedUserMessageStoreTest {
         assertThat(state(first)).isEqualTo("consumed");
     }
 
+    // 【補足】対象 prompt のターンが既に完了しているときは何も取り込まず、メッセージは queued のまま、一時停止もしない。
     @Test
     void leavesUnclaimedInputQueuedWhenOnlyACompletedTurnExists() {
         Message first = command("first", submit("first")).messages().getFirst();
@@ -347,6 +403,8 @@ class ManagedUserMessageStoreTest {
         assertThat(query().paused()).isFalse();
     }
 
+    // 【補足】メッセージ登録時とセッションのワークスペース文脈リビジョン（context_revision）が食い違う場合、
+    // 別の前提で書かれた入力をそのまま流さないよう recovery_blocked にしてキューを一時停止することを検証する。
     @Test
     void blocksQueuedInputWhenWorkspaceContextChanges() {
         Message first = command("first", submit("first")).messages().getFirst();
@@ -359,6 +417,7 @@ class ManagedUserMessageStoreTest {
         assertThat(query().paused()).isTrue();
     }
 
+    // 【補足】文脈不一致でブロックされたメッセージは未配送と分かっているので、撤回でき、再配送されないことを検証する。
     @Test
     void withdrawsKnownUndeliveredContextMismatchWithoutReplayingIt() {
         Message first = command("first", submit("first")).messages().getFirst();
@@ -369,6 +428,12 @@ class ManagedUserMessageStoreTest {
         assertThat(state(first)).isEqualTo("withdrawn");
     }
 
+    // 【補足】@EnumSource で CLOSE と DELETE の 2 通りを実行する。セッションの終了/削除操作を受け付けた時点で:
+    //   1. queued のメッセージだけを withdrawn にし（revision は変えない）、claimed / recovery_blocked は残す
+    //      （配送済みかもしれないものは後続の受領記録を待つ）。
+    //   2. queue_revision は 1 回だけ進み、別テナントのキューには影響しない。
+    //   3. 同じ操作の再受付は replayed。操作が失敗しても、その後の retireClosed で二重に撤回しない。
+    //   4. 遅れて届いた受領記録で claimed / recovery_blocked は consumed になるが、撤回済みは withdrawn のまま。
     @ParameterizedTest
     @EnumSource(value = OperationKind.class, names = {"CLOSE", "DELETE"})
     void retiresAtLifecycleAdmissionAndKeepsClaimsThroughFailureAndLateReceipts(OperationKind kind) throws Exception {
@@ -418,6 +483,8 @@ class ManagedUserMessageStoreTest {
         assertThat(queueRevision(session)).isEqualTo(before + 1);
     }
 
+    // 【補足】ターン実行中のセッションの CLOSE は turn_active で拒否され、そのときキューのメッセージは撤回されない
+    // （拒否された操作の副作用が残らないこと）。
     @Test
     void refusesBusyCloseWithoutWithdrawingQueuedInput() {
         Message queued = command("queued", submit("queued")).messages().getFirst();
@@ -429,6 +496,8 @@ class ManagedUserMessageStoreTest {
         assertThat(store.requireSession(TENANT, session).status()).isEqualTo("ACTIVE");
     }
 
+    // 【補足】PROPAGATION_NESTED（セーブポイントを使う入れ子トランザクション）内で CLOSE 受付後に例外を投げ、
+    // セッション状態・メッセージ状態・queue_revision がまとめてロールバックされる（中途半端に残らない）ことを検証する。
     @Test
     void rollsBackLifecycleStatusMessagesAndQueueRevisionTogether() {
         Message queued = command("queued", submit("queued")).messages().getFirst();
@@ -448,6 +517,9 @@ class ManagedUserMessageStoreTest {
         assertThat(queueRevision(session)).isEqualTo(before + 1);
     }
 
+    // 【補足】旧バージョンの挙動で queued のまま残ったメッセージ（UPDATE で再現）も、CLOSE 完了時やアーカイブ解除時に
+    // 撤回されることを検証する。アーカイブ解除はセッションを CLOSED に戻すだけで ACTIVE に再活性化せず、
+    // 同じ解除の再実行では queue_revision を二重に進めない。
     @Test
     void retiresLegacyQueuedInputAtCompletionAndUnarchiveWithoutReactivation() {
         Message queued = command("queued", submit("queued")).messages().getFirst();
@@ -470,6 +542,9 @@ class ManagedUserMessageStoreTest {
         assertThat(queueRevision(session)).isEqualTo(beforeUnarchive + 1);
     }
 
+    // 【補足】ワークスペース付きセッション（親）と子セッション（サブエージェント用）について、
+    // 親の CLOSE / DELETE 受付で親のキューだけが撤回され、子は子自身の終了受付時に撤回されることを検証する。
+    // CLOSE の場合は、さらにアーカイブ → アーカイブ解除でも残留メッセージが撤回され、再実行は冪等であることを確認する。
     @ParameterizedTest
     @EnumSource(value = OperationKind.class, names = {"CLOSE", "DELETE"})
     void retiresWorkspaceAndChildQueuesAtPendingStatus(OperationKind kind) {
@@ -516,6 +591,11 @@ class ManagedUserMessageStoreTest {
         }
     }
 
+    // 【補足】readySessions（次に配送すべきセッション一覧）の検証:
+    //   - 公平性: last_dispatch_at（最後に配送を試みた時刻）が古い順、同順位はテナント・セッション順で最大 32 件。
+    //     attempted で配送試行を記録すると、残りのセッションが次の一覧の先頭に来る。
+    //   - 重複なし: メッセージが複数あっても 1 セッション 1 行（DISTINCT ではなく EXISTS で実現）。
+    //   - 除外: 一時停止中、claimed / recovery_blocked を含む、進行中ターンあり、非 ACTIVE、メッセージ 0 件のセッション。
     @Test
     void readySessionsAreUniqueFairAndExcludeEveryDispatchBarrier() {
         record Ready(String tenant, String session, long dispatched) { }
@@ -562,6 +642,11 @@ class ManagedUserMessageStoreTest {
         assertThat(next.subList(0, 4)).containsExactlyElementsOf(ordered.subList(32, 36));
     }
 
+    // 【補足】互換性のための一括撤回処理 retireClosed の走査を検証する:
+    //   - 1 回の呼び出しで最大 32 キューだけを見る（処理量の上限）。走査クエリは JOIN や状態条件を含まない単純な id 範囲検索。
+    //   - 空のキューやセッション行が消えたキューも読み飛ばしてカーソルを進め、末尾まで行くと 0 に戻る（wrap）。
+    //   - 周回の終端 MAX(id) は周回の開始時だけ取得する。
+    //   - 非 ACTIVE（CLOSING / CLOSED）のセッションの queued メッセージだけを撤回し、queue_revision を 1 進める。
     @Test
     void compatibilitySweepBoundsSourceQueuesAdvancesAcrossEmptyAndMissingSessionsAndWraps() {
         Message active = command("active", submit("active")).messages().getFirst();
@@ -631,6 +716,11 @@ class ManagedUserMessageStoreTest {
         assertThat(maxima).containsExactly(ids.getLast(), ids.getLast());
     }
 
+    // 【補足】周回の終端固定と再訪問を 3 モードで検証する:
+    //   - active: repair-0 は最初 ACTIVE なので撤回されず、後で CLOSED になっても同じ周回では戻らず、次の周回で撤回される。
+    //   - deleted-tail: 周回途中で後半のキュー行が削除されても（ページ 0 件）、周回を正しく終えて次へ進む。
+    //   - rollback: 撤回したトランザクションがロールバックされても、次の周回で再び撤回される（取りこぼさない）。
+    // 途中で新しい行が追加されても、周回の終端は開始時の MAX(id) のままであることも確認する。
     @ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"active", "deleted-tail", "rollback"})
     void compatibilitySweepFreezesRoundAndRevisitsSkippedOrRolledBackRows(String mode) {
@@ -709,11 +799,13 @@ class ManagedUserMessageStoreTest {
                 Long.class, TENANT, "repair-0")).isEqualTo(1);
     }
 
+    // 【補足】以下はテスト用ヘルパー。queueRevision はキューの変更回数（クライアントが差分を検知するための番号）を読む。
     private long queueRevision(String target) {
         return jdbc.queryForObject("SELECT queue_revision FROM ma_user_message_queue WHERE tenant_id = ? AND session_id = ?",
                 Long.class, TENANT, target);
     }
 
+    // 【補足】API を通さずにセッション行・キュー行・queued メッセージ count 件を直接 INSERT する（大量・特殊状態のデータ準備用）。
     private void seedQueue(String tenant, String target, String status, int count) {
         jdbc.update("INSERT INTO ma_session (tenant_id, session_id, agent_id, status, gmt_create, gmt_modified) VALUES (?, ?, 'agent', ?, 0, 0)",
                 tenant, target, status);
@@ -728,6 +820,7 @@ class ManagedUserMessageStoreTest {
         return new Command("submit", null, null, text(text));
     }
 
+    // 【補足】サイドクエリ会話の記録（mainInputBoundary=0）を用意する。conversationBoundary() はその値を読み出す。
     private void seedConversationBoundary() {
         jdbc.update("INSERT INTO ma_session_record (tenant_id,session_id,domain,record_id,"
                         + "revision,record_kind,options_json,gmt_create) VALUES (?,?,?,?,1,'CONVERSATION',?,1)",
@@ -752,6 +845,7 @@ class ManagedUserMessageStoreTest {
         return messages.queryMessages(TENANT, ACTOR, session);
     }
 
+    // 【補足】指定状態のターン行を直接作り、その prompt_id を返す。claim はこの prompt_id でターンを特定する。
     private String turn(String status) {
         String id = "turn-" + UUID.randomUUID();
         String prompt = "prompt-" + UUID.randomUUID();
@@ -768,6 +862,8 @@ class ManagedUserMessageStoreTest {
                 String.class, TENANT, session, message.id());
     }
 
+    // 【補足】ジャーナルにユーザーメッセージがコミットされたことを示すレコード（message.committed）を組み立て、
+    // 本番と同じ JdbcManagedUserMessageStore.capture に渡す。identity は "<messageId>:<revision>" 形式が正。
     private void capture(String identity, long sequence) throws Exception {
         var record = json.valueToTree(Map.of("managedSession", Map.of(
                 "kind", "message.committed", "sequence", sequence,
@@ -775,6 +871,7 @@ class ManagedUserMessageStoreTest {
         JdbcManagedUserMessageStore.capture(jdbc, TENANT, session, List.of(record));
     }
 
+    // 【補足】ManagedAgentException が投げられ、そのエラーコードが期待値であることを確認するヘルパー。
     private void assertCode(String code, org.assertj.core.api.ThrowableAssert.ThrowingCallable action) {
         assertThatThrownBy(action).isInstanceOfSatisfying(ManagedAgentException.class,
                 error -> assertThat(error.getCode()).isEqualTo(code));

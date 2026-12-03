@@ -8,6 +8,21 @@
 import { registerExitCancellation } from './cleanup.js';
 import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
 
+// 【補足】このファイルの役割: cleanup.ts（CLI 終了時の後片付けパイプライン）のテスト。cleanup.ts は
+// 次のような順序で終了処理を行い、最後にプロセスを止める（gracefulExit → exitOrKill）:
+//   1. 初期化処理のキャンセル、各セッションの実行中処理のキャンセル（registerExitCancellation）
+//   2. セッションの後始末（drain）を最大 SESSION_DRAIN_TIMEOUT_MS 待つ
+//   3. 標準入力の読み捨て → 実行中の子プロセス（シェル等）の終了を上限付きで待つ
+//   4. 同期クリーンアップ → SessionEnd フック（ユーザー設定のフック）と通常クリーンアップを同時に開始
+//   5. 登録された Config を破棄 → 最後にアプリ共有コンポーネント（disposeApp）を 1 回だけ破棄
+// さらにシグナル（SIGINT/SIGTERM/SIGHUP）や端末切断（TTY チェック）からの終了も扱う。
+// 終了処理の不具合は「CLI が終了しない」「フックが実行されない」「終了コードが変わる」といった
+// 利用者に直接見える問題になるため、順序・タイムアウト・二重実行防止を細かく検証している。
+//
+// 【補足】モックの意図:
+//   - node:worker_threads の isMainThread を差し替え、メインスレッド / Worker スレッドの両方の挙動を試す
+//   - core はプロセスガード（切り離した子プロセスの監視）やロガー、実行管理サービスだけの軽いモックにする
+
 const threadHost = vi.hoisted(() => ({ isMainThread: true }));
 vi.mock('node:worker_threads', () => threadHost);
 

@@ -5,6 +5,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: toolDisplayProjection.ts の projectToolCallDisplay() の単体テスト。
+// projectToolCallDisplay() は、ツール呼び出し（toolUse: 名前・入力）、記録済みの結果（toolResult）、
+// 実行中の状態（runtime: 状態・ライブ出力・開始時刻など）を受け取り、画面に描画する IndividualToolCallDisplay
+// （状態・説明・結果表示 resultDisplay など）に「射影（projection）」する関数。
+// 呼び出し元は hooks/toolMapping.ts・hooks/useRuntimeProjection.ts・utils/toolResultProjection.ts など。
+// 実行中の表示だけでなく、セッションを再開（resume）したとき保存済みの結果から表示を復元するのにも使われるため、
+// 「保存形式（persisted toolUseResult）から正しく復元できるか」のケースが多い。
+// 用語: toolResult.content はモデルに返す本文、toolResult.toolUseResult はツール固有の構造化された結果（表示用）。
+// CodeMode は、モデルが書いたスクリプトの中から複数のツールを呼ぶ仕組みで、子呼び出し（calls/children）の一覧を表示する。
+
 import { describe, expect, it } from 'vitest';
 import {
   BASH_OUTPUT_TOOL_NAME,
@@ -23,6 +33,10 @@ import {
 import { projectToolCallDisplay } from './toolDisplayProjection.js';
 
 describe('projectToolCallDisplay', () => {
+  // 【補足】CodeMode の子呼び出しのうち、kind: 'business'（コマンドが非ゼロ終了しただけの「業務上の結果」）は
+  // ツール失敗ではないので Success とし、エラー文は notice（お知らせ）として表示すること。
+  // displayStatus（承認待ちなど）があればそれを優先し、totalCalls も保持する。
+  // 結果全体に "error": キーが残らないこと（エラー扱いの表示にならないこと）も確認する。
   it('restores accepted legacy Bash exits as notices and preserves receipt counts and display state', () => {
     const display = projectToolCallDisplay({
       toolUse: { id: 'poll', name: 'CodeMode', input: {} },
@@ -62,6 +76,8 @@ describe('projectToolCallDisplay', () => {
     });
     expect(JSON.stringify(display.resultDisplay)).not.toContain('"error":');
   });
+  // 【補足】isError: true の結果に対する最終状態の決め方。runtime の状態が無い・Success・Error なら Error に、
+  // Cancelled や Executing はそのまま維持する（ハンドラーが完了してもペイロード付きで失敗を報告する場合があるため）。
   it.each([
     [undefined, CoreToolCallStatus.Error],
     [CoreToolCallStatus.Success, CoreToolCallStatus.Error],
@@ -79,6 +95,8 @@ describe('projectToolCallDisplay', () => {
       expect(display.status).toBe(expected);
     },
   );
+  // 【補足】CodeMode のスクリプトがツール検索（toolSearch）を行い、その候補一覧と出力が同じ内容なら（coversOutput: true）、
+  // 出力を summary に重複表示せず空にすること。coversOutput が無ければ出力をそのまま summary に出す。
   it('restores search candidates in place of an output they already show', () => {
     const matches = [{ name: 'mcp__docs__lookup', about: 'Look up a page.', input: '{ title: string; }' }];
     const restore = (coversOutput?: boolean) =>
@@ -102,6 +120,9 @@ describe('projectToolCallDisplay', () => {
     });
     expect(restore()).toMatchObject({ summary: JSON.stringify(matches) });
   });
+  // 【補足】保存済みの CodeMode 結果から表示を復元する。スクリプト（ここでは無限ループ）を再実行せず、記録された結果だけを使うこと。
+  // 子呼び出しの状態変換（cancelled→Cancelled, completed→Success, error→Error）、filePath から args への復元、
+  // summary が「エラー + 部分出力 + 切り詰め表示」の順で組み立てられることを確認する。
   it('restores CodeMode output and child summaries without executing the script', () => {
     const display = projectToolCallDisplay({
       toolUse: {
@@ -159,6 +180,8 @@ describe('projectToolCallDisplay', () => {
     });
   });
 
+  // 【補足】新形式の args（引数のプレビュー）があれば、旧形式の filePath より優先すること。
+  // argsTruncated（引数が長すぎて切り詰めた印）も引き継ぐ。
   it('projects CodeMode parameter previews while preferring them over legacy file paths', () => {
     const display = projectToolCallDisplay({
       toolUse: { id: 'code', name: 'CodeMode', input: {} },
@@ -194,6 +217,7 @@ describe('projectToolCallDisplay', () => {
     });
   });
 
+  // 【補足】args が不正な値（undefined・null・文字列・配列）なら、旧形式の filePath から args を作ること。
   it.each([undefined, null, 'invalid', []])(
     'falls back to legacy CodeMode paths for invalid args %j',
     (args) => {
@@ -216,6 +240,7 @@ describe('projectToolCallDisplay', () => {
     },
   );
 
+  // 【補足】同じセッション内で生成された CodeMode 表示オブジェクト（子の結果付き）は、再構築せずそのまま（参照一致で）使うこと。
   it('prefers the in-session CodeMode display carrying child results', () => {
     const live = {
       isCodeModeDisplay: true as const,
@@ -236,6 +261,7 @@ describe('projectToolCallDisplay', () => {
     });
     expect(display.resultDisplay).toBe(live);
   });
+  // 【補足】実行中のシェルは、ライブ出力の末尾（tail）を結果表示に、総バイト数・総行数を進捗表示（shellProgress）に分けること。
   it.each([undefined, 0, 100])('preserves live output with totalLines=%s', (totalLines) => {
     const display = projectToolCallDisplay({
       toolUse: { id: 'live-bash', name: SHELL_TOOL_NAME, input: {} },
@@ -248,6 +274,8 @@ describe('projectToolCallDisplay', () => {
     expect(display.shellProgress).toEqual({ totalBytes: 1024, totalLines });
   });
 
+  // 【補足】モデルの応答が拒否（refusal）で終わり、ツールの実行結果が確認できなかった場合の「状態不明」表示。
+  // モデル向けの回復指示（content）ではなく、ユーザー向けの汎用ペイロードを表示すること。
   it.each([SHELL_TOOL_NAME, 'mcp__demo__do_thing'])(
     'keeps the generic unknown-execution payload for %s',
     (toolName) => {
@@ -274,6 +302,7 @@ describe('projectToolCallDisplay', () => {
     },
   );
 
+  // 【補足】ユーザーが MCP ツールの実行を拒否した場合、モデル向けの REJECT_MESSAGE ではなく、状態の要約（'User rejected.'）を表示すること。
   it('keeps the status summary for a denied MCP tool call', () => {
     const display = projectToolCallDisplay({
       toolUse: {
@@ -291,6 +320,8 @@ describe('projectToolCallDisplay', () => {
     expect(display.resultDisplay).toBe('User rejected.');
   });
 
+  // 【補足】MCP ツールの結果（テキストと画像のブロック配列）を再開時に表示するとき、画像は '[Image]' に置き換え、
+  // base64 の生データを画面に出さないこと（巨大な文字列で画面が埋まるのを防ぐ）。
   it('renders a resumed MCP semantic block array without exposing base64', () => {
     const display = projectToolCallDisplay({
       toolUse: {
@@ -318,6 +349,8 @@ describe('projectToolCallDisplay', () => {
     expect(display.resultDisplay).not.toContain('SECRET_BASE64');
   });
 
+  // 【補足】TaskStop ツール（バックグラウンドタスクの停止）は、説明に入力 JSON をそのまま出さず 'Stopping task <id>' と表示し、
+  // エラー時はエラー本文を表示すること。
   it('projects TaskStop without exposing raw JSON and preserves errors', () => {
     const display = projectToolCallDisplay({
       toolUse: {
@@ -337,6 +370,7 @@ describe('projectToolCallDisplay', () => {
     expect(display.resultDisplay).toBe('No task found with ID: lin');
   });
 
+  // 【補足】成功時は詳細なメッセージではなく簡潔な 'Task stopped successfully' を表示すること。
   it('projects a concise TaskStop success summary', () => {
     const display = projectToolCallDisplay({
       toolUse: {
@@ -358,6 +392,7 @@ describe('projectToolCallDisplay', () => {
     expect(display.resultDisplay).toBe('Task stopped successfully');
   });
 
+  // 【補足】成功結果の形が不正（task_id / task_type が無い・空・文字列でない）なら、成功と誤表示せず何も表示しないこと。
   it.each([
     ['missing task_id', { task_type: 'local_bash' }],
     ['empty task_id', { task_id: '', task_type: 'local_bash' }],
@@ -381,6 +416,9 @@ describe('projectToolCallDisplay', () => {
     expect(display.resultDisplay).toBeUndefined();
   });
 
+  // 【補足】PowerShell ツールの保存済み結果から表示を復元する各パターン:
+  // 終了コードの解釈文（grep の「一致なし」など）、stdout + stderr の連結、stderr のみ、出力なしの終了コード表示、
+  // バックグラウンド実行（モデルの判断・ユーザーの手動操作・タイムアウト）ごとの案内文とタスク ID。
   it.each([
     [
       {
@@ -425,6 +463,7 @@ describe('projectToolCallDisplay', () => {
     },
   );
 
+  // 【補足】バックグラウンドに移った理由が何であっても、タスク ID と出力（stdout/stderr）の両方を表示すること。
   it.each(['model', 'user', 'timeout'])(
     'retains background identity alongside PowerShell output: %s',
     (backgroundReason) => {
@@ -449,6 +488,7 @@ describe('projectToolCallDisplay', () => {
       expect(display.resultDisplay).toContain('diagnostic');
     },
   );
+  // 【補足】実行中でライブ出力がまだ無くても、開始時刻（startedAt）を表示用に渡すこと（経過時間の表示に使う）。
   it('projects a stable execution start time without requiring live output', () => {
     const display = projectToolCallDisplay({
       toolUse: {
@@ -466,6 +506,8 @@ describe('projectToolCallDisplay', () => {
     expect(display.resultDisplay).toBeUndefined();
   });
 
+  // 【補足】Bash がタイムアウトで強制終了された場合、runtime の状態が Success でも Error として扱い、
+  // 理由（タイムアウト時間は ms または s に整形、不明なら時間なし）を部分出力の前に表示すること。
   it.each([
     {
       stdout: 'partial output',
@@ -511,6 +553,7 @@ describe('projectToolCallDisplay', () => {
     },
   );
 
+  // 【補足】出力ファイルが上限（5GB）を超えて強制終了された場合、その理由を部分出力の前に表示し Error にすること。
   it('projects the output-cap reason before partial Bash output', () => {
     const display = projectToolCallDisplay({
       toolUse: {
@@ -536,6 +579,7 @@ describe('projectToolCallDisplay', () => {
     expect(display.status).toBe(CoreToolCallStatus.Error);
   });
 
+  // 【補足】出力が空でも上限超過の理由だけは表示すること。
   it('projects the output-cap reason when Bash produced no output', () => {
     const display = projectToolCallDisplay({
       toolUse: {
@@ -560,6 +604,8 @@ describe('projectToolCallDisplay', () => {
     );
   });
 
+  // 【補足】ExitPlanMode（プランモードを抜けて実装を始めるかの承認）が却下された場合、ユーザーのフィードバックを表示すること。
+  // 以下 3 件で 却下＋フィードバックあり／却下＋フィードバックなし／承認（プランファイルのパス表示）を確認する。
   it('projects rejected ExitPlanMode feedback from persisted toolUseResult', () => {
     const display = projectToolCallDisplay({
       toolUse: {
@@ -624,6 +670,8 @@ describe('projectToolCallDisplay', () => {
     expect(display.resultDisplay).toBe('Plan approved: /tmp/plan.md');
   });
 
+  // 【補足】Windows 形式のパス（バックスラッシュ区切り）でも、ファイル名部分（file.ts）を正しく取り出すこと。
+  // Linux/macOS 上で Windows のセッション記録を再開する場合などに必要。
   it('projects WriteFile file names from Windows-style persisted paths', () => {
     const display = projectToolCallDisplay({
       toolUse: {
@@ -676,6 +724,8 @@ describe('projectToolCallDisplay', () => {
     });
   });
 
+  // 【補足】ファイル全体の内容を含まない簡易形式の Edit 結果（diff と追加/削除行数のみ）からも表示を作り、
+  // contentOmitted: true で「内容は省略」と示すこと。
   it('renders compact persisted file results without full file contents', () => {
     const display = projectToolCallDisplay({
       toolUse: {
@@ -707,6 +757,7 @@ describe('projectToolCallDisplay', () => {
     });
   });
 
+  // 【補足】画像検索ツールの説明文と、件数入りの結果要約を表示すること。
   it('projects ImageSearch result summaries from persisted toolUseResult', () => {
     const display = projectToolCallDisplay({
       toolUse: {
@@ -731,6 +782,8 @@ describe('projectToolCallDisplay', () => {
     );
   });
 
+  // 【補足】PTY（疑似端末。対話的なプログラムを動かすモード）の Bash 結果は、見出し（pid・画面サイズ・状態）、
+  // コマンド、画面内容を表示し、Markdown として描画しない（コードフェンス ``` で囲まない）こと。
   it('projects Bash PTY screen content from persisted shell result', () => {
     const display = projectToolCallDisplay({
       toolUse: {
@@ -765,6 +818,7 @@ describe('projectToolCallDisplay', () => {
     expect(display.renderOutputAsMarkdown).toBe(false);
   });
 
+  // 【補足】Read ツールでファイル全体を読んだ場合は内容ではなく 'Read 3 lines' のような要約を表示すること。
   it('projects full text Read results as a visible summary', () => {
     const display = projectToolCallDisplay({
       toolUse: {
@@ -790,6 +844,7 @@ describe('projectToolCallDisplay', () => {
     expect(display.resultDisplay).toBe('Read 3 lines');
   });
 
+  // 【補足】一部だけ読んだ場合は読んだ行範囲と総行数（'Read lines 2-3 of 5'）を表示すること。
   it('projects partial text Read results with line range', () => {
     const display = projectToolCallDisplay({
       toolUse: {
@@ -815,6 +870,7 @@ describe('projectToolCallDisplay', () => {
     expect(display.resultDisplay).toBe('Read lines 2-3 of 5');
   });
 
+  // 【補足】BashOutput ツールで PTY に入力を送った結果は、入力のプレビューと画面内容を表示すること。
   it('projects Bash PTY input preview and screen content', () => {
     const display = projectToolCallDisplay({
       toolUse: {
@@ -845,6 +901,7 @@ describe('projectToolCallDisplay', () => {
     expect(display.renderOutputAsMarkdown).toBe(false);
   });
 
+  // 【補足】BashOutput ツールの raw モードでは、出力ファイルのパスと内容をそのまま表示すること。
   it('projects raw Bash output file content', () => {
     const display = projectToolCallDisplay({
       toolUse: {

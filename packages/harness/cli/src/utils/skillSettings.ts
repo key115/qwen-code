@@ -17,15 +17,25 @@ import {
 
 export type { ModifiedScope } from './featureToggleUtils.js';
 
+// 【補足】このファイルの役割: スキルの有効化/無効化を設定ファイルに反映する。
+// 設定の `skills.disabled`（無効化するスキル名の配列）を、指定スコープ（User/Project など）ごとに編集する。
+// 汎用のトグル処理は featureToggleUtils.ts の enableFeature()/disableFeature() にあり、
+// ここではスキル用の「戦略（strategy）」オブジェクトを渡すだけ（Java の Strategy パターンに相当）。
+// 主な呼び出し元: commands/skills/enable.ts・disable.ts、ui/components/SkillBrowser.tsx・SkillDetailView.tsx。
+
 /**
  * Metadata representing the result of a skill settings operation.
  */
 // スキルの設定操作の結果を示すメタデータ。
+// 【補足】Omit<T, 'k'> は型 T から k プロパティを除いた型。汎用の featureName を skillName に名前替えしている。
 export interface SkillActionResult
   extends Omit<FeatureActionResult, 'featureName'> {
   skillName: string;
 }
 
+// 【補足】スキル用のトグル戦略。各関数はスコープごとの `skills.disabled` 配列を読み書きする。
+// - needsEnabling / isExplicitlyDisabled: そのスコープの無効化リストに含まれているか
+// - enable: リストから取り除いて保存 / disable: リストに（重複しないよう）追加して保存
 const skillStrategy: FeatureToggleStrategy = {
   needsEnabling: (settings, scope, skillName) => {
     const scopeDisabled = settings.forScope(scope).settings.skills?.disabled;

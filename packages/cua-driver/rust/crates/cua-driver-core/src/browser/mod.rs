@@ -65,6 +65,17 @@
 //! すべての参照がフレームの文書の識別情報（フレーム ID とローダー ID）を保持し、変更操作の
 //! 前に再確認する。識別情報や能力を裏付けられないフレームは除外または拒否し、推測で補わない。
 
+// 【補足】このファイルの役割: `browser` モジュールの入口（Java のパッケージ宣言＋公開 API の窓口に相当）。
+// - `pub mod` / `mod` でサブモジュールを宣言する。`mod`（pub なし）はクレート外から見えない内部実装、
+//   `#[cfg(test)]` 付きはテストビルド時だけコンパイルされる（mock_cdp はテスト用の偽 CDP サーバー）。
+// - `pub use` で主要な型を再エクスポートし、利用側が `cua_driver_core::browser::BrowserEngine` のように
+//   短いパスで参照できるようにする。
+// - 主な利用側: 各 OS 向けクレート（platform-macos/src/tools/mod.rs、platform-linux/src/tools/impl_.rs、
+//   platform-windows/src/tools/impl_.rs）が `BrowserEngine::new(...)` と `register_browser_tools(...)` を呼び、
+//   ブラウザー操作ツール群を MCP ツールレジストリに登録する。
+// - 用語: CDP = Chrome DevTools Protocol（Chrome 系ブラウザーを外部から操作する WebSocket ベースのプロトコル）。
+//   「バインディング」= ネイティブウィンドウ（pid + window_id）と CDP ターゲット（タブ）の対応付け。
+
 pub mod binding;
 pub mod cdp_ws;
 pub mod download;
@@ -104,6 +115,11 @@ pub use types::{
     NativeWindowInfo, OwnedEndpoint, ProcessFingerprint, Rect,
 };
 
+// 【補足】ブラウザー系ツールの入力 JSON スキーマで使う `session` プロパティの定義を返す。
+// 共通の説明文（cua_driver_contract::MULTI_CALL_SESSION_DESCRIPTION）に、ブラウザーのターゲット・タブ・参照は
+// 解決済みのライフサイクルセッションに属する、という一文を足している。
+// この説明は LLM（エージェント）がツールを呼ぶときに読むため、「同じセッションラベルを毎回付ける」ことを促す役割がある。
+// `pub(crate)` は「このクレート内だけ公開」（Java のパッケージプライベートに近い）。
 pub(crate) fn session_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "string",
@@ -114,6 +130,8 @@ pub(crate) fn session_schema() -> serde_json::Value {
     })
 }
 
+// 【補足】`session` が必須のツール（download.rs、pointer.rs など）向けのスキーマ。
+// 省略可能な場合の「Omit it ...」のような文言を含めず、ターゲットを所有するラベルが必須であることを明示する。
 pub(crate) fn required_session_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "string",
@@ -125,6 +143,9 @@ pub(crate) fn required_session_schema() -> serde_json::Value {
 mod tests {
     use super::*;
 
+    // 【補足】説明文に「短い公開セッションラベルを使う」「毎回繰り返す」という命名ガイダンスと、
+    // ブラウザー固有の説明（ターゲット・タブ・参照がセッションに属する）が両方含まれることを確認する。
+    // 共通文言が変わってもブラウザー向けの注意書きが失われないようにするための回帰テスト。
     #[test]
     fn browser_session_schema_keeps_naming_and_capability_guidance_together() {
         let schema = session_schema();
@@ -136,6 +157,8 @@ mod tests {
         assert!(description.contains("Browser targets, tabs, and refs"));
     }
 
+    // 【補足】必須版のスキーマが「省略してよい（Omit it）」と LLM に誤って案内しないことを確認する。
+    // 省略されるとターゲットの所有セッションを特定できず、ツール呼び出しが拒否されてしまうため。
     #[test]
     fn required_browser_session_schema_does_not_suggest_omission() {
         let schema = required_session_schema();

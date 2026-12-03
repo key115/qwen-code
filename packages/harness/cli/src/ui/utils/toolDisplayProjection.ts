@@ -84,6 +84,21 @@ import {
   isAgentTeammateSpawnDisplay,
 } from './agentToolResultDisplay.js';
 
+// 【補足】このファイルの役割: ツール呼び出し（LLM が「このツールをこの引数で実行して」と要求したもの）と
+// その実行結果を、TUI の履歴に表示する 1 行分のデータ（IndividualToolCallDisplay）へ「投影（projection）」する。
+// 入力は 3 種類の情報源:
+// - toolUse: 呼び出し側の情報（ツール名・引数・ID）
+// - toolResult: 結果（記録用の生の content と、表示用の構造化データ toolUseResult）
+// - runtime: 実行中にだけ分かる状態（実行ステータス、ライブ出力、確認ダイアログ情報など）
+// 実行中のセッション（ui/hooks/toolMapping.ts、ui/hooks/useRuntimeProjection.ts、
+// ui/session/cliSessionBridge.ts）と、保存済み記録からの再開（utils/sessionUtils.ts、
+// utils/subagentResume.ts）の両方から使われ、どちらでも同じ見た目になるよう表示ロジックを一本化している。
+// toolUseResult は unknown 型で届くため、core の型ガード関数（isFileReadResult 等）で形を確かめてから
+// ツールごとの要約文字列や差分（diff）表示に変換する。
+
+// 【補足】ツール呼び出し側の情報。mcpInfo は MCP サーバー経由のツールの場合のサーバー情報、
+// parentCallId はサブエージェント内の呼び出しなど親子関係があるときの親の ID、
+// originalRequestName はモデルが要求した元のツール名（別名から解決された場合など【推測】）。
 export interface ToolUseDisplaySource {
   mcpInfo?: McpInfo;
   id: string;
@@ -103,6 +118,8 @@ export interface ToolResultDisplaySource {
   outputFile?: string;
 }
 
+// 【補足】実行時にしか存在しない情報。保存済み記録から再現する場合は runtime 自体が
+// 省略されることがあり、その場合は status を toolResult.isError から推定する。
 export interface RuntimeToolDisplaySource {
   status?: CoreToolCallStatus;
   targetDir?: string;
@@ -127,6 +144,9 @@ export interface ProjectToolDisplayInput {
   runtime?: RuntimeToolDisplaySource;
 }
 
+// 【補足】シェル実行中のライブ出力から、総行数・総バイト数の進捗を取り出す（シェル以外は undefined）。
+// 戻り値の型 IndividualToolCallDisplay['shellProgress'] はインデックスアクセス型で、
+// 表示データ型の shellProgress プロパティの型をそのまま再利用している。
 function projectShellLiveProgress(
   output: ToolLiveOutput | undefined,
 ): IndividualToolCallDisplay['shellProgress'] {
@@ -138,6 +158,8 @@ function projectShellLiveProgress(
     : undefined;
 }
 
+// 【補足】PTY（疑似端末）系の Bash ツールか、その結果かを判定する。端末画面の出力は
+// Markdown として解釈すると崩れるため、renderOutputAsMarkdown の既定値を false にするのに使う。
 function isTerminalToolName(toolName: string): boolean {
   return BASH_PTY_TOOL_NAMES.has(toolName);
 }
@@ -150,6 +172,13 @@ function isBashTerminalResult(toolUseResult: unknown): boolean {
   );
 }
 
+// 【補足】投影処理の入口。手順:
+// 1. 引数を正規化し、ツール名と引数から表示名・説明・タイトルを得る（getToolUseDisplayMetadata）
+// 2. 状態を決める: runtime.status が最優先、無ければ isError から Error/Success を推定。
+//    Success でも isError なら Error に補正する
+// 3. 結果表示（projectResultDisplay）とシェル進捗を計算する
+// 4. それらと runtime の各値を 1 つの表示オブジェクトにまとめて返す
+// 呼び出し元の例: ./toolResultProjection.ts の appendToolResultsToHistory()。
 export function projectToolCallDisplay({
   toolUse,
   toolResult,
@@ -204,6 +233,11 @@ export function projectToolCallDisplay({
   };
 }
 
+// 【補足】結果欄に表示する内容を決める:
+// - 実行中: ライブ出力（シェルなら出力テキスト）をそのまま表示
+// - 結果なし: 表示なし
+// - 構造化結果（toolUseResult）から作れる表示があればそれを使う
+// - それも無くエラーなら、生の content をテキスト化してエラー内容として見せる
 function projectResultDisplay(
   toolName: string,
   toolResult: ToolResultDisplaySource | undefined,
@@ -235,6 +269,9 @@ function projectResultDisplay(
   return undefined;
 }
 
+// 【補足】コードモードの結果に含まれる「ツール検索」情報（件数と一致したツールの一覧）が
+// 正しい形かを検証する型ガード。記録ファイルから読んだ値は信用できないため細かく確認している。
+// NonNullable<T> は T から null/undefined を除いた型。
 function isToolSearch(
   value: unknown,
 ): value is NonNullable<CodeModeDisplay['toolSearch']> {
@@ -272,6 +309,10 @@ function projectCodeModeResultDisplay(
   const toolSearch = isToolSearch(toolUseResult['toolSearch'])
     ? toolUseResult['toolSearch']
     : undefined;
+  // 【補足】コードモード（モデルがスクリプトを書いて複数のツールをまとめて呼ぶ実行方式【推測】）の
+  // 各子呼び出しを表示用に変換する。kind === 'business' の呼び出しは、ツール自体は正常に動いて
+  // 業務上のエラー（例: 対象が見つからない）を返したものとして Success 扱いにし、
+  // error ではなく notice として表示する。displayStatus が既知の状態値ならそれを優先する。
   return {
     isCodeModeDisplay: true,
     status: isCodeModeDisplayStatus(status) ? status : undefined,
@@ -315,6 +356,8 @@ function projectCodeModeResultDisplay(
   };
 }
 
+// 【補足】プロトコル上の content（文字列、または text/image 等のブロック配列）から
+// テキスト部分だけを連結する。空白のみなら undefined（表示なし）。
 function toolResultContentToString(
   content: ToolResultDisplaySource['content'],
 ): string | undefined {
@@ -333,6 +376,13 @@ function toolResultContentToString(
   return text.trim() ? text : undefined;
 }
 
+// 【補足】構造化結果をツールの種類ごとに表示形式へ変換する中心部分。判定順:
+// 1. ステータス要約付きの結果 / コードモード表示 → そのまま
+// 2. ワークフロー、汎用ペイロード（isPayloadResult）、MCP ツール、PTY Bash → 専用処理
+// 3. それ以外はツール名ごとの switch。ファイル読み込みは「何行読んだか」、書き込み・編集は差分、
+//    Web 検索は件数、といった短い要約を返す
+// 4. 未知のツールは文字列・サブエージェント進捗・ペイロードのいずれかなら表示
+// 戻り値 undefined は「構造化表示なし」を意味し、呼び出し元はエラー時に生の content へ退避する。
 function projectStructuredToolResultDisplay(
   toolName: string,
   toolUseResult: unknown,
@@ -368,6 +418,8 @@ function projectStructuredToolResultDisplay(
     case AGENT_TOOL_NAME:
       return projectAgentResultDisplay(toolUseResult);
 
+    // 【補足】PowerShell はバックグラウンド実行時に状態メッセージと出力を両方見せ、
+    // 標準出力と標準エラーが両方あるときは連結して表示する（Bash の処理より情報を多く出す）。
     case POWERSHELL_TOOL_NAME: {
       if (isRecord(toolUseResult)) {
         const stdout = getString(toolUseResult, 'stdout');
@@ -505,6 +557,8 @@ function projectStructuredToolResultDisplay(
   }
 }
 
+// 【補足】MCP ツールの結果はブロック配列で返ることが多い。テキストは連結し、
+// 画像は '[Image]' という目印に置き換えて端末に表示する。
 function projectMcpResultDisplay(
   toolUseResult: unknown,
 ): ToolResultDisplay | undefined {
@@ -529,6 +583,9 @@ function projectMcpResultDisplay(
   return isPayloadResult(toolUseResult) ? toolUseResult : undefined;
 }
 
+// 【補足】ワークフローツールの結果。非同期起動（status: 'async_launched'）の場合は
+// 決まった起動メッセージ（WORKFLOW_LAUNCH_DISPLAY）を出す。ペイロードが JSON 文字列で
+// 保存されている場合（記録からの再開時など【推測】）もパースして同じ判定をする。
 function projectWorkflowResultDisplay(
   toolUseResult: unknown,
 ): ToolResultDisplay | undefined {
@@ -562,6 +619,8 @@ function tryParseWorkflowLaunchPayload(payload: unknown): boolean {
   }
 }
 
+// 【補足】サブエージェント（Agent ツール）の結果。実行中の進捗、バックグラウンド起動、
+// チームメイト起動、完了結果などの形を順に判定し、該当するものを表示する。
 function projectAgentResultDisplay(
   toolUseResult: unknown,
 ): ToolResultDisplay | undefined {
@@ -591,6 +650,14 @@ function projectAgentResultDisplay(
   return undefined;
 }
 
+// 【補足】PTY 版 Bash（対話的な端末セッションを保持するツール）の結果を整形する。
+// 出力例:
+//   Bash PTY write (pid=1234, 120x40, running)
+//   command: npm test
+//   cwd: /path/to/project
+//
+//   <端末画面の内容>
+// 端末画面のスナップショット（screen）があればそれを、無ければ末尾の生出力（raw_tail / stdout）を表示する。
 function projectBashTerminalResultDisplay(
   toolUseResult: unknown,
 ): ToolResultDisplay | undefined {
@@ -663,10 +730,16 @@ function terminalDisplayOutput(
   return content;
 }
 
+// 【補足】パス区切りが / でも \ でも（Windows のパスでも）ファイル名部分を取り出す。
 function basename(filePath: string): string {
   return filePath.split(/[\\/]/).pop() || filePath;
 }
 
+// 【補足】ファイル書き込みの結果を差分表示（FileDiff）にする。
+// - 既に FileDiff 形式ならそのまま
+// - 簡略化された記録（compact。本文を省いて diff だけ保存）なら diff を流用
+// - 書き込み前後の全文があれば diff ライブラリの createPatch で unified diff を生成
+//   （元ファイルが無ければ空文字との差分＝新規作成）
 function projectWriteResultDisplay(
   toolUseResult: unknown,
 ): FileDiff | undefined {
@@ -700,6 +773,9 @@ function projectWriteResultDisplay(
   };
 }
 
+// 【補足】文字列置換による編集の結果を差分表示にする。結果には元ファイル全文と
+// 置換前後の文字列しか無いため、ここで置換を再実行して編集後の全文を復元してから diff を作る。
+// replaceAll なら split/join で全置換、そうでなければ String.replace で最初の 1 箇所だけ置換。
 function projectEditResultDisplay(
   toolUseResult: unknown,
 ): FileDiff | undefined {
@@ -768,6 +844,9 @@ function projectCompactFileResultDisplay(toolUseResult: {
   };
 }
 
+// 【補足】ファイル読み込みは中身を表示せず「何を読んだか」の要約だけを返す
+// （例: 'Read lines 10-50 of 200'、'Read image (12KB)'）。内容はモデルに渡れば十分で、
+// 画面に全文を出すと履歴が埋まってしまうため。file_unchanged（前回から変化なし）は空表示。
 function projectReadFileResultDisplay(
   toolUseResult: unknown,
 ): ToolResultDisplay | undefined {
@@ -805,6 +884,13 @@ function projectReadFileResultDisplay(
   return isPayloadResult(toolUseResult) ? toolUseResult : undefined;
 }
 
+// 【補足】ユーザーへの質問ツール（AskUser）の回答を表示用に整形する。answers は
+// { 質問文: 回答 } のオブジェクト。質問の header（短い見出し）があればそれをカテゴリ名に使う。
+// 出力例:
+//   **User answered:**
+//     Q: どのフレームワークを使いますか?
+//     Framework → React
+// 複数行の回答は、2 行目以降を「→ 」の後ろの位置まで字下げして揃える。
 function projectAskUserResultDisplay(
   toolUseResult: unknown,
 ): ToolResultDisplay | undefined {
@@ -848,6 +934,13 @@ function projectAskUserResultDisplay(
   return `**User answered:**\n${blocks.join('\n\n')}`;
 }
 
+// 【補足】通常のシェル実行結果の表示を、次の優先順位で決める:
+// 1. キャンセル（タイムアウト・出力上限超過）なら理由 + 出力
+// 2. 標準出力、なければ標準エラー
+// 3. バックグラウンドに移った場合は、移った理由（ユーザー操作／タイムアウト／モデル判断／自動）と
+//    タスク ID を示し、/tasks で確認するよう案内
+// 4. 初期出力、終了コードの解釈、0 以外の終了コード、終了シグナル
+// どれにも当たらなければ表示なし（成功して何も出力しなかったコマンド）。
 function projectShellResultDisplay(
   toolUseResult: unknown,
 ): ToolResultDisplay | undefined {
@@ -945,6 +1038,8 @@ function isTodoResult(value: unknown): value is Todo {
   return description !== undefined && status !== undefined;
 }
 
+// 【補足】以下の get* は「キーの値が期待する型なら返し、違えば undefined」を返す小さなヘルパー。
+// unknown なデータから安全に値を取り出すため、ファイル全体で使っている。
 function getString(
   value: Record<string, unknown>,
   key: string,
@@ -969,6 +1064,10 @@ function getBoolean(
   return typeof nested === 'boolean' ? nested : undefined;
 }
 
+// 【補足】サブエージェントの進捗だけから表示データを作るための薄いラッパー。
+// 擬似的な toolUse（引数なし）と toolResult を組み立てて projectToolCallDisplay() に渡す。
+// Extract<T, U> はユニオン型 T のうち U に代入できるものだけを取り出す型（ここではサブエージェント進捗）。
+// 呼び出し元: utils/subagentResume.ts（保存済みサブエージェントの再開時）。
 export function projectSubagentToolCallDisplay(args: {
   callId: string;
   agentName: string;

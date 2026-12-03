@@ -23,10 +23,30 @@ import sidebarStyles from './WebShellSidebar.module.css';
 import workspaceStyles from './WorkspaceSection.module.css';
 import { useSessionCatalogController } from '../../session-catalog/session-catalog-hooks';
 
+// 【補足】このファイルの役割: Web Shell（ブラウザ版 UI）のサイドバー WebShellSidebar を jsdom 上で
+// 実際に描画し、複数ワークスペース（multi-workspace）環境での振る舞いをまとめて検証する巨大な結合テスト。
+// ファイル名は workspace-removal だが、ワークスペース削除だけでなく、Split View への追加、
+// ロック表示（lockedWorkspaceCwd）、アーカイブ、Tasks/Channels 切り替え、Live（音声）行、
+// No workspace（standalone）セッション、ゴールマーカー、ステータスドット等も扱う。
+// 用語: primary = デーモン接続が束縛されている既定ワークスペース（/tmp/project）、
+//   secondary = 追加登録された信頼済みワークスペース（/tmp/other）、
+//   untrusted = 未信頼ワークスペース（/tmp/danger。操作を極力出さない）。
+// デーモン（daemon）が capabilities.features で公開する機能フラグにより、UI のボタン/メニュー項目の
+// 表示可否が変わる点が多くのテストの主題。対象実装: ./WebShellSidebar.tsx と ./WorkspaceSection.tsx 等。
+
 // This suite keeps the module-scoped fixtures (instead of vi.hoisted) because
 // its catalog mock also carries the custom client and listener registry; the
 // vi.mock factories are only reached through the static import above, so every
 // fixture read in a factory body must be deferred to render time.
+//
+// 日本語
+// このスイートは vi.hoisted ではなくモジュールスコープのフィクスチャ（fixture）を使う。
+// カタログのモックが独自クライアントとリスナー登録簿（listener registry）も抱えているため。
+// vi.mock のファクトリは上の静的 import 経由でしか到達しないので、ファクトリ本体で読む
+// フィクスチャは必ず描画時まで読み出しを遅延させる（アロー関数の中で参照する）こと。
+// 【補足】vi.mock は Java の Mockito と違い「モジュール単位の差し替え」で、ファイル先頭へ
+// 巻き上げ（hoist）られる。ファクトリ実行時点で未初期化の変数を触ると TDZ エラーになるため、
+// `() => connection` のように関数で包んで参照を遅らせている。
 const mocks = createSidebarMocks({
   workspaceBaseUrl: '',
   includePageData: false,
@@ -44,6 +64,9 @@ const {
   refreshSessionCatalogQueries,
 } = mocks;
 
+// 【補足】以下はデーモン SDK クライアントのメソッドを表す vi.fn() モック群。
+// workspaceByCwd(cwd) が返すワークスペース別クライアントに埋め込まれ、各テストで
+// 「どのワークスペース宛てに何が呼ばれたか（呼ばれなかったか）」を検証するのに使う。
 const listWorkspaceSessions = vi.fn().mockResolvedValue([]);
 const archiveSessionsData = vi.fn().mockResolvedValue({
   archived: [],
@@ -66,10 +89,14 @@ const updateSessionOrganization = vi.fn().mockResolvedValue({});
 const updateSessionMetadata = vi.fn().mockResolvedValue({});
 const exportSession = vi.fn();
 const exportArchivedSession = vi.fn();
+// 【補足】useSessions フックの代役。archiveState が 'archived' ならアーカイブ一覧、
+// それ以外はアクティブ一覧（createSidebarMocks が作る共有オブジェクト）を返す。
 const useSessions = vi.fn(
   (options?: { archiveState?: string; sourceType?: string; group?: string }) =>
     options?.archiveState === 'archived' ? archived : active,
 );
+// 【補足】useChannels（チャネル = DingTalk/Feishu 等の外部チャット連携）フックが返す状態。
+// setChannelCatalog() などでテストごとに中身を書き換える可変オブジェクト。
 const channelState = {
   error: undefined as Error | undefined,
   data: undefined as
@@ -103,6 +130,11 @@ const catalogListeners = new Set<(workspaceCwd: string) => void>();
 // Module-level so every render sees the same controller object: the
 // sidebar's useLayoutEffect depends on it, and a fresh literal per render
 // re-runs the effect (extra refreshQueries) on each render.
+// 【訳】モジュールレベルに置くことで、どの描画でも同じコントローラーオブジェクトが見える。
+// サイドバーの useLayoutEffect はこれに依存しているため、描画ごとに新しいリテラルを作ると
+// 毎回エフェクトが再実行されてしまう（余計な refreshQueries が走る）。
+// 【補足】各メソッドはスパイを呼んだうえで catalogListeners に通知し、下の
+// useSessionCatalogQuery(ies) モックに「そのワークスペースの一覧を再取得せよ」と伝える。
 const sessionCatalogController = {
   refreshQueries: refreshSessionCatalogQueries,
   invalidateWorkspace: (workspaceCwd: string) => {
@@ -119,9 +151,14 @@ const sessionCatalogController = {
   },
   // These tests render pages straight from listWorkspaceSessions, so the
   // store-owned pin toggle has no loaded catalog pages to patch.
+  // 【訳】これらのテストは listWorkspaceSessions から直接ページを描画するので、
+  // ストア管理のピン留め切り替えがパッチすべき読み込み済みカタログページは存在しない。
   toggleSessionPinned: vi.fn(),
 };
 
+// 【補足】useWorkspace() が返すワークスペース状態のモック。baseUrl が現在のページと異なると
+// 「リモート（SSH 等）ワークスペース」扱いになる。client.workspaceByCwd(cwd) は
+// ワークスペース修飾付き（workspace-qualified）REST クライアントを返す。
 const workspace = {
   baseUrl: '',
   capabilities: undefined as
@@ -140,6 +177,7 @@ const workspace = {
     workspaceByCwd: vi.fn(() => ({
       listWorkspaceSessions,
       // The header actions poll git; answer as a non-git workspace.
+      // 【訳】ヘッダーのアクションが git 状態をポーリングするので、git でないワークスペースとして応答する。
       workspaceGit: vi
         .fn()
         .mockResolvedValue({ v: 2, workspaceCwd: '', branch: null }),
@@ -156,6 +194,7 @@ const workspace = {
   },
   refreshCapabilities: vi.fn(),
 };
+// 【補足】useWorkspaceActions()（ワークスペースの追加/更新/削除、グループ作成）のモック。
 const workspaceActions = {
   addWorkspace: vi.fn(),
   updateWorkspace: vi.fn(),
@@ -164,6 +203,8 @@ const workspaceActions = {
   createSessionGroup: vi.fn(),
 };
 
+// 【補足】daemon-react-sdk の各フックを上で定義したモックへ差し替える。
+// 実際のデーモン（HTTP/WebSocket サーバー）を立てずにサイドバーだけを検証するため。
 vi.mock('@qwen-code/web-shell/daemon-react-sdk', () => ({
   DAEMON_APPROVAL_MODES,
   useConnection: () => connection,
@@ -179,6 +220,9 @@ vi.mock('@qwen-code/web-shell/daemon-react-sdk', () => ({
   useChannels: (...args: unknown[]) => useChannels(...args),
 }));
 
+// 【補足】セッションカタログ（セッション一覧の取得・キャッシュ層）のフックを簡易実装で置き換える。
+// 本物はストアやポーリングを持つが、ここでは React state + listWorkspaceSessions 呼び出しで
+// 最小限に再現し、catalogListeners 経由の再読み込み通知にも反応させる。
 vi.mock('../../session-catalog/session-catalog-hooks', () => {
   return {
     useWebShellSessions: (options?: {
@@ -293,6 +337,8 @@ vi.mock('../../session-catalog/session-catalog-hooks', () => {
   };
 });
 
+// 【補足】モック登録後に動的 import（トップレベル await）で読み込む。ESM では静的 import が
+// 先に評価されるため、モック適用済みのモジュールを確実に受け取る目的でこの順序にしている。
 const { I18nProvider } = await import('../../i18n');
 const { WebShellSidebar } = await import('./WebShellSidebar');
 type WorkspaceManagementTarget =
@@ -303,6 +349,9 @@ const { COLLAPSED_SESSION_SECTIONS_STORAGE_KEY } = await import(
 
 installSidebarDomShims();
 
+// 【補足】テスト既定の capabilities。primary（信頼済み・削除不可）、secondary（信頼済み・削除可）、
+// untrusted（未信頼・削除可）の 3 ワークスペースを持つ。`satisfies` は型チェックだけ行い、
+// 推論された具体的な型（リテラル型）は保ったままにする TypeScript の構文（Java にはない）。
 const capabilities = {
   qwenCodeVersion: '1.2.3',
   features: [
@@ -345,6 +394,9 @@ let archivedSessionsTarget: HTMLDivElement;
 let renderedSidebarProps: Parameters<typeof renderSidebar>[0];
 let archiveSettingsOpen = false;
 
+// 【補足】サイドバーを I18nProvider（英語）で包んで描画するヘルパー。overrides で props を差し替える。
+// 渡した props は renderedSidebarProps に保存され、openArchiveSettings() の再描画で再利用される。
+// act() は React の更新を同期的に確定させるテスト用 API（これが無いと DOM 反映前に検証してしまう）。
 function renderSidebar(
   overrides: {
     layout?: Parameters<typeof WebShellSidebar>[0]['layout'];
@@ -460,6 +512,8 @@ function renderSidebar(
   });
 }
 
+// 【補足】以下は DOM 操作の小さなヘルパー群。aria-label やテキストでボタン/メニュー項目を探す。
+// workspaceAction(cwd): 指定ワークスペース行の「Workspace actions」（…メニュー）ボタンを返す。
 function workspaceAction(cwd: string): HTMLButtonElement | undefined {
   return Array.from(
     container.querySelectorAll<HTMLButtonElement>(
@@ -478,10 +532,12 @@ function menuItemLabels(): string[] {
   ).map((item) => item.textContent ?? '');
 }
 
+// 【補足】Radix UI のメニューは pointerdown で開くため、pointer イベント込みでクリックを模擬する。
 function click(element: HTMLElement): void {
   clickSidebarElement(element, true);
 }
 
+// 【補足】「Display options」メニュー → 「Workspace」サブメニュー → 指定ラベルの項目を選ぶ。
 async function selectSidebarWorkspaceFilter(label: string): Promise<void> {
   const display = container.querySelector<HTMLElement>(
     'button[aria-label="Display options"]',
@@ -508,6 +564,8 @@ async function selectSidebarWorkspaceFilter(label: string): Promise<void> {
   });
 }
 
+// 【補足】React 管理下の input に値を入れるためのイディオム。value の setter をプロトタイプから
+// 直接呼び、input イベントを発火させる（単に input.value = ... では React が変更を検知しない）。
 function setInputValue(input: HTMLInputElement, value: string): void {
   Object.getOwnPropertyDescriptor(
     HTMLInputElement.prototype,
@@ -516,6 +574,7 @@ function setInputValue(input: HTMLInputElement, value: string): void {
   input.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
+// 【補足】ワークスペースのセクションが閉じていれば開き、Promise を数回 flush して非同期読み込みを待つ。
 async function ensureWorkspaceExpanded(name: string): Promise<void> {
   const button = Array.from(
     container.querySelectorAll<HTMLButtonElement>('button'),
@@ -547,6 +606,7 @@ function archiveButtonFor(label: string): HTMLButtonElement | undefined {
   );
 }
 
+// 【補足】設定画面のアーカイブ一覧（archivedSessionsTarget へポータル描画される）を開いた状態で再描画する。
 async function openArchiveSettings(): Promise<void> {
   archiveSettingsOpen = true;
   renderSidebar(renderedSidebarProps);
@@ -559,6 +619,7 @@ async function openArchiveSettings(): Promise<void> {
   ).not.toBeNull();
 }
 
+// 【補足】セッション一覧上部のタブ（Tasks = 通常タスク / Channels = チャネル経由）を切り替える。
 async function switchSessionSource(
   label: 'Tasks' | 'Channels',
 ): Promise<HTMLButtonElement> {
@@ -576,6 +637,7 @@ async function switchSessionSource(
   return tab!;
 }
 
+// 【補足】channel_management と session_organization（グループ化）機能を有効化した capabilities に差し替える。
 function enableChannelOrganization(): void {
   const channelCapabilities = {
     ...capabilities,
@@ -593,6 +655,7 @@ function enableChannelOrganization(): void {
   });
 }
 
+// 【補足】DingTalk と Feishu のチャネルが各 1 件接続済みというカタログを用意する。
 function setChannelCatalog(): void {
   channelState.catalog = [
     {
@@ -630,6 +693,7 @@ function setChannelCatalog(): void {
   };
 }
 
+// 【補足】直近の listSessionGroups 呼び出しの Promise を待ち、グループカタログを確定（settle）させる。
 async function settleGroupsCatalog(): Promise<void> {
   await act(async () => {
     await workspaceActions.listSessionGroups.mock.results.at(-1)?.value;
@@ -653,6 +717,7 @@ async function openSessionSearch(): Promise<HTMLInputElement> {
   return input!;
 }
 
+// 【補足】指定ラベルを含むセッション行の「More actions」（…）ボタン / インラインボタンを探す。
 function sessionAction(label: string): HTMLButtonElement | undefined {
   return Array.from(
     container.querySelectorAll<HTMLButtonElement>(
@@ -680,6 +745,7 @@ function inlineSessionAction(
   );
 }
 
+// 【補足】セッション行の … メニューを開き、項目を選ぶ / 項目要素を返す / 全項目ラベルを返す。
 async function selectSessionMenuItem(
   label: string,
   itemLabel: string,
@@ -720,6 +786,9 @@ async function openSessionMenuItems(label: string): Promise<string[]> {
   ).map((item) => item.textContent ?? '');
 }
 
+// 【補足】workspaceByCwd を差し替え、ワークスペースごとに異なるセッション一覧を返すようにする。
+// resolve(cwd, options) で返す内容を決める。戻り値の channelCatalogCwds は、チャネルカタログを
+// 取得しに行ったワークスペースを記録し「Live ワークスペースはチャネルを読まない」等の検証に使う。
 function useWorkspaceSessionCatalog(
   resolve: (
     cwd: string,
@@ -757,6 +826,7 @@ function useWorkspaceSessionCatalog(
   return { channelCatalogCwds };
 }
 
+// 【補足】ワークスペースの … メニューから「Remove workspace」を選び、確認ダイアログを開く。
 function openRemoval(cwd: string): void {
   const trigger = workspaceAction(cwd);
   expect(trigger).toBeDefined();
@@ -776,6 +846,8 @@ function dialogButton(label: string): HTMLButtonElement {
   return button!;
 }
 
+// 【補足】各テスト前に共有モック・接続状態・localStorage を既定値へ戻す。モジュールスコープの
+// 可変オブジェクトを使い回しているので、ここでのリセットが無いと前のテストの状態が漏れる。
 beforeEach(() => {
   archiveSettingsOpen = false;
   setLivePresence(workspace.client as unknown as DaemonClient, undefined);
@@ -833,6 +905,8 @@ beforeEach(() => {
     listWorkspaceSessions,
     // The header actions poll git; answer as a non-git workspace so the
     // default harness exercises the known-no-branch path without warnings.
+    // 【訳】ヘッダーのアクションが git をポーリングするので、git でないワークスペースとして応答し、
+    // 既定のハーネスが警告なしに「ブランチ無しと分かっている」経路を通るようにする。
     workspaceGit: vi
       .fn()
       .mockResolvedValue({ v: 2, workspaceCwd: '', branch: null }),
@@ -894,7 +968,10 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+// 【補足】Split View（複数セッションを横並び表示する画面）への「Add to Split View」メニュー項目の
+// 表示/無効化条件を検証する。上限 6 ペイン、既に開いているセッション、未信頼ワークスペース等。
 describe('WebShellSidebar session split action', () => {
+  // 【補足】メニュー項目を選ぶと onAddSessionToSplitView だけが呼ばれ、セッションを開く onLoadSession は呼ばれないこと。
   it('offers a dropdown-only action that adds the selected session', async () => {
     active.sessions.push({
       sessionId: 'target',
@@ -915,6 +992,8 @@ describe('WebShellSidebar session split action', () => {
     expect(onLoadSession).not.toHaveBeenCalled();
   });
 
+  // 【補足】小さい画面（canOpenSplitView=false）、コールバック未指定、items 許可リストに 'split' が
+  // 無い場合のそれぞれで、split 項目が出ないことをパラメータ化テスト（it.each）で確認する。
   it.each([
     { label: 'small screens', canOpenSplitView: false },
     { label: 'missing callback', onAddSessionToSplitView: undefined },
@@ -942,6 +1021,7 @@ describe('WebShellSidebar session split action', () => {
     },
   );
 
+  // 【補足】既に 6 セッション表示中なら項目は無効化され、理由と対処を示す title が付くこと。
   it('disables adding a new session at the six-pane limit', async () => {
     active.sessions.push({
       sessionId: 'target',
@@ -962,6 +1042,8 @@ describe('WebShellSidebar session split action', () => {
     expect(item.getAttribute('data-disabled')).not.toBeNull();
     // Sidebar-specific capacity message (not the overview's "select at
     // most N"): it names the cause and the remedy.
+    // 【訳】サイドバー専用の上限メッセージ（概要画面の「最大 N 個選択」とは別物）で、
+    // 原因と対処方法の両方を伝える。
     expect(item.title).toBe(
       'Split View already shows 6 sessions — close a pane to add another',
     );
@@ -969,6 +1051,7 @@ describe('WebShellSidebar session split action', () => {
     expect(onAddSessionToSplitView).not.toHaveBeenCalled();
   });
 
+  // 【補足】分割画面が閉じている間は、現在表示中のセッション自身を追加できない（無効化）こと。
   it('disables adding the current session while the split is closed', async () => {
     connection.sessionId = 'current-session';
     active.sessions.push({
@@ -992,6 +1075,7 @@ describe('WebShellSidebar session split action', () => {
     expect(onAddSessionToSplitView).not.toHaveBeenCalled();
   });
 
+  // 【補足】既に Split View に入っているセッションは重複追加できないこと。
   it('disables adding a session that is already open in the split', async () => {
     active.sessions.push({
       sessionId: 'target',
@@ -1015,6 +1099,7 @@ describe('WebShellSidebar session split action', () => {
     expect(onAddSessionToSplitView).not.toHaveBeenCalled();
   });
 
+  // 【補足】信頼済み secondary ワークスペースのセッションも追加できること。
   it('allows sessions from a trusted secondary workspace', async () => {
     useWorkspaceSessionCatalog(async (cwd, options) =>
       cwd === '/tmp/other' && options?.archiveState === 'active'
@@ -1036,6 +1121,7 @@ describe('WebShellSidebar session split action', () => {
     );
   });
 
+  // 【補足】secondary ワークスペースのチャネル由来セッションは Split View 対象外（Rename は出る）。
   it('does not offer secondary workspace channel sessions for split', async () => {
     enableChannelOrganization();
     useWorkspaceSessionCatalog(async (cwd, options) =>
@@ -1061,6 +1147,7 @@ describe('WebShellSidebar session split action', () => {
     expect(items).not.toContain('Add to Split View');
   });
 
+  // 【補足】アーカイブ済みセッションのメニューには split 項目が出ないこと。
   it('does not offer archived sessions for split', async () => {
     archived.sessions.push({
       sessionId: 'archived',
@@ -1077,6 +1164,7 @@ describe('WebShellSidebar session split action', () => {
     );
   });
 
+  // 【補足】primary が未信頼だと、行は表示されても … メニュー自体が出ない（操作不可）こと。
   it('does not expose split for an untrusted workspace', async () => {
     connection.capabilities = {
       ...capabilities,
@@ -1101,7 +1189,12 @@ describe('WebShellSidebar session split action', () => {
   });
 });
 
+// 【補足】ワークスペース行の表示・メニュー・削除（removal）と、ロック表示（lockedWorkspaceCwd）時の
+// セッション操作の振り分けを検証する、このファイルの中心となる describe。
+// 「操作は必ずそのセッションが属するワークスペースのクライアントへ送り、primary へフォールバック
+// しない」ことが繰り返し確認される（誤って別ワークスペースのセッションを消す事故を防ぐため）。
 describe('WebShellSidebar workspace removal', () => {
+  // 【補足】baseUrl が別オリジン（リモート）なら、全ワークスペースにリモートフォルダアイコンが付く。
   it('marks each remote workspace folder', () => {
     workspace.baseUrl = 'https://remote.example.com';
 
@@ -1114,6 +1207,7 @@ describe('WebShellSidebar workspace removal', () => {
     ).toHaveLength(capabilities.workspaces.length);
   });
 
+  // 【補足】同一オリジン（ローカル）ならアイコンは付かない。
   it('leaves local workspace folders unmarked', () => {
     workspace.baseUrl = window.location.origin;
 
@@ -1126,6 +1220,7 @@ describe('WebShellSidebar workspace removal', () => {
     ).toHaveLength(0);
   });
 
+  // 【補足】「Add workspace」はサイドバー内で処理せず、App 側のダイアログを開くコールバックへ委譲する。
   it('delegates Add workspace to the App-owned dialog', () => {
     const onOpenAddWorkspace = vi.fn();
     renderSidebar({ onOpenAddWorkspace });
@@ -1139,6 +1234,8 @@ describe('WebShellSidebar workspace removal', () => {
     expect(onOpenAddWorkspace).toHaveBeenCalledOnce();
   });
 
+  // 【補足】secondary にロックされたとき、primary のピン留め/アーカイブ済みセッションが混ざらず、
+  // 一覧取得が secondary のクライアントにだけ、正しいクエリ（sourceType 等）で送られること。
   it('scopes pinned and archived sessions to a locked secondary workspace', async () => {
     connection.capabilities = {
       ...capabilities,
@@ -1259,6 +1356,7 @@ describe('WebShellSidebar workspace removal', () => {
     }
   });
 
+  // 【補足】ロック中の信頼済み secondary の行でも、通常の操作（エクスポート等）がそのワークスペース経由で行えること。
   it('gives a locked trusted secondary active row normal actions through its workspace', async () => {
     const exportResult = {
       content: '<p>secondary export</p>',
@@ -1391,6 +1489,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(primaryArchive).not.toHaveBeenCalled();
   }, 15000);
 
+  // 【補足】ロック中 secondary の現在セッション/他セッションの両方に Rename が出ること。
   it('shows rename for current and non-current locked-secondary sessions', async () => {
     connection.sessionId = 'locked-current';
     connection.workspaceCwd = '/tmp/other';
@@ -1435,6 +1534,8 @@ describe('WebShellSidebar workspace removal', () => {
 
     // Current-session delete is allowed while the session is idle (#12619);
     // archive keeps its current-session restriction.
+    // 【訳】現在のセッションでもアイドル中なら削除は許可される（#12619）。
+    // 一方アーカイブは現在セッションに対する制限を維持する。
     expect(inlineSessionAction('Locked current', 'Delete')?.disabled).toBe(
       false,
     );
@@ -1449,6 +1550,8 @@ describe('WebShellSidebar workspace removal', () => {
     );
   });
 
+  // 【補足】グループ作成の応答待ちの間にロックが解除された場合、作成後のグループ割り当てを
+  // 行わないこと（古い文脈のまま別ワークスペースへ書き込む競合状態（race condition）の防止）。
   it('does not assign a created group after its locked workspace unlocks', async () => {
     let resolveCreate!: (group: {
       id: string;
@@ -1586,6 +1689,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(createSessionGroup).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】ロック中 secondary の削除/アーカイブ/色/ピン操作が secondary のクライアントにだけ届くこと。
   it('routes locked secondary delete, archive, color, and pinned mutations only to its client', async () => {
     connection.capabilities = {
       ...capabilities,
@@ -1778,6 +1882,8 @@ describe('WebShellSidebar workspace removal', () => {
     expect(primaryOrganization).not.toHaveBeenCalled();
   }, 15000);
 
+  // 【補足】workspace_qualified_rest_core 機能が無いと、ワークスペース修飾付き REST で破壊的操作を
+  // 送れないため、ピン/アーカイブ/削除/グループ操作を一切出さず、何も呼ばないこと。
   it('requires workspace_qualified_rest_core for locked secondary destructive and organization controls', async () => {
     connection.capabilities = {
       ...capabilities,
@@ -1851,6 +1957,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(secondaryArchive).not.toHaveBeenCalled();
   });
 
+  // 【補足】session_organization が無くても、ロック中ワークスペースの New Task（新規セッション）は使えること。
   it('keeps a trusted locked workspace New Task available without session organization', async () => {
     connection.capabilities = {
       ...capabilities,
@@ -1879,6 +1986,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(onNewSession).toHaveBeenCalledWith('/tmp/other');
   });
 
+  // 【補足】cwd 指定なしの New Task 後は primary ワークスペースのカタログを再取得すること。
   it('refreshes the primary workspace after a cwd-less New Task', async () => {
     const onNewSession = vi.fn(() => true);
     renderSidebar({ onNewSession });
@@ -1898,6 +2006,8 @@ describe('WebShellSidebar workspace removal', () => {
     );
   });
 
+  // 【補足】projectFeaturesEnabled=false（ワークスペース外の文脈）ではランタイム管理（Plugins/Settings 等）を隠し、
+  // git ポーリングもしないが、Add workspace など全体操作は残すこと。
   it('hides runtime management but keeps global workspace actions outside workspace contexts', async () => {
     connection.capabilities = {
       ...capabilities,
@@ -1936,6 +2046,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(workspaceGit).not.toHaveBeenCalled();
   });
 
+  // 【補足】プロジェクト機能を隠しても、ワークスペース行の New Task からワークスペースへ戻れること。
   it('keeps workspace navigation reachable outside workspace contexts', async () => {
     connection.capabilities = {
       ...capabilities,
@@ -1949,6 +2060,8 @@ describe('WebShellSidebar workspace removal', () => {
 
     // The row's own New task is the way back into a workspace, so it must
     // survive a context that hides every project-only control.
+    // 【訳】行自身の New task がワークスペースへ戻る手段なので、プロジェクト専用の
+    // コントロールをすべて隠す文脈でも残っていなければならない。
     const rowNewTask = workspaceAction(
       '/tmp/project',
     )?.parentElement?.querySelector<HTMLButtonElement>(
@@ -1963,6 +2076,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(onNewSession).toHaveBeenLastCalledWith('/tmp/project');
   });
 
+  // 【補足】Channels タブ表示中にプロジェクト機能が隠れても、チャネル取得（useChannels）は有効のままであること。
   it('keeps channel grouping when project features hide while the channel source is active', async () => {
     enableChannelOrganization();
     renderSidebar();
@@ -1980,6 +2094,7 @@ describe('WebShellSidebar workspace removal', () => {
     });
   });
 
+  // 【補足】プロジェクト機能が隠れている間は、プロジェクトの検索状態をクリアすること。
   it('clears project search state while project features are hidden', async () => {
     active.sessions = [
       {
@@ -2009,6 +2124,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(container.textContent).toContain('Visible session');
   });
 
+  // 【補足】ワークスペースメニューからのグループ作成が、そのワークスペース（ロック有無とも）で行われること。
   it.each([
     { cwd: '/tmp/project', locked: false },
     { cwd: '/tmp/other', locked: false },
@@ -2099,6 +2215,7 @@ describe('WebShellSidebar workspace removal', () => {
     },
   );
 
+  // 【補足】機能フラグ無し・items に 'group' 無し等、グループ作成が使えない条件ではメニューに出ないこと。
   it.each([
     { cwd: '/tmp/other', enabled: false, items: ['group'] as const },
     { cwd: '/tmp/other', enabled: true, items: [] as const },
@@ -2119,6 +2236,7 @@ describe('WebShellSidebar workspace removal', () => {
     },
   );
 
+  // 【補足】items / inlineItems 設定が、ロック中の通常行・ピン留め行・アーカイブ行で一貫して効くこと。
   it('applies items and inlineItems consistently to locked normal, pinned, and archived rows', async () => {
     connection.capabilities = {
       ...capabilities,
@@ -2229,6 +2347,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(archivedItems).not.toContain('Details');
   });
 
+  // 【補足】items が空なら、ロック中のどの行にも操作ボタンが出ないこと。
   it('renders locked normal, pinned, and archived rows action-free when no items are configured', async () => {
     connection.capabilities = {
       ...capabilities,
@@ -2341,6 +2460,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(exportArchivedSession).not.toHaveBeenCalled();
   });
 
+  // 【補足】primary のグループ見出しの操作は、現在の（ライブな）organization ポリシーに従って出し分けること。
   it('gates primary group header controls on the live organization policy', async () => {
     const organizedCapabilities = {
       ...capabilities,
@@ -2401,6 +2521,7 @@ describe('WebShellSidebar workspace removal', () => {
     ).toBeNull();
   });
 
+  // 【補足】同じ sessionId が別ワークスペースにあっても、エクスポートや「現在」判定は cwd で区別されること。
   it('keeps equal-id active export and current state isolated by workspace cwd', async () => {
     const exportResult = {
       content: '<p>export</p>',
@@ -2492,6 +2613,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(active.exportSession).toHaveBeenCalledWith('shared-active', 'html');
   });
 
+  // 【補足】session_export 機能だけの場合、primary のエクスポートは primary の経路で行うこと。
   it('keeps primary active export on the primary action under session_export only', async () => {
     const exportResult = {
       content: '<p>primary export</p>',
@@ -2537,6 +2659,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(secondaryExport).not.toHaveBeenCalled();
   });
 
+  // 【補足】session_export だけから secondary のエクスポート可否を推測しない（出さない）こと。
   it('does not infer secondary active export from session_export', async () => {
     connection.capabilities = {
       ...capabilities,
@@ -2582,6 +2705,7 @@ describe('WebShellSidebar workspace removal', () => {
     ).toBe(false);
   });
 
+  // 【補足】アーカイブ行の操作は、古い cwd へフォールバックせず、設定済み・信頼済みの場合のみ出すこと。
   it('applies configured, trusted archived actions without a stale-cwd fallback', async () => {
     connection.capabilities = {
       ...capabilities,
@@ -2622,6 +2746,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(exportArchivedSession).not.toHaveBeenCalled();
   });
 
+  // 【補足】削除確認中にそのワークスペースが消えたら、削除候補（確認ダイアログ）をクリアすること。
   it('clears a secondary delete candidate after its workspace disappears', async () => {
     const primaryDelete = active.deleteSession;
     const secondaryDelete = vi.fn().mockResolvedValue({
@@ -2674,6 +2799,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(primaryDelete).not.toHaveBeenCalled();
   });
 
+  // 【補足】capabilities に workspaces 一覧が無い旧デーモンでは、従来の primary 操作を維持すること。
   it('keeps legacy primary actions when capabilities omit the workspace catalog', async () => {
     const legacyCapabilities = {
       qwenCodeVersion: '1.2.3',
@@ -2690,6 +2816,7 @@ describe('WebShellSidebar workspace removal', () => {
 
     renderSidebar({
       // App normalizes an omitted capabilities.workspaces field to [].
+      // 【訳】App は capabilities.workspaces が省略された場合を [] に正規化する。
       workspaces: [],
       sessionActions: {
         items: [
@@ -2727,6 +2854,7 @@ describe('WebShellSidebar workspace removal', () => {
     ).toBe('104px');
   });
 
+  // 【補足】明示された primary の cwd がカタログから消えたら、操作を出さない（安全側に倒す fail closed）こと。
   it('fails closed for an explicit primary cwd that disappears from the catalog', async () => {
     const primaryOnlyCatalog = {
       ...capabilities,
@@ -2795,6 +2923,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(active.exportSession).not.toHaveBeenCalled();
   });
 
+  // 【補足】cwd を持たない primary 行は、接続側の cwd も省略されていれば「現在セッション」とみなすこと。
   it('treats a no-cwd primary row as current when the connection cwd is omitted', async () => {
     connection.sessionId = 'current-no-cwd';
     connection.workspaceCwd = '';
@@ -2827,6 +2956,7 @@ describe('WebShellSidebar workspace removal', () => {
     const remove = inlineSessionAction('Current no-cwd primary', 'Delete');
     expect(rename?.disabled).toBe(false);
     // Current-session delete is allowed while the session is idle (#12619).
+    // 【訳】現在のセッションでもアイドル中なら削除は許可される（#12619）。
     expect(remove?.disabled).toBe(false);
     const archive = await openSessionMenuItem(
       'Current no-cwd primary',
@@ -2848,15 +2978,19 @@ describe('WebShellSidebar workspace removal', () => {
 
     // Delete is the inverse of archive for the current row: enabled while
     // idle, and clicking it opens the confirmation dialog (#12619).
+    // 【訳】現在行に対して削除はアーカイブの逆の扱い: アイドル中は有効で、
+    // クリックすると確認ダイアログが開く（#12619）。
     await act(async () => {
       click(remove!);
       await Promise.resolve();
     });
     expect(document.body.textContent).toContain('Delete Session');
     // Opening the confirmation must not delete anything by itself.
+    // 【訳】確認ダイアログを開いただけで何かが削除されてはならない。
     expect(active.deleteSession).not.toHaveBeenCalled();
   });
 
+  // 【補足】cwd 無しの primary の rename が重複実行されず、完了後に処理中（busy）状態が解除されること。
   it('deduplicates pending no-cwd primary renames and clears the busy identity afterward', async () => {
     let resolveFirstRename!: () => void;
     connection.sessionId = 'rename-no-cwd';
@@ -2931,6 +3065,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(sessionActions.renameSession).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】現在でないセッションの rename は、そのワークスペースの経路（updateSessionMetadata）で行うこと。
   it('renames a non-current session through its workspace route', async () => {
     const onLoadSession = vi.fn();
     connection.sessionId = 'current-session';
@@ -2988,6 +3123,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(onLoadSession).not.toHaveBeenCalled();
   });
 
+  // 【補足】表示中の行を rename しても、プレビュー（先頭 5 件表示）が展開されないこと。
   it('does not expand the session preview while renaming a visible row', async () => {
     connection.sessionId = 'current-session';
     active.sessions.push(
@@ -3016,6 +3152,8 @@ describe('WebShellSidebar workspace removal', () => {
     expect(container.querySelector('input')).not.toBeNull();
     // The edited row stays mounted inside the five-row preview; renaming it
     // must not pull the other two sessions into the DOM.
+    // 【訳】編集中の行は 5 行プレビュー内にマウントされたままで、rename によって
+    // 他の 2 セッションまで DOM に引き込まれてはならない。
     expect(sessionRows()).toHaveLength(5);
     expect(
       Array.from(container.querySelectorAll('button')).some((button) =>
@@ -3025,6 +3163,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(container.textContent).not.toContain('Preview session 6');
   });
 
+  // 【補足】編集途中にグループカタログが届いて表示構造が変わっても、入力中の下書きが失われないこと。
   it('keeps a typed draft when the group catalog arrives mid-edit', async () => {
     const organizationCapabilities = {
       ...capabilities,
@@ -3070,6 +3209,8 @@ describe('WebShellSidebar workspace removal', () => {
 
     // The first non-empty group catalog switches the flat list to grouped
     // sections, which remounts the edited row.
+    // 【訳】最初の空でないグループカタログが届くと、フラット一覧がグループ別セクションに
+    // 切り替わり、編集中の行が再マウント（remount）される。
     await act(async () => {
       resolveGroups({
         groups: [{ id: 'group-1', name: 'Group 1', color: 'blue' }],
@@ -3091,6 +3232,8 @@ describe('WebShellSidebar workspace removal', () => {
     const inputAfter = container.querySelector<HTMLInputElement>('input');
     // The structure switch remounts the row; the draft must come from the
     // parent's store rather than the new editor's initial state.
+    // 【訳】構造の切り替えで行が再マウントされるので、下書きは新しいエディタの初期状態ではなく
+    // 親のストアから復元されなければならない。
     expect(inputAfter?.closest('section')?.getAttribute('aria-label')).toBe(
       'Ungrouped',
     );
@@ -3098,6 +3241,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(inputAfter?.value).toBe('My unsaved draft');
   });
 
+  // 【補足】チャネル一覧の並び替えが起きても、ピン留めチャネル行の rename 下書きが保たれること。
   it('keeps a pinned channel rename draft when the channel list reorders', async () => {
     enableChannelOrganization();
     setChannelCatalog();
@@ -3146,6 +3290,8 @@ describe('WebShellSidebar workspace removal', () => {
     // Another session's activity moves ahead of the edited pinned row. The
     // Pinned section is not rendered in Channels, so a refresh must reveal
     // the row in the channel section instead of truncating it.
+    // 【訳】別セッションの活動により、編集中のピン留め行より前に並び替わる。Channels では
+    // Pinned セクションを描画しないので、再読み込み後は切り捨てず、チャネルセクション内に行を表示すべき。
     channelSessions = [
       channelSessions[5]!,
       channelSessions[0]!,
@@ -3167,6 +3313,7 @@ describe('WebShellSidebar workspace removal', () => {
     );
   });
 
+  // 【補足】先の rename が遅れて完了しても、次に開いた rename エディタが閉じられないこと。
   it('keeps the next rename editor when an earlier rename settles late', async () => {
     connection.sessionId = 'current-session';
     active.sessions.push(
@@ -3240,6 +3387,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(survivor!.value).toBe('Second renamed');
   });
 
+  // 【補足】保存中のセッションに対して rename エディタを再度開かないこと。
   it('does not reopen a rename editor while that session is saving', async () => {
     active.sessions.push({
       sessionId: 'other-session',
@@ -3287,6 +3435,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(container.querySelector<HTMLInputElement>('input')).not.toBeNull();
   });
 
+  // 【補足】ユーザーが閉じたワークスペースの折りたたみ状態は、セクションが再マウントされても維持されること。
   it('keeps a persisted workspace collapse when sections remount', async () => {
     connection.workspaceCwd = '/tmp/other';
     connection.sessionId = 'secondary-session';
@@ -3299,6 +3448,7 @@ describe('WebShellSidebar workspace removal', () => {
 
     // The current session lives in the secondary workspace, so it was
     // auto-expanded once.
+    // 【訳】現在のセッションは secondary ワークスペースにあるので、一度だけ自動展開された。
     const secondaryHeader = () =>
       Array.from(
         container.querySelectorAll<HTMLButtonElement>('button[aria-expanded]'),
@@ -3306,6 +3456,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(secondaryHeader()?.getAttribute('aria-expanded')).toBe('true');
 
     // The user collapses it; the choice is persisted.
+    // 【訳】ユーザーが折りたたむと、その選択が（localStorage に）保存される。
     await act(async () => {
       click(secondaryHeader()!);
       await Promise.resolve();
@@ -3319,6 +3470,8 @@ describe('WebShellSidebar workspace removal', () => {
 
     // Toggle the Projects header off/on: every workspace section remounts,
     // replaying the stale one-shot auto-expand.
+    // 【訳】Projects 見出しを閉じて開き直すと全ワークスペースセクションが再マウントされ、
+    // 古い一回限りの自動展開が再実行されてしまう（それでも閉じたままであることを確認）。
     const projectsToggle = () =>
       Array.from(
         container.querySelectorAll<HTMLButtonElement>('button[aria-expanded]'),
@@ -3341,6 +3494,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(secondaryHeader()?.getAttribute('aria-expanded')).toBe('false');
   });
 
+  // 【補足】workspace_session_metadata 非対応なら、現在でないセッションの rename を出さないこと。
   it('hides non-current rename when workspace metadata is unsupported', async () => {
     connection.sessionId = 'current-session';
     connection.capabilities = {
@@ -3371,6 +3525,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(inlineSessionAction('Other session', 'Rename')).toBeUndefined();
   });
 
+  // 【補足】items に rename が無ければ、ダブルクリックでも編集に入らないこと。
   it('honors a missing rename item for double-click editing', async () => {
     connection.sessionId = 'current-primary';
     active.sessions.push({
@@ -3393,6 +3548,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(sessionActions.renameSession).not.toHaveBeenCalled();
   });
 
+  // 【補足】信頼済み secondary のワークスペースメニューに通常の操作が並ぶこと。
   it('shows trusted secondary workspace actions', async () => {
     connection.capabilities = {
       ...capabilities,
@@ -3434,6 +3590,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(sessionAction('Pinned secondary')).toBeDefined();
   });
 
+  // 【補足】ロックされていない信頼済み secondary のセッション操作が使えること。
   it('allows trusted unlocked secondary session actions', async () => {
     connection.capabilities = {
       ...capabilities,
@@ -3544,6 +3701,7 @@ describe('WebShellSidebar workspace removal', () => {
     ).not.toBeNull();
   });
 
+  // 【補足】別ワークスペースに同じ sessionId があっても、rename 編集状態が持ち越されないこと。
   it('does not carry an active rename edit across equal session ids in another workspace', async () => {
     connection.sessionId = 'shared-session';
     connection.workspaceCwd = '/tmp/other';
@@ -3597,6 +3755,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(sessionActions.renameSession).not.toHaveBeenCalled();
   });
 
+  // 【補足】ロック表示ではそのワークスペースだけを表示し、追加/削除などの登録操作を出さないこと。
   it('shows only the locked workspace without registration controls', () => {
     renderSidebar({ lockedWorkspaceCwd: '/tmp/other' });
 
@@ -3609,6 +3768,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(workspaceAction('/tmp/other')).toBeUndefined();
   });
 
+  // 【補足】lockedWorkspace.render による独自の行表示は、ロック時だけ使われること。
   it('uses custom workspace row content only when the workspace is locked', async () => {
     const render = vi.fn((ws: DaemonWorkspaceCapability) => (
       <span data-testid="custom-workspace">Custom {ws.cwd}</span>
@@ -3652,6 +3812,7 @@ describe('WebShellSidebar workspace removal', () => {
     );
   });
 
+  // 【補足】デーモンが workspace_runtime_removal を公開していなければ Remove を出さないこと。
   it('hides removal when the daemon does not publish the feature', () => {
     connection.capabilities = {
       ...capabilities,
@@ -3661,10 +3822,12 @@ describe('WebShellSidebar workspace removal', () => {
 
     // The trusted row keeps its other workspace actions (including the
     // display-order moves); only Remove is gone.
+    // 【訳】信頼済みの行は他のワークスペース操作（表示順の移動を含む）を保ち、Remove だけが消える。
     const trigger = workspaceAction('/tmp/other');
     expect(trigger).toBeDefined();
     act(() => click(trigger!));
     // Positive half first: the menu really opened with the surviving actions.
+    // 【訳】まず肯定側の確認: メニューが実際に開き、残る操作が表示されていること。
     expect(menuItemLabels()).toEqual([
       'Copy path',
       'New session',
@@ -3678,9 +3841,11 @@ describe('WebShellSidebar workspace removal', () => {
       ),
     ).toBeNull();
     // An untrusted row has nothing but removal to offer.
+    // 【訳】未信頼の行には削除以外に提供できる操作がない。
     expect(workspaceAction('/tmp/danger')).toBeUndefined();
   });
 
+  // 【補足】未信頼でも removable なワークスペースには Remove を出すこと（登録解除は信頼不要）。
   it('exposes removal for an untrusted removable workspace', () => {
     renderSidebar();
 
@@ -3695,12 +3860,16 @@ describe('WebShellSidebar workspace removal', () => {
     expect(menu?.classList.contains('w-auto')).toBe(true);
     expect(menu?.classList.contains('min-w-40')).toBe(true);
     // Untrusted: no runtime to ask, so only Copy path and Remove.
+    // 【訳】未信頼: 問い合わせるランタイムが無いので、Copy path と Remove だけ。
     expect(menuItemLabels()).toEqual(['Copy path', 'Remove workspace']);
   });
 
+  // 【補足】primary（接続が載っているランタイム）のメニューには絶対に Remove を出さないこと。
   it('never offers removal on the primary workspace menu', () => {
     // Even if a daemon reported the bound workspace as removable, the row
     // must not offer to remove the runtime the connection lives in.
+    // 【訳】仮にデーモンが束縛中のワークスペースを removable と報告しても、
+    // 接続が載っているランタイム自体を削除する操作を行に出してはならない。
     renderSidebar({
       workspaces: capabilities.workspaces.map((entry) =>
         entry.id === 'primary' ? { ...entry, removable: true } : entry,
@@ -3718,6 +3887,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(labels).not.toContain('Rename…');
   });
 
+  // 【補足】動的登録対応のデーモンでのみ Rename を出し、レジストリ経由で保存すること。
   it('offers rename only on dynamic-registration daemons and saves through the registry', async () => {
     renderSidebar();
     act(() => click(workspaceAction('/tmp/other')!));
@@ -3765,6 +3935,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(document.querySelector('#workspace-display-name')).toBeNull();
   });
 
+  // 【補足】ランタイム再読み込み（reload）が、クリックしたワークスペースのクライアントで実行されること。
   it('reloads a workspace runtime through its qualified client', async () => {
     const reload = vi.fn().mockResolvedValue({
       env: { updatedKeys: [], removedKeys: [] },
@@ -3774,6 +3945,8 @@ describe('WebShellSidebar workspace removal', () => {
     const previous = workspace.client.workspaceByCwd.getMockImplementation();
     // Only the clicked workspace's handle carries `reload`, so a call routed
     // through any other cwd cannot find it.
+    // 【訳】クリックしたワークスペースのハンドルだけが `reload` を持つので、
+    // 他の cwd 経由で呼ばれた場合は見つからず失敗する（誤ルーティングの検出）。
     workspace.client.workspaceByCwd.mockImplementation((cwd: string) => ({
       ...(previous?.(cwd) ?? {}),
       ...(cwd === '/tmp/other' ? { reload } : {}),
@@ -3797,6 +3970,8 @@ describe('WebShellSidebar workspace removal', () => {
     expect(onError).not.toHaveBeenCalled();
     // A successful reload bumps the reload token, so the row's per-workspace
     // queries (sessions, git, overview) refetch instead of waiting a tick.
+    // 【訳】reload が成功すると reload トークンが進み、行のワークスペース別クエリ
+    // （セッション、git、概要）が次の tick を待たずに再取得される。
     await act(async () => {
       await Promise.resolve();
     });
@@ -3807,8 +3982,10 @@ describe('WebShellSidebar workspace removal', () => {
     ).toBeGreaterThan(handleCallsBefore + 1);
   });
 
+  // 【補足】クライアントが reload に対応していない場合はエラーとして報告すること。
   it('reports a runtime reload the client cannot perform', async () => {
     // The default fixture handle has no reload method (older SDK).
+    // 【訳】既定のフィクスチャのハンドルには reload メソッドが無い（古い SDK を想定）。
     const onError = vi.fn();
     renderSidebar({ onError });
     act(() => click(workspaceAction('/tmp/other')!));
@@ -3826,6 +4003,7 @@ describe('WebShellSidebar workspace removal', () => {
     );
   });
 
+  // 【補足】表示中のパスをコピーでき、SSH（リモート）時はローカルで開く系の操作を制限すること。
   it.each([false, true])(
     'copies the displayed workspace path and limits local open actions (SSH=%s)',
     async (remote) => {
@@ -3891,6 +4069,7 @@ describe('WebShellSidebar workspace removal', () => {
         );
       } finally {
         // Put the shared jsdom stub back rather than leaving a hole behind.
+        // 【訳】共有の jsdom スタブを元に戻し、穴を残さないようにする。
         if (previousClipboard) {
           Object.defineProperty(navigator, 'clipboard', previousClipboard);
         } else {
@@ -3900,6 +4079,7 @@ describe('WebShellSidebar workspace removal', () => {
     },
   );
 
+  // 【補足】デーモンが rename を拒否したらダイアログを開いたままにし、再読み込みもしないこと。
   it('keeps the rename dialog open and skips the refresh when the daemon rejects', async () => {
     connection.capabilities = {
       ...capabilities,
@@ -3927,6 +4107,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(onError).toHaveBeenCalledTimes(1);
     expect(onError.mock.calls[0]?.[1]).toBe('Failed to rename workspace');
     // The typed name survives for a retry, and nothing was refreshed.
+    // 【訳】入力した名前は再試行用に残り、何も再読み込みされていない。
     expect(
       document.querySelector<HTMLInputElement>('#workspace-display-name')
         ?.value,
@@ -3934,6 +4115,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(workspace.refreshCapabilities).not.toHaveBeenCalled();
   });
 
+  // 【補足】worktree タスク（git worktree で新規作業）は、git ブランチを報告するワークスペースにだけ出すこと。
   it('offers a worktree task only on workspaces that report a git branch', async () => {
     const previous = workspace.client.workspaceByCwd.getMockImplementation();
     workspace.client.workspaceByCwd.mockImplementation((cwd: string) => ({
@@ -3942,6 +4124,7 @@ describe('WebShellSidebar workspace removal', () => {
         v: 2,
         workspaceCwd: cwd,
         // Only the secondary workspace is a git repository here.
+        // 【訳】ここでは secondary ワークスペースだけが git リポジトリ。
         branch: cwd === '/tmp/other' ? 'main' : null,
       }),
     }));
@@ -3953,6 +4136,7 @@ describe('WebShellSidebar workspace removal', () => {
       workspaces: [
         ...capabilities.workspaces,
         // Trusted and removable, but not a git repository.
+        // 【訳】信頼済み・削除可だが git リポジトリではない。
         {
           id: 'plain',
           cwd: '/tmp/plain',
@@ -3992,11 +4176,14 @@ describe('WebShellSidebar workspace removal', () => {
     });
     // A trusted secondary workspace without a branch gets no worktree entry
     // either — the gate is the branch, not the primary flag.
+    // 【訳】ブランチの無い信頼済み secondary も worktree 項目を持たない。
+    // 条件は primary かどうかではなくブランチの有無である。
     act(() => click(workspaceAction('/tmp/plain')!));
     expect(menuItemLabels()).toContain('New session');
     expect(menuItemLabels()).not.toContain('New worktree session');
   });
 
+  // 【補足】primary の worktree タスクには、明示的な primary の cwd を渡すこと。
   it('passes the explicit primary cwd to a primary workspace worktree task', async () => {
     const previous = workspace.client.workspaceByCwd.getMockImplementation();
     workspace.client.workspaceByCwd.mockImplementation((cwd: string) => ({
@@ -4025,6 +4212,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(onNewWorktreeSession).toHaveBeenCalledWith('/tmp/project');
   });
 
+  // 【補足】rename 後の capabilities 再取得が失敗しても、収束済み（完了）として扱うこと。
   it('treats a failed capabilities refresh after a rename as converged', async () => {
     connection.capabilities = {
       ...capabilities,
@@ -4061,6 +4249,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(onError).not.toHaveBeenCalled();
   });
 
+  // 【補足】独自ヘッダーでロックされたワークスペースでは git 状態をポーリングしないこと。
   it('polls no git status for a locked workspace with a custom header', async () => {
     const workspaceGit = vi
       .fn()
@@ -4083,6 +4272,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(workspaceGit).not.toHaveBeenCalled();
   });
 
+  // 【補足】メニューを開いている間は、ホバーが外れても操作ボタンの枠を表示し続けること。
   it('keeps the action wrapper visible while its menu is open', () => {
     renderSidebar();
     const trigger = workspaceAction('/tmp/other')!;
@@ -4091,6 +4281,7 @@ describe('WebShellSidebar workspace removal', () => {
     )!;
     const row = wrapper.parentElement!;
     // React synthesizes onMouseEnter/onMouseLeave from mouseover/mouseout.
+    // 【訳】React は onMouseEnter/onMouseLeave を mouseover/mouseout から合成する。
     const hover = (over: boolean) =>
       act(() => {
         row.dispatchEvent(
@@ -4105,6 +4296,7 @@ describe('WebShellSidebar workspace removal', () => {
     act(() => click(trigger));
     expect(menuItemLabels().length).toBeGreaterThan(0);
     // The pointer moves onto the portalled menu and focus leaves the row.
+    // 【訳】ポインタがポータル描画されたメニューへ移り、フォーカスが行から外れる。
     hover(false);
     act(() => {
       trigger.dispatchEvent(
@@ -4125,6 +4317,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(wrapper.style.visibility).toBe('hidden');
   });
 
+  // 【補足】worktree タスクの二重送信を防ぎ、成功時に再読み込みすること。
   it('guards the worktree task against double submission and refreshes on success', async () => {
     const previous = workspace.client.workspaceByCwd.getMockImplementation();
     workspace.client.workspaceByCwd.mockImplementation((cwd: string) => ({
@@ -4173,6 +4366,7 @@ describe('WebShellSidebar workspace removal', () => {
     );
   });
 
+  // 【補足】ロック中で差分ハンドラが無い場合も git 状態をポーリングしないこと。
   it('polls no git status for a locked workspace without a diff handler', async () => {
     const workspaceGit = vi
       .fn()
@@ -4191,10 +4385,12 @@ describe('WebShellSidebar workspace removal', () => {
       await Promise.resolve();
     });
     // No menu under lock, so no consumer of the branch: nothing polled.
+    // 【訳】ロック中はメニューが無く、ブランチ情報の利用者がいないので何もポーリングしない。
     expect(workspaceAction('/tmp/other')).toBeUndefined();
     expect(workspaceGit).not.toHaveBeenCalled();
   });
 
+  // 【補足】workspaceOverview.items で埋め込み側が選んだ項目（facet）だけを取得・表示すること。
   it('fetches and shows only the facets the embedder selected', async () => {
     const mcpServer = {
       kind: 'mcp_server',
@@ -4233,6 +4429,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(workspaceSkills).not.toHaveBeenCalled();
 
     // Hovering the header lists only the selected facet in the popover.
+    // 【訳】見出しにホバーすると、ポップオーバーには選択された項目だけが並ぶ。
     const header = Array.from(
       container.querySelectorAll<HTMLButtonElement>('button[aria-expanded]'),
     ).find((button) => button.textContent?.includes('other'));
@@ -4255,6 +4452,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(rows[0]?.textContent).toBe('MCP1/1');
   });
 
+  // 【補足】メニュー選択後のフォーカス復元で、詳細ポップオーバーが再び開かないこと。
   it('does not reopen the details popover after a workspace menu selection', async () => {
     renderSidebar();
     await act(async () => {
@@ -4268,6 +4466,8 @@ describe('WebShellSidebar workspace removal', () => {
 
     // Hover opens the workspace details popover (300 ms delay, real timers
     // so Radix's focus-restore rAF behaves like production).
+    // 【訳】ホバーでワークスペース詳細ポップオーバーを開く（300 ms 遅延。本物のタイマーを使い、
+    // Radix のフォーカス復元の requestAnimationFrame が本番と同じく動くようにする）。
     await act(async () => {
       header!.dispatchEvent(new Event('pointerover', { bubbles: true }));
       await new Promise((resolve) => setTimeout(resolve, 350));
@@ -4275,6 +4475,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(document.querySelector('[role="dialog"]')).not.toBeNull();
 
     // Open the workspace menu (this closes the popover) and pick an item.
+    // 【訳】ワークスペースメニューを開き（これでポップオーバーは閉じる）、項目を選ぶ。
     await act(async () => {
       click(workspaceAction('/tmp/other')!);
       await Promise.resolve();
@@ -4291,12 +4492,15 @@ describe('WebShellSidebar workspace removal', () => {
 
     // Radix restoring focus to the trigger inside the focus-open anchor must
     // not reopen the details popover 300 ms later.
+    // 【訳】Radix がフォーカス起点のアンカー内のトリガーへフォーカスを戻しても、
+    // 300 ms 後に詳細ポップオーバーが再オープンしてはならない。
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 450));
     });
     expect(document.querySelector('[role="dialog"]')).toBeNull();
   });
 
+  // 【補足】Projects 見出しの横に登録ワークスペース数を表示すること。
   it('counts the registered workspaces next to the Projects label', () => {
     renderSidebar();
     const badge = container.querySelector<HTMLElement>(
@@ -4311,6 +4515,7 @@ describe('WebShellSidebar workspace removal', () => {
     ).toBeNull();
   });
 
+  // 【補足】Rename は登録（registration）に基づく行にだけ出すこと。
   it('offers rename on registration-backed rows only', () => {
     connection.capabilities = {
       ...capabilities,
@@ -4318,12 +4523,14 @@ describe('WebShellSidebar workspace removal', () => {
     };
     renderSidebar();
     // The bound (primary) workspace has no registration to persist a name.
+    // 【訳】束縛中（primary）のワークスペースには、名前を保存する登録情報が無い。
     act(() => click(workspaceAction('/tmp/project')!));
     expect(menuItemLabels()).not.toContain('Rename…');
     act(() => {
       document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     });
     // Trust is not required: the name is registry metadata.
+    // 【訳】信頼は不要: 名前はレジストリのメタデータにすぎない。
     act(() => click(workspaceAction('/tmp/danger')!));
     expect(menuItemLabels()).toEqual([
       'Rename…',
@@ -4332,6 +4539,7 @@ describe('WebShellSidebar workspace removal', () => {
     ]);
   });
 
+  // 【補足】rename 後、行に新しい表示名が出ること。
   it('shows the new display name on the row after a rename', async () => {
     connection.capabilities = {
       ...capabilities,
@@ -4349,6 +4557,7 @@ describe('WebShellSidebar workspace removal', () => {
       renamed.workspaces[1],
     );
     // The refresh lands the updated catalog the sidebar renders rows from.
+    // 【訳】再読み込みで、サイドバーが行を描画する元となる更新済みカタログが届く。
     workspace.refreshCapabilities.mockImplementationOnce(async () => {
       workspace.capabilities = renamed;
       return renamed;
@@ -4376,6 +4585,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(container.textContent).toContain('Other API');
   });
 
+  // 【補足】workspaceOverview=false なら、見出しは単純なフォルダ表示のままにすること。
   it('keeps plain folder headers when the overview is switched off', () => {
     renderSidebar({ workspaceOverview: false });
     expect(
@@ -4391,11 +4601,14 @@ describe('WebShellSidebar workspace removal', () => {
       container.querySelector('[class*="projectsHeaderCount"]'),
     ).toBeNull();
     // The menu still offers the non-overview actions.
+    // 【訳】メニューには概要以外の操作は引き続き表示される。
     act(() => click(workspaceAction('/tmp/other')!));
     expect(menuItemLabels()).toContain('Copy path');
     expect(menuItemLabels()).toContain('Reload runtime');
   });
 
+  // 【補足】機能フラグに応じた管理ページ（MCP/Skills/Extensions/Channels/Settings 等）を primary と secondary で開け、
+  // 未信頼ワークスペースには代わりに Trust（信頼する）を出すこと。
   it('opens capability-gated management pages for trusted primary and secondary workspaces and offers Trust for untrusted workspaces', async () => {
     const onOpenWorkspaceManagement = vi.fn();
     const grantWorkspaceTrust = vi.fn().mockResolvedValue({ ok: true });
@@ -4415,6 +4628,8 @@ describe('WebShellSidebar workspace removal', () => {
 
     // Without workspace_skills_config_runtime or channel_management, a
     // secondary trusted workspace exposes MCP, Extensions and Settings only.
+    // 【訳】workspace_skills_config_runtime も channel_management も無い場合、
+    // 信頼済み secondary が出せるのは MCP、Extensions、Settings だけ。
     act(() => click(workspaceAction('/tmp/other')!));
     expect(menuItemLabels()).toContain('MCP');
     expect(menuItemLabels()).toContain('Extensions');
@@ -4429,6 +4644,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(onOpenWorkspaceManagement).toHaveBeenCalledWith('mcp', '/tmp/other');
 
     // Primary still exposes its full management list.
+    // 【訳】primary は引き続き全管理項目を出す。
     act(() => click(workspaceAction('/tmp/project')!));
     const primaryMcp = Array.from(
       document.body.querySelectorAll<HTMLElement>('[role="menuitem"]'),
@@ -4441,6 +4657,7 @@ describe('WebShellSidebar workspace removal', () => {
     );
 
     // Untrusted workspace exposes Trust instead of management entries.
+    // 【訳】未信頼ワークスペースは管理項目の代わりに Trust を出す。
     act(() => click(workspaceAction('/tmp/danger')!));
     expect(menuItemLabels()).not.toContain('MCP');
     expect(menuItemLabels()).toContain('Trust workspace');
@@ -4456,6 +4673,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(grantWorkspaceTrust).toHaveBeenCalledTimes(1);
 
     // Enabling split skills and channels surfaces both on secondary rows.
+    // 【訳】split 版の skills と channels を有効にすると、secondary の行にも両方が出る。
     connection.capabilities = {
       ...connection.capabilities,
       features: [
@@ -4478,6 +4696,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(menuItemLabels()).toContain('Channels');
   });
 
+  // 【補足】選択中のワークスペースを削除したら、選択が primary に戻り（onSelectWorkspace(undefined)）、カタログ無効化と capabilities 再取得が走ること。
   it('removes the selected workspace and falls back to primary', async () => {
     const onSelectWorkspace = vi.fn();
     renderSidebar({
@@ -4496,6 +4715,8 @@ describe('WebShellSidebar workspace removal', () => {
     expect(workspace.refreshCapabilities).toHaveBeenCalled();
   });
 
+  // 【補足】削除がデーモンから 409 workspace_busy で拒否された場合、使用状況（セッション数等）を表示し、
+  // 現在セッションのワークスペースなら「Force remove（強制削除）」を無効化すること。
   it('shows activity and blocks force for the current session workspace', async () => {
     connection.sessionId = 'active-session';
     connection.workspaceCwd = '/tmp/other';
@@ -4529,6 +4750,9 @@ describe('WebShellSidebar workspace removal', () => {
     // The hook's blockForce wiring refuses a stale or programmatic
     // invocation even past the disabled attribute: call the button's
     // handler directly, as a stale reference would.
+    // 【訳】フックの blockForce 配線は、disabled 属性を回避した古い参照やプログラムからの呼び出しも拒否する。
+    // 古い参照がやるのと同じように、ボタンのハンドラを直接呼んで確かめる。
+    // 【補足】__reactProps* は React が DOM 要素に付ける内部プロパティ。テストのためにあえて触っている。
     const force = dialogButton('Force remove');
     const propsKey = Object.keys(force).find((key) =>
       key.startsWith('__reactProps'),
@@ -4543,6 +4767,7 @@ describe('WebShellSidebar workspace removal', () => {
     expect(workspaceActions.removeWorkspace).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】Voice（音声）セッションだけが活動中の場合も使用状況を表示し、現在セッションではないので強制削除は有効のままであること。
   it('shows Voice-only activity before offering force removal', async () => {
     workspaceActions.removeWorkspace.mockRejectedValueOnce(
       new DaemonHttpError(
@@ -4572,7 +4797,10 @@ describe('WebShellSidebar workspace removal', () => {
   });
 });
 
+// 【補足】primary 以外（secondary）のセッションのアーカイブ/復元を検証する。操作がそのワークスペースの
+// クライアントへ送られ、完了後にアクティブ/アーカイブ両方のカタログが再同期（reconcile）されることが要点。
 describe('WebShellSidebar non-primary archive', () => {
+  // 【補足】secondary のアーカイブが secondary のクライアント経由で行われ、primary の reload は呼ばれず、secondary の両一覧が再取得されること。
   it('archives a trusted secondary session and reconciles its workspace catalogs', async () => {
     useWorkspaceSessionCatalog(async (cwd, options) => {
       if (cwd === '/tmp/other' && options?.archiveState === 'active') {
@@ -4631,6 +4859,7 @@ describe('WebShellSidebar non-primary archive', () => {
     ).toBe(true);
   });
 
+  // 【補足】一部だけ復元に失敗した場合もエラーを表示し、すべてのカタログを再同期すること。
   it('surfaces a partial restore error and reconciles every catalog', async () => {
     const onError = vi.fn();
     useWorkspaceSessionCatalog(async (cwd, options) => {
@@ -4685,6 +4914,7 @@ describe('WebShellSidebar non-primary archive', () => {
     ).toBeGreaterThan(1);
   });
 
+  // 【補足】secondary の一括操作でエラーが返ってもエラーを表示し、カタログは再同期すること。
   it('surfaces secondary batch errors and still reconciles catalogs', async () => {
     const onError = vi.fn();
     useWorkspaceSessionCatalog(async (cwd, options) =>
@@ -4735,6 +4965,7 @@ describe('WebShellSidebar non-primary archive', () => {
     ).toBeGreaterThan(1);
   });
 
+  // 【補足】primary のアーカイブは許可するが、複数ワークスペース用の機能が無ければ secondary のアーカイブは出さないこと。
   it('allows primary archive but gates secondary archive without the plural capability', async () => {
     connection.capabilities = {
       ...capabilities,
@@ -4772,6 +5003,7 @@ describe('WebShellSidebar non-primary archive', () => {
     ).toBe(false);
   });
 
+  // 【補足】ターン実行中（応答生成中）のセッションではアーカイブ項目を無効化すること。
   it('disables the archive menu item while a session has a running turn', async () => {
     active.sessions.push({
       sessionId: 'primary-running',
@@ -4805,6 +5037,7 @@ describe('WebShellSidebar non-primary archive', () => {
     expect(active.archiveSession).not.toHaveBeenCalled();
   });
 
+  // 【補足】session_archive 機能が無ければアーカイブ関連 UI を出さないこと。
   it('hides archive UI when session_archive is absent', async () => {
     connection.capabilities = {
       ...capabilities,
@@ -4830,6 +5063,7 @@ describe('WebShellSidebar non-primary archive', () => {
     expect(container.textContent).not.toContain('Archived');
   });
 
+  // 【補足】ロック中の未信頼 secondary のアクティブ行は読み取り専用（操作なし）であること。
   it('keeps a locked untrusted secondary active row read-only', async () => {
     connection.capabilities = {
       ...capabilities,
@@ -4862,6 +5096,7 @@ describe('WebShellSidebar non-primary archive', () => {
     expect(updateSessionOrganization).not.toHaveBeenCalled();
   });
 
+  // 【補足】未信頼 primary のアクティブ行も読み取り専用で、操作が一切出ないこと。
   it('keeps an untrusted primary active row read-only and action-free', async () => {
     connection.sessionId = 'untrusted-primary-active';
     connection.workspaceCwd = '/tmp/project';
@@ -4903,6 +5138,7 @@ describe('WebShellSidebar non-primary archive', () => {
     });
     expect(container.textContent).toContain('Untrusted primary active');
     // Active read-only rows have no action menu.
+    // 【訳】アクティブな読み取り専用行にはアクションメニューが無い。
     expect(sessionAction('Untrusted primary active')).toBeUndefined();
     expect(
       inlineSessionAction('Untrusted primary active', 'Pin'),
@@ -4926,6 +5162,7 @@ describe('WebShellSidebar non-primary archive', () => {
     expect(active.exportSession).not.toHaveBeenCalled();
   });
 
+  // 【補足】ロック中 secondary の削除でエラーが出ても、primary にフォールバックせずエラーを表示すること。
   it('surfaces a locked-secondary delete item error without falling back to primary', async () => {
     const onError = vi.fn();
     deleteSessionsData.mockResolvedValue({
@@ -4982,6 +5219,8 @@ describe('WebShellSidebar non-primary archive', () => {
     );
   });
 
+  // 【補足】secondary のアーカイブが冪等（idempotent: 既にアーカイブ済み）だった場合、現在の sessionId と
+  // 同じ ID でも（別ワークスペースなので）成功として扱い、エラーにしないこと。
   it('treats an idempotent secondary archive as success despite a matching current id', async () => {
     const onError = vi.fn();
     connection.sessionId = 'shared-session';
@@ -5031,6 +5270,7 @@ describe('WebShellSidebar non-primary archive', () => {
     expect(archived.reload).not.toHaveBeenCalled();
   });
 
+  // 【補足】同じ ID のセッションが複数ワークスペースにあっても、アーカイブ処理中（busy）表示はそのワークスペースだけに付くこと。
   it('keeps equal-id archive busy state scoped to its workspace', async () => {
     let finishArchive!: (result: {
       archived: string[];
@@ -5090,6 +5330,7 @@ describe('WebShellSidebar non-primary archive', () => {
   });
 });
 
+// 【補足】フッターの Goals ボタン（ゴール一覧画面を開く）の検証。
 describe('WebShellSidebar goals entry', () => {
   it('renders the Goals footer button and invokes onOpenGoals', () => {
     const onOpenGoals = vi.fn();
@@ -5103,7 +5344,11 @@ describe('WebShellSidebar goals entry', () => {
   });
 });
 
+// 【補足】フッターの Workflows ボタンの表示条件。セッション文脈（draft / standalone / live / workspace / legacy）に
+// よって、プロジェクト側の capability とセッション側の supportedCommands のどちらを見るかが変わる。
 describe('WebShellSidebar workflows entry', () => {
+  // 【補足】draft/standalone/live ではプロジェクトの workflowsEnabled を使ってボタンを出し、
+  // workspace/legacy ではセッション側（ここでは false）を優先してボタンを隠すこと。
   it.each(['draft', 'standalone', 'live', 'workspace', 'legacy'] as const)(
     'uses the project or session Workflows capability for %s',
     (context) => {
@@ -5142,6 +5387,7 @@ describe('WebShellSidebar workflows entry', () => {
     },
   );
 
+  // 【補足】既定（どこも有効化していない）ではボタンを出さないこと。
   it('hides workflows when the current session has not enabled them', () => {
     renderSidebar();
 
@@ -5151,13 +5397,21 @@ describe('WebShellSidebar workflows entry', () => {
   });
 });
 
+// 【補足】primary ワークスペース見出しの表示の検証。
 describe('WebShellSidebar primary workspace header', () => {
+  // 【補足】冗長な「Primary」バッジを付けないこと（回帰防止）。
   it('does not tag the primary workspace with a redundant "Primary" badge', () => {
     // Multi-workspace sidebar: the primary section used to append a "Primary"
     // badge to its header. The workspace selector's checkmark already conveys
     // the default target, so the badge was dropped. Assert it is gone while the
     // primary workspace ('/tmp/project') still renders by its folder name — so
     // a regression re-adding the badge would flip this red.
+    //
+    // 日本語
+    // 複数ワークスペースのサイドバーでは、以前 primary セクションの見出しに「Primary」バッジが
+    // 付いていた。ワークスペース選択のチェックマークが既定の対象を示しているので、バッジは廃止された。
+    // バッジが無いことと、primary（'/tmp/project'）がフォルダ名で表示され続けることを確認する。
+    // バッジを再追加する回帰が起きればこのテストが失敗する。
     renderSidebar();
     const primaryBadges = Array.from(container.querySelectorAll('span')).filter(
       (el) => el.textContent === 'Primary',
@@ -5167,7 +5421,10 @@ describe('WebShellSidebar primary workspace header', () => {
   });
 });
 
+// 【補足】Tasks / Channels のセッションソース切り替えタブの検証。どちらのソースを見ているかで
+// 一覧取得クエリ（sourceType）、ポーリング間隔、チャネル別グループ表示、展開状態の初期化が変わる。
 describe('WebShellSidebar session source switch', () => {
+  // 【補足】切り替えタブを隠しても、すべてのカタログが Tasks に限定されたまま取得されること。
   it('can hide the switch while keeping every catalog scoped to tasks', async () => {
     renderSidebar({ showSessionSourceSwitch: false });
 
@@ -5187,6 +5444,7 @@ describe('WebShellSidebar session source switch', () => {
     ).toBe(true);
   });
 
+  // 【補足】実行中にタブが隠されたら、Tasks ソースへ戻ること。
   it('returns to task sessions when the switch is hidden at runtime', async () => {
     const taskSessions: DaemonSessionSummary[] = [
       {
@@ -5237,6 +5495,7 @@ describe('WebShellSidebar session source switch', () => {
     expect(tasksTab?.getAttribute('data-state')).toBe('active');
   });
 
+  // 【補足】実行中にタブが隠されても、チャネル側の完了（未読）状態を保持すること。
   it('preserves channel completion state when hidden at runtime', async () => {
     const channelSession: DaemonSessionSummary = {
       sessionId: 'channel-session',
@@ -5298,6 +5557,7 @@ describe('WebShellSidebar session source switch', () => {
     expect(findChannelStatusDot()).not.toBeNull();
   });
 
+  // 【補足】非アクティブなソースの primary セッションを描画しないこと。
   it('never renders primary sessions from the inactive source', async () => {
     active.sessions.push(
       {
@@ -5325,6 +5585,7 @@ describe('WebShellSidebar session source switch', () => {
     expect(container.textContent).toContain('Channel session');
   });
 
+  // 【補足】スケジュール実行（scheduled task）の実行結果セッションを、タスク名とソースアイコンの下にまとめること。
   it('groups scheduled-task runs under the task title and source icon', async () => {
     const scheduledRun: DaemonSessionSummary = {
       sessionId: 'scheduled-run',
@@ -5415,6 +5676,7 @@ describe('WebShellSidebar session source switch', () => {
     ).toBeTruthy();
   });
 
+  // 【補足】active work / unknown の各状態表示があっても、スケジュールタスクのマーカーが残ること。
   it.each([
     {
       label: 'active work',
@@ -5457,6 +5719,7 @@ describe('WebShellSidebar session source switch', () => {
     }
   });
 
+  // 【補足】色でグループ化された実行結果でも、スケジュールタスクのマーカーが残ること。
   it('keeps the scheduled-task marker when a run is grouped by color', async () => {
     const organizedCapabilities = {
       ...capabilities,
@@ -5489,6 +5752,7 @@ describe('WebShellSidebar session source switch', () => {
     expect(sourceIcon?.closest('[class*="sessionStatusSlot"]')).toBeNull();
   });
 
+  // 【補足】アーカイブ行のメタ情報欄にもスケジュールタスクのマーカーを表示すること。
   it('keeps the scheduled-task marker in the archived row meta slot', async () => {
     archived.sessions.push({
       sessionId: 'archived-scheduled-run',
@@ -5513,6 +5777,7 @@ describe('WebShellSidebar session source switch', () => {
     expect(sourceIcon?.closest('[class*="sessionStatusSlot"]')).toBeNull();
   });
 
+  // 【補足】Tasks ソース表示中も、チャネル側セッションの完了状態（ステータスドット）を保持すること。
   it('preserves channel completion state while the tasks source is active', async () => {
     const channelSession: DaemonSessionSummary = {
       sessionId: 'channel-session',
@@ -5576,6 +5841,8 @@ describe('WebShellSidebar session source switch', () => {
 
     // A Tasks-source reconcile while the channel marker exists must not wipe
     // it: the marker belongs to the inactive source and must survive.
+    // 【訳】チャネル側のマーカーがある状態で Tasks ソースの再同期が起きても消してはならない。
+    // そのマーカーは非アクティブなソースのものなので残り続けるべき。
     await switchSessionSource('Tasks');
     taskResult = {
       ...taskResult,
@@ -5610,6 +5877,7 @@ describe('WebShellSidebar session source switch', () => {
     ).not.toBeNull();
   });
 
+  // 【補足】ソース切り替えがアーカイブ一覧にも適用されること。
   it('applies the source switch to the archived list', async () => {
     archived.sessions.push(
       {
@@ -5641,6 +5909,7 @@ describe('WebShellSidebar session source switch', () => {
     expect(filterTrigger).not.toBeNull();
 
     // Default "All conversations" includes both tasks and channels.
+    // 【訳】既定の「All conversations」はタスクとチャネルの両方を含む。
     expect(container.textContent).toContain('Archived task session');
     expect(container.textContent).toContain('Archived channel session');
 
@@ -5673,6 +5942,8 @@ describe('WebShellSidebar session source switch', () => {
     // Both halves of the archived application: the request carries the
     // channel sourceType, and the client-side dedupe filter keeps archived
     // task sessions out of the Channels option.
+    // 【訳】アーカイブ一覧への適用の両面を確認する: リクエストにチャネルの sourceType が付くことと、
+    // クライアント側の重複排除フィルタがアーカイブ済みタスクを Channels 選択から除外すること。
     expect(
       useSessions.mock.calls.findLast(
         ([options]) => options?.archiveState === 'archived',
@@ -5687,6 +5958,7 @@ describe('WebShellSidebar session source switch', () => {
     ).toBe('default');
   });
 
+  // 【補足】Tasks から Channels への切り替えで、primary とワークスペース修飾付き一覧の両方のクエリが切り替わること。
   it('switches primary and workspace-qualified lists from tasks to channels', async () => {
     renderSidebar();
 
@@ -5726,6 +5998,7 @@ describe('WebShellSidebar session source switch', () => {
     ).toBe(true);
   });
 
+  // 【補足】チャネル機能が無いときはタブを隠し、従来のセッション取得を（sourceType で）絞り込まないこと。
   it('hides the switch and keeps legacy session requests unfiltered', async () => {
     connection.capabilities = {
       ...capabilities,
@@ -5750,6 +6023,8 @@ describe('WebShellSidebar session source switch', () => {
     ).toBe(true);
   });
 
+  // 【補足】Channels 表示中は、外部から届くチャネルメッセージを拾うため 2 秒間隔のアクティブポーリングに
+  // 切り替え、Tasks に戻ったらそのタイマー（setInterval）を解除すること。
   it('polls channel sessions on the active-session interval', async () => {
     const channelCapabilities = {
       ...capabilities,
@@ -5773,12 +6048,15 @@ describe('WebShellSidebar session source switch', () => {
     expect(channelsTab?.getAttribute('data-state')).toBe('active');
     // The channel source moves the primary session catalog onto the active
     // polling interval through the catalog store...
+    // 【訳】チャネルソースでは、カタログストアを通じて primary のセッションカタログが
+    // アクティブなポーリング間隔に移る……
     expect(useSessionCatalogPollingSpy).toHaveBeenCalledWith(
       workspace.client,
       expect.anything(),
       2_000,
     );
     // ...and the channel catalog rides its own interval at the same cadence.
+    // 【訳】……そしてチャネルカタログも同じ間隔の独自タイマーで再取得される。
     const activePoll = setIntervalSpy.mock.calls.findLast(
       ([, timeout]) => timeout === 2_000,
     );
@@ -5800,11 +6078,14 @@ describe('WebShellSidebar session source switch', () => {
 
     // Leaving the Channels tab tears the interval down; otherwise the sidebar
     // keeps reloading the channel catalog while the Tasks tab is active.
+    // 【訳】Channels タブを離れるとタイマーを破棄する。そうしないと Tasks タブ表示中も
+    // チャネルカタログを再読み込みし続けてしまう。
     channelState.reload.mockClear();
     await switchSessionSource('Tasks');
     expect(clearIntervalSpy).toHaveBeenCalledWith(activePollId);
   });
 
+  // 【補足】チャネル取得がエラー中は、ポーリング間隔を落とす（バックオフ）こと。
   it('backs off the channel catalog poll while the channels hook errors', async () => {
     const channelCapabilities = {
       ...capabilities,
@@ -5821,6 +6102,8 @@ describe('WebShellSidebar session source switch', () => {
 
     // A persistently failing channels endpoint must not be re-requested on
     // the 2s active cadence; the poll downshifts like the sibling pollers.
+    // 【訳】失敗し続けるチャネルエンドポイントを 2 秒間隔で叩き続けてはならない。
+    // 兄弟のポーラーと同様に、間隔を下げる（ここでは 30 秒）。
     expect(
       setIntervalSpy.mock.calls.some(([, timeout]) => timeout === 2_000),
     ).toBe(false);
@@ -5829,6 +6112,7 @@ describe('WebShellSidebar session source switch', () => {
     ).toBe(true);
   });
 
+  // 【補足】チャネルのメタデータが取れない場合は、プラットフォーム別に分けずフラットな一覧にすること。
   it('keeps a flat channel list when channel metadata is unavailable', async () => {
     active.sessions.push({
       sessionId: 'legacy-channel-session',
@@ -5851,6 +6135,7 @@ describe('WebShellSidebar session source switch', () => {
     ).toBeNull();
   });
 
+  // 【補足】チャネルセッションをプラットフォーム種別（DingTalk/Feishu 等）でグループ化し、各グループを開閉できること。
   it('groups channel sessions by platform type and toggles each group', async () => {
     const channelCapabilities = {
       ...capabilities,
@@ -5965,6 +6250,9 @@ describe('WebShellSidebar session source switch', () => {
     expect(dingTalkGroup?.textContent).toContain('DingTalk one');
   });
 
+  // 【補足】organization 有効時、初めて Channels を開いたときはチャネルのセクションが展開状態で始まること。
+  // 【補足】ここでの「latch（ラッチ）」は「最初のカタログ確定を初期状態として扱う」ための一度きりのフラグ。
+  // 初期状態のセクションは展開表示し、途中で増えたセクションとは区別して折りたたみ状態を保存しない。
   it('starts channel sections expanded on the first Channels visit with organization enabled', async () => {
     const channelCapabilities = {
       ...capabilities,
@@ -6020,6 +6308,8 @@ describe('WebShellSidebar session source switch', () => {
     ];
     // Serve a distinct settled page per source (distinct identities), as the
     // real resource does when the source-switch refetch resolves.
+    // 【訳】ソースごとに別々の確定済みページ（別の参照）を返す。ソース切り替え時の再取得が
+    // 完了したときの本物のリソースと同じ振る舞い。
     useSessions.mockImplementation(
       (options?: { archiveState?: string; sourceType?: string }) => {
         if (options?.archiveState === 'archived') {
@@ -6040,6 +6330,8 @@ describe('WebShellSidebar session source switch', () => {
     await ensureWorkspaceExpanded('project');
     // Settle the groups catalog so the Tasks source consumes its own
     // first-sync latch before the Channels visit.
+    // 【訳】グループカタログを確定させ、Channels を開く前に Tasks ソースが自分の
+    // 初回同期ラッチを消費するようにする。
     await act(async () => {
       await workspaceActions.listSessionGroups.mock.results.at(-1)?.value;
       await Promise.resolve();
@@ -6055,6 +6347,8 @@ describe('WebShellSidebar session source switch', () => {
     expect(dingTalkGroup!.textContent).toContain('DingTalk one');
     // The first Channels visit consumes the channel-source latch without
     // treating the platform sections as brand-new mid-session additions.
+    // 【訳】最初の Channels 表示でチャネルソースのラッチを消費し、プラットフォーム別セクションを
+    // 「セッション途中で新規追加されたもの」とは扱わない（＝展開状態のまま）。
     expect(
       dingTalkGroup!.querySelector('button[aria-expanded="true"]'),
     ).not.toBeNull();
@@ -6063,6 +6357,7 @@ describe('WebShellSidebar session source switch', () => {
     ).not.toContain('channel-type:');
   });
 
+  // 【補足】チャネルカタログがセッションページより先に確定しても、チャネルセクションが展開状態を保つこと。
   it('keeps channel sections expanded when the catalog settles before the sessions page', async () => {
     enableChannelOrganization();
     setChannelCatalog();
@@ -6083,6 +6378,8 @@ describe('WebShellSidebar session source switch', () => {
         if (options?.sourceType === 'channel') {
           // The new source's catalog entry starts unsettled: no page until
           // its fetch resolves, while the channel catalog is already loaded.
+          // 【訳】新しいソースのカタログ項目は未確定から始まる。取得が完了するまでページは無いが、
+          // チャネルカタログはすでに読み込まれている。
           return {
             ...active,
             sessions: channelPage ?? [],
@@ -6100,6 +6397,8 @@ describe('WebShellSidebar session source switch', () => {
 
     // The channel catalog settled before the channel sessions page; no
     // section may be registered or persisted yet.
+    // 【訳】チャネルカタログがチャネルセッションのページより先に確定した。
+    // この時点ではどのセクションも登録・保存されてはならない。
     expect(
       container.querySelector('section[aria-label="DingTalk"]'),
     ).toBeNull();
@@ -6134,6 +6433,7 @@ describe('WebShellSidebar session source switch', () => {
     ).not.toContain('channel-type:');
   });
 
+  // 【補足】空のまま確定した後に最初のチャネルセクションが届いても、展開状態で始まること。
   it('starts the first channel section expanded when it arrives after an empty settle', async () => {
     enableChannelOrganization();
     setChannelCatalog();
@@ -6169,12 +6469,16 @@ describe('WebShellSidebar session source switch', () => {
 
     // The first Channels visit settles a defined empty catalog; the latch
     // must stay set because channel sessions are externally driven.
+    // 【訳】最初の Channels 表示で空のカタログが確定する。チャネルセッションは外部要因で増えるので、
+    // ラッチはセットされたままでなければならない。
     expect(
       container.querySelector('section[aria-label="DingTalk"]'),
     ).toBeNull();
 
     // The first incoming message creates the first channel session while the
     // tab is open (the 2s poll picks it up).
+    // 【訳】最初の受信メッセージで、タブ表示中に最初のチャネルセッションが作られる
+    // （2 秒間隔のポーリングがそれを拾う）。
     channelSessions = [
       {
         sessionId: 'ding-one-session',
@@ -6201,6 +6505,7 @@ describe('WebShellSidebar session source switch', () => {
     ).not.toContain('channel-type:');
   });
 
+  // 【補足】検索ダイアログで検索した後でも、最初のチャネルカタログはフィルタ無しで取得すること。
   it('keeps the first channel catalog unfiltered after a dialog search', async () => {
     enableChannelOrganization();
     setChannelCatalog();
@@ -6278,6 +6583,7 @@ describe('WebShellSidebar session source switch', () => {
       window.localStorage.getItem(COLLAPSED_SESSION_SECTIONS_STORAGE_KEY) ?? '',
     ).not.toContain('channel-type:');
   });
+  // 【補足】切り替え直後にまだ残っている前ソースのページで、チャネルセクションの初期化をしないこと。
   it('does not reconcile channel sections against the previous source page', async () => {
     enableChannelOrganization();
     setChannelCatalog();
@@ -6303,6 +6609,8 @@ describe('WebShellSidebar session source switch', () => {
     };
     // The source switch retains the previous page (identity unchanged) until
     // the channel fetch settles, and that page still carries a channel row.
+    // 【訳】ソース切り替えでは、チャネルの取得が確定するまで前のページ（同一参照）が保持され、
+    // そのページにもチャネル行が含まれている。
     const retainedPage = [taskSession, dingSession];
     let channelPage: DaemonSessionSummary[] | undefined = undefined;
     useSessions.mockImplementation(
@@ -6328,6 +6636,8 @@ describe('WebShellSidebar session source switch', () => {
 
     // The settled page still belongs to the tasks source, so its DingTalk
     // section must not consume the channel initial-catalog latch.
+    // 【訳】確定済みページはまだ tasks ソースのものなので、その DingTalk セクションで
+    // チャネルの初期カタログ用ラッチを消費してはならない。
     expect(container.querySelector('section[aria-label="Feishu"]')).toBeNull();
     expect(
       window.localStorage.getItem(COLLAPSED_SESSION_SECTIONS_STORAGE_KEY) ?? '',
@@ -6341,6 +6651,8 @@ describe('WebShellSidebar session source switch', () => {
 
     // Both sections register against the true channel-source page: expanded,
     // and not persisted as mid-session auto-collapses.
+    // 【訳】両セクションとも本当のチャネルソースのページに対して登録される: 展開状態で、
+    // 途中での自動折りたたみとして保存されない。
     for (const label of ['DingTalk', 'Feishu']) {
       const group = container.querySelector<HTMLElement>(
         `section[aria-label="${label}"]`,
@@ -6355,6 +6667,7 @@ describe('WebShellSidebar session source switch', () => {
     ).not.toContain('channel-type:');
   });
 
+  // 【補足】スケジュールタスクの確定後に organization 機能が有効になっても、手動グループを「初期」として登録すること。
   it('registers manual groups as initial when organization lands after a scheduled-task settle', async () => {
     active.sessions.push({
       sessionId: 'scheduled-run',
@@ -6369,6 +6682,8 @@ describe('WebShellSidebar session source switch', () => {
 
     // Organization is disabled, so the flat settle carries only the
     // scheduled-task section. Nothing may be persisted as collapsed yet.
+    // 【訳】organization が無効なので、フラットな確定結果にはスケジュールタスクのセクションしかない。
+    // この時点では何も折りたたみ状態として保存されてはならない。
     expect(
       container.querySelector('section[aria-label="Hourly review"]'),
     ).not.toBeNull();
@@ -6378,6 +6693,8 @@ describe('WebShellSidebar session source switch', () => {
 
     // The session_organization capability lands mid-session and the groups
     // catalog settles with a manual group.
+    // 【訳】session_organization 機能がセッション途中で有効になり、
+    // グループカタログが手動グループ付きで確定する。
     const organized = {
       ...capabilities,
       features: [...capabilities.features, 'session_organization'],
@@ -6403,11 +6720,14 @@ describe('WebShellSidebar session source switch', () => {
     ).not.toContain('group:');
     // The organized settle keeps the scheduled-task section too: ungrouped
     // runs still form their task section while organization is enabled.
+    // 【訳】organization 有効後の確定でもスケジュールタスクのセクションは残る。
+    // グループに属さない実行結果は、organization 有効時もタスク別セクションを作る。
     expect(
       container.querySelector('section[aria-label="Hourly review"]'),
     ).not.toBeNull();
   });
 
+  // 【補足】Channels タブ選択中に organization が有効になった場合も、手動グループを「初期」として登録すること。
   it('registers manual groups as initial when organization lands while the channel source is selected', async () => {
     const channelCapabilities = {
       ...capabilities,
@@ -6457,11 +6777,14 @@ describe('WebShellSidebar session source switch', () => {
 
     // Organization is disabled, so the Tasks settle carries only the
     // scheduled-task section and consumes the Tasks latch.
+    // 【訳】organization が無効なので、Tasks の確定結果はスケジュールタスクのセクションだけで、
+    // Tasks 用ラッチを消費する。
     expect(
       container.querySelector('section[aria-label="Hourly review"]'),
     ).not.toBeNull();
 
     // Consume the Channels latch too while the capability is still out.
+    // 【訳】機能がまだ無いうちに Channels 用ラッチも消費しておく。
     await switchSessionSource('Channels');
     expect(
       container.querySelector('section[aria-label="DingTalk"]'),
@@ -6469,6 +6792,8 @@ describe('WebShellSidebar session source switch', () => {
 
     // The session_organization capability lands while the Channels tab is
     // selected; the groups catalog settles only after the switch back.
+    // 【訳】Channels タブ選択中に session_organization 機能が有効になり、
+    // グループカタログは Tasks に戻った後で初めて確定する。
     const organized = {
       ...channelCapabilities,
       features: [...channelCapabilities.features, 'session_organization'],
@@ -6496,7 +6821,10 @@ describe('WebShellSidebar session source switch', () => {
   });
 });
 
+// 【補足】セッション一覧のプレビュー件数制限（最初は 5 件、「もっと見る」で 10 件ずつ）と、
+// 読み込み中/空/失敗時の通知表示を検証する。バックグラウンド再取得中に一覧がちらつかないことが要点。
 describe('WebShellSidebar session list notices', () => {
+  // 【補足】フラットな一覧は、展開するまで先頭 5 件だけを表示すること。
   it('limits the flat session preview to five until it is expanded', async () => {
     active.sessions = Array.from({ length: 6 }, (_, index) => ({
       sessionId: `session-${index + 1}`,
@@ -6517,6 +6845,7 @@ describe('WebShellSidebar session list notices', () => {
     expect(container.textContent).toContain('Preview session 6');
   });
 
+  // 【補足】展開操作のたびに 10 件ずつ表示件数が増えること。
   it('expands the flat session preview ten sessions at a time', async () => {
     active.sessions = Array.from({ length: 16 }, (_, index) => ({
       sessionId: `session-${index + 1}`,
@@ -6542,6 +6871,7 @@ describe('WebShellSidebar session list notices', () => {
     expect(expandButton()).toBeUndefined();
   });
 
+  // 【補足】既に表示中の行を rename しても、展開済みの表示上限が変わらないこと。
   it('keeps the expanded bound when renaming an already-visible row', async () => {
     active.sessions = Array.from({ length: 30 }, (_, index) => ({
       sessionId: `session-${index + 1}`,
@@ -6571,15 +6901,21 @@ describe('WebShellSidebar session list notices', () => {
     expect(container.querySelector('input')).not.toBeNull();
     // Row 8 is already visible within the 15-row bound; renaming it must not
     // mount the whole 30-session catalog.
+    // 【訳】8 行目は 15 行の上限内ですでに表示されているので、rename によって
+    // 30 セッションのカタログ全体をマウントしてはならない。
     expect(sessionRows()).toHaveLength(15);
     expect(expandButton()).toBeDefined();
     expect(container.textContent).not.toContain('Preview session 16');
   });
 
+  // 【補足】ツリー表示（親子セッション）の表示中の行を rename しても、表示上限が変わらないこと。
   it('keeps the expanded bound when renaming a visible tree row', async () => {
     // A collapsed parent carrying 100 children sits ahead of 100 roots: 201
     // raw sessions render as 101 rows. The 15th rendered row (Root 13) has raw
     // index 114, so a raw-catalog bound would mount the whole tree on rename.
+    // 【訳】100 個の子を持つ折りたたまれた親が、100 個のルートの前にある: 生のセッション 201 件が
+    // 101 行として描画される。描画上 15 行目（Root 13）の生インデックスは 114 なので、
+    // 生カタログ基準で上限を計算すると rename 時にツリー全体をマウントしてしまう。
     active.sessions = [
       {
         sessionId: 'p',
@@ -6629,10 +6965,12 @@ describe('WebShellSidebar session list notices', () => {
     expect(container.querySelector('input')).not.toBeNull();
     // Root 13 is the 15th rendered row; renaming it must keep the 15-row bound
     // instead of mounting all 101 tree rows.
+    // 【訳】Root 13 は描画上 15 行目。rename しても 101 行全部ではなく 15 行の上限を保つこと。
     expect(sessionRows()).toHaveLength(15);
     expect(expandButton()).toBeDefined();
   });
 
+  // 【補足】ワークスペースを折りたたんで再展開したら、プレビュー件数を初期値に戻すこと。
   it('resets the flat preview when the workspace collapses and re-expands', async () => {
     active.sessions = Array.from({ length: 16 }, (_, index) => ({
       sessionId: `session-${index + 1}`,
@@ -6666,6 +7004,7 @@ describe('WebShellSidebar session list notices', () => {
     expect(expandButton()?.textContent).toBe('Show 10 more');
   });
 
+  // 【補足】セッションソース（Tasks/Channels）を切り替えたら、プレビュー件数を初期値に戻すこと。
   it('resets the flat preview when the session source switches', async () => {
     const channelCapabilities = {
       ...capabilities,
@@ -6724,6 +7063,7 @@ describe('WebShellSidebar session list notices', () => {
     expect(expandButton()?.textContent).toBe('Show 10 more');
   });
 
+  // 【補足】プレビュー内の並び順が変わっても、編集したセッションは表示され続けること。
   it('keeps an edited session visible when the preview order changes', async () => {
     active.sessions = Array.from({ length: 6 }, (_, index) => ({
       sessionId: `session-${index + 1}`,
@@ -6762,6 +7102,7 @@ describe('WebShellSidebar session list notices', () => {
     );
   });
 
+  // 【補足】再取得中に検索しても、確定済みのセッションを表示し続け「読み込み中」を出さないこと。
   it('keeps settled sidebar sessions while searching during a refresh', async () => {
     active.sessions = [
       {
@@ -6786,6 +7127,7 @@ describe('WebShellSidebar session list notices', () => {
     expect(container.textContent).not.toContain('Loading sessions...');
   });
 
+  // 【補足】再取得が失敗した後に検索しても、確定済みのセッションを表示し続けること。
   it('keeps settled sidebar sessions while searching after a refresh failed', async () => {
     active.sessions = [
       {
@@ -6810,6 +7152,7 @@ describe('WebShellSidebar session list notices', () => {
     expect(container.textContent).not.toContain('Failed to load sessions');
   });
 
+  // 【補足】最初のページ読み込み中は「Loading sessions...」を出さず静かに読み込むこと。
   it('loads the first page silently', async () => {
     active.sessions = [];
     active.loading = true;
@@ -6824,6 +7167,7 @@ describe('WebShellSidebar session list notices', () => {
     expect(container.textContent).not.toContain('Loading sessions...');
   });
 
+  // 【補足】バックグラウンド再取得中でも、確定済みの「No sessions.」表示を保つこと。
   it('keeps the settled empty notice while a background refresh is in flight', async () => {
     active.sessions = [];
     active.loading = true;
@@ -6835,6 +7179,7 @@ describe('WebShellSidebar session list notices', () => {
     expect(container.textContent).not.toContain('Loading sessions...');
   });
 
+  // 【補足】バックグラウンド再取得が失敗しても、確定済みの空表示を保ちエラーを出さないこと。
   it('keeps the settled empty notice when a background refresh failed', async () => {
     active.sessions = [];
     active.error = new Error('daemon restarted');
@@ -6846,6 +7191,7 @@ describe('WebShellSidebar session list notices', () => {
     expect(container.textContent).not.toContain('Failed to load sessions');
   });
 
+  // 【補足】最初のページ読み込みが失敗したら、再試行ボタンを出し、押すと reload すること。
   it('offers a retry when the first page load failed', async () => {
     active.sessions = [];
     active.error = new Error('daemon restarted');
@@ -6870,7 +7216,10 @@ describe('WebShellSidebar session list notices', () => {
   });
 });
 
+// 【補足】Live グループ（音声チャット用の特別なワークスペース kind: 'live'）の表示を検証する。
+// setLivePresence で音声接続の状態（connecting 等）を模擬し、読み込み中の Voice 行や詳細ポップオーバーを確認する。
 describe('WebShellSidebar Live group', () => {
+  // 【補足】読み込み中は本物の Voice chat 行を使い、カタログ再取得で置き換わったら消えること。
   it('uses the real Voice chat row for loading and removes it on catalog refresh', async () => {
     const liveWorkspace: DaemonWorkspaceCapability = {
       id: 'live',
@@ -6930,6 +7279,7 @@ describe('WebShellSidebar Live group', () => {
     expect(container.querySelector('[data-live-pending-session]')).toBeNull();
   });
 
+  // 【補足】別のワークスペースを選択中は、保留中の Voice 行を隠すこと。
   it('hides the pending Voice row when another workspace is selected', async () => {
     renderSidebar({ showLive: true });
     act(() => {
@@ -6944,6 +7294,7 @@ describe('WebShellSidebar Live group', () => {
     expect(container.querySelector('[data-live-pending-workspace]')).toBeNull();
   });
 
+  // 【補足】まず読み込み中の Voice 行を即表示し、作成されたセッションを再取得なしで表示すること。
   it('shows a loading Voice row immediately, then the created session without refresh', async () => {
     renderSidebar({ showLive: true });
     act(() => {
@@ -6995,6 +7346,7 @@ describe('WebShellSidebar Live group', () => {
       container.querySelector('[data-live-starting-session]'),
     ).not.toBeNull();
   });
+  // 【補足】ホバー詳細に「開始中」の表示を出し、presence がクリアされたら消えること。
   it('shows the starting cue in the hover details until presence clears', async () => {
     const liveWorkspace: DaemonWorkspaceCapability = {
       id: 'live',
@@ -7052,6 +7404,7 @@ describe('WebShellSidebar Live group', () => {
     expect(settled).toContain('Idle');
     expect(settled).not.toContain('Preparing voice chat');
   });
+  // 【補足】Voice 行が開始中でも、隠れているバックグラウンド作業を詳細に明記すること。
   it('names hidden background work while the voice row is starting', async () => {
     const liveWorkspace: DaemonWorkspaceCapability = {
       id: 'live',
@@ -7107,6 +7460,7 @@ describe('WebShellSidebar Live group', () => {
     expect(details).toContain('Preparing voice chat');
     expect(details).toContain('Background tasks running');
   });
+  // 【補足】権限承認待ち・ユーザー入力待ちの表示が、開始中の表示より優先されること。
   it.each([
     ['isWaitingForPermission', 'Needs approval'],
     ['isWaitingForUserQuestion', 'User input needed'],
@@ -7164,6 +7518,7 @@ describe('WebShellSidebar Live group', () => {
       expect(details).not.toContain('Preparing voice chat');
     },
   );
+  // 【補足】既定（showLive 未指定）では Live セッションを隠すこと。
   it('hides Live sessions by default', async () => {
     const liveWorkspace: DaemonWorkspaceCapability = {
       id: 'live',
@@ -7183,6 +7538,7 @@ describe('WebShellSidebar Live group', () => {
     );
   });
 
+  // 【補足】Live セッションを表示しても、その実体である Conversations ワークスペース名やパスは見せないこと。
   it('shows Live sessions without exposing the backing Conversations workspace', async () => {
     enableChannelOrganization();
     const liveWorkspace: DaemonWorkspaceCapability = {
@@ -7240,12 +7596,15 @@ describe('WebShellSidebar Live group', () => {
     });
     // Sections start expanded, so non-live workspaces legitimately load
     // their own channel catalog; the live section must never join in.
+    // 【訳】セクションは展開状態で始まるので、Live 以外のワークスペースが自分のチャネルカタログを
+    // 読み込むのは正当。しかし Live セクションは決して加わってはならない。
     expect(channelCatalog.channelCatalogCwds).not.toContain(liveWorkspace.cwd);
     expect(container.textContent).not.toContain('Other channels');
     expect(container.textContent).toContain('Voice check');
   });
 });
 
+// 【補足】Live 中のセッションがピン留めもされている場合の表示を検証する。
 describe('WebShellSidebar pinned live session rows', () => {
   async function settle(): Promise<void> {
     await act(async () => {
@@ -7254,6 +7613,7 @@ describe('WebShellSidebar pinned live session rows', () => {
     });
   }
 
+  // 【補足】信頼済みワークスペースで Live 中かつピン留めのセッションが、重複せず 1 回だけ描画されること。
   it('renders a pinned session that is live in a trusted workspace once', async () => {
     connection.capabilities = {
       ...capabilities,
@@ -7306,6 +7666,7 @@ describe('WebShellSidebar pinned live session rows', () => {
   });
 });
 
+// 【補足】アーカイブ済みセッションのエクスポート（会話記録のダウンロード）操作を検証する。
 describe('WebShellSidebar archived session export', () => {
   const exportResult = {
     content: '<p>exported</p>',
@@ -7314,6 +7675,8 @@ describe('WebShellSidebar archived session export', () => {
     format: 'html' as const,
   };
 
+  // 【補足】ダウンロード処理はブラウザ API（URL.createObjectURL と <a>.click()）を使うため、
+  // jsdom で実際のダウンロードが起きないようスタブ化する。
   beforeEach(() => {
     vi.stubGlobal('URL', {
       ...URL,
@@ -7324,6 +7687,7 @@ describe('WebShellSidebar archived session export', () => {
     exportArchivedSession.mockResolvedValue(exportResult);
   });
 
+  // 【補足】items と export 機能の組み合わせごとに、アーカイブ行に出るボタンの一覧が正確に一致すること。
   it.each([
     {
       items: ['rename', 'export', 'archive', 'delete'] as const,
@@ -7391,6 +7755,7 @@ describe('WebShellSidebar archived session export', () => {
     },
   );
 
+  // 【補足】アーカイブ用エクスポート機能が無ければ Export を出さないこと。
   it('hides export without the archived export capability', async () => {
     archived.sessions.push({
       sessionId: 'archived-primary',
@@ -7419,6 +7784,7 @@ describe('WebShellSidebar archived session export', () => {
     ).toBe(false);
   });
 
+  // 【補足】未信頼ワークスペースのアーカイブ行には Export を出さないこと。
   it('hides export for an untrusted archived workspace', async () => {
     connection.capabilities = {
       ...capabilities,
@@ -7444,6 +7810,7 @@ describe('WebShellSidebar archived session export', () => {
     expect(unarchiveSessionsData).not.toHaveBeenCalled();
   });
 
+  // 【補足】未信頼 primary のアーカイブ行には操作を一切出さないこと。
   it('keeps an untrusted primary archived row action-free', async () => {
     connection.capabilities = {
       ...capabilities,
@@ -7497,6 +7864,7 @@ describe('WebShellSidebar archived session export', () => {
     expect(exportArchivedSession).not.toHaveBeenCalled();
   });
 
+  // 【補足】同じ ID のアーカイブ行は、それぞれ所属ワークスペースのクライアント経由でエクスポートすること。
   it('exports equal-id archived rows through their owning workspaces', async () => {
     connection.capabilities = {
       ...capabilities,
@@ -7581,6 +7949,8 @@ describe('WebShellSidebar archived session export', () => {
   });
 });
 
+// 【補足】セッション行の Archive 操作が二重に表示されないこと（重複排除）を検証する。
+// 過去にインライン操作群と … メニューの両方に Archive が出るバグがあった。
 describe('WebShellSidebar session toolbar archive action dedupe', () => {
   function enableOrganization(): void {
     connection.capabilities = {
@@ -7594,6 +7964,9 @@ describe('WebShellSidebar session toolbar archive action dedupe', () => {
   // "restricted" scope: read-only rows that may still show pin and
   // archive when the qualified REST core is enabled — the exact state
   // that used to render two archive actions.
+  // 【訳】信頼済み secondary のセッションは「restricted（制限付き）」スコープになる: 読み取り専用の行だが、
+  // workspace_qualified_rest_core が有効ならピンとアーカイブは表示されうる。
+  // これはまさに、以前アーカイブ操作が 2 つ描画されていた状態である。
   async function pinnedSecondaryCatalog(
     cwd: string,
     options?: { group?: string },
@@ -7645,6 +8018,7 @@ describe('WebShellSidebar session toolbar archive action dedupe', () => {
     ).filter((item) => item.textContent?.includes('Archive')).length;
   }
 
+  // 【補足】操作の担当（インライン/メニュー）が切り替わっても、Archive メニュー項目は 1 つだけであること。
   it('keeps one archive menu item when ownership changes', async () => {
     enableOrganization();
     useWorkspaceSessionCatalog(pinnedSecondaryCatalog);
@@ -7661,6 +8035,7 @@ describe('WebShellSidebar session toolbar archive action dedupe', () => {
     expect(await countArchiveMenuItemsInRow('Pinned secondary')).toBe(1);
   });
 
+  // 【補足】読み取り専用の操作群だけが担当する場合も、Archive が残ること。
   it('keeps archive when the read-only cluster is the sole owner', async () => {
     useWorkspaceSessionCatalog(async (cwd, options) =>
       cwd === '/tmp/other' && options?.archiveState === 'active'
@@ -7686,6 +8061,7 @@ describe('WebShellSidebar session toolbar archive action dedupe', () => {
     expect(await countArchiveMenuItemsInRow('Secondary only')).toBe(1);
   });
 
+  // 【補足】既定設定でも Archive メニュー項目はちょうど 1 つであること。
   it('keeps exactly one archive menu item by default', async () => {
     enableOrganization();
     useWorkspaceSessionCatalog(pinnedSecondaryCatalog);
@@ -7703,7 +8079,9 @@ describe('WebShellSidebar session toolbar archive action dedupe', () => {
   });
 });
 
+// 【補足】「Manage workspaces…」（ワークスペース一覧・管理画面）への入口の検証。
 describe('WebShellSidebar manage workspaces entry', () => {
+  // 【補足】Projects 見出しの入口から Workspaces 概要画面を開けること。
   it('opens the Workspaces overview from the Projects header', async () => {
     const onOpenWorkspacesOverview = vi.fn();
     renderSidebar({ onOpenWorkspacesOverview });
@@ -7722,9 +8100,11 @@ describe('WebShellSidebar manage workspaces entry', () => {
     expect(onOpenWorkspacesOverview).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】フッター項目は既定では出ず、footer で明示的に指定したときだけ出る。ロック時は出さないこと。
   it('renders the opt-in footer entry outside the default set and honours the locked gate', async () => {
     const onOpenWorkspacesOverview = vi.fn();
     // Not part of the default footer items.
+    // 【訳】既定のフッター項目には含まれない。
     renderSidebar({ onOpenWorkspacesOverview });
     await act(async () => {
       await Promise.resolve();
@@ -7749,6 +8129,7 @@ describe('WebShellSidebar manage workspaces entry', () => {
     expect(onOpenWorkspacesOverview).toHaveBeenCalledTimes(1);
     // Opting into the footer item without wiring the handler must not
     // render a dead control.
+    // 【訳】フッター項目を指定してもハンドラが未配線なら、押しても何も起きないコントロールを描画してはならない。
     renderSidebar({
       footer: { items: ['settings', 'workspacesOverview', 'collapse'] },
     });
@@ -7759,6 +8140,7 @@ describe('WebShellSidebar manage workspaces entry', () => {
       container.querySelector('[data-testid="footer-workspaces-overview"]'),
     ).toBeNull();
     // A locked sidebar shows no workspaces-overview surface at all.
+    // 【訳】ロック中のサイドバーには、ワークスペース概要の画面要素を一切出さない。
     renderSidebar({
       onOpenWorkspacesOverview,
       footer: { items: ['settings', 'workspacesOverview', 'collapse'] },
@@ -7772,6 +8154,7 @@ describe('WebShellSidebar manage workspaces entry', () => {
     ).toBeNull();
   });
 
+  // 【補足】ハンドラ未配線またはロック時は入口を隠すこと。
   it('hides the entry when unwired or when the sidebar is locked to one workspace', async () => {
     renderSidebar({});
     await act(async () => {
@@ -7793,7 +8176,10 @@ describe('WebShellSidebar manage workspaces entry', () => {
   });
 });
 
+// 【補足】standalone（ワークスペースに属さない「No workspace」チャット）セッションの表示と操作を検証する。
+// listStandaloneSessionsPage / archiveStandaloneSessions など、ワークスペースとは別の API を使う。
 describe('WebShellSidebar standalone grouping', () => {
+  // 【補足】デーモンが standalone を公開していなければ関連 UI を出さないこと。
   it('hides standalone UI when the daemon does not advertise it', () => {
     const unsupportedCapabilities = {
       ...capabilities,
@@ -7814,6 +8200,7 @@ describe('WebShellSidebar standalone grouping', () => {
     expect(listStandaloneSessionsPage).not.toHaveBeenCalled();
   });
 
+  // 【補足】ワークスペースの表示オプション（絞り込み）で standalone セッションもフィルタされること。
   it('filters standalone sessions with the workspace display options', async () => {
     const standaloneCapabilities = {
       ...capabilities,
@@ -7854,6 +8241,7 @@ describe('WebShellSidebar standalone grouping', () => {
     );
   });
 
+  // 【補足】グループ見出しから standalone の下書きを 1 つだけ開始し、一覧の再取得はしないこと。
   it('starts one standalone draft without refreshing the list from the group header', async () => {
     const standaloneCapabilities = {
       ...capabilities,
@@ -7894,6 +8282,7 @@ describe('WebShellSidebar standalone grouping', () => {
     expect(listStandaloneSessionsPage).toHaveBeenCalledTimes(readsBeforeDraft);
   });
 
+  // 【補足】Projects を折りたたんでもプロジェクト一覧はマウントされたまま（状態を保持）であること。
   it('keeps project lists mounted while Projects is collapsed', async () => {
     window.localStorage.setItem(
       'qwen.web-shell.sidebar.workspace-expanded:recent-sessions',
@@ -7925,6 +8314,7 @@ describe('WebShellSidebar standalone grouping', () => {
     expect(listStandaloneSessionsPage).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】Recent sessions の展開状態に関わらず、復元された standalone の所属情報を再取得すること。
   it.each([false, true])(
     'refreshes recovered standalone membership with Recent sessions expanded=%s',
     async (recentExpanded) => {
@@ -7994,6 +8384,7 @@ describe('WebShellSidebar standalone grouping', () => {
     },
   );
 
+  // 【補足】アーカイブと復元の後に、standalone の両グループ（アクティブ/アーカイブ）を再取得すること。
   it('refreshes both standalone groups after archive and restore', async () => {
     window.localStorage.setItem(
       'qwen.web-shell.sidebar.workspace-expanded:recent-sessions',
@@ -8104,6 +8495,7 @@ describe('WebShellSidebar standalone grouping', () => {
     });
   });
 
+  // 【補足】standalone チャットも共通のセッション行コンポーネントで描画すること。
   it('renders standalone chats with the shared session row', async () => {
     const standaloneCapabilities = {
       ...capabilities,
@@ -8150,6 +8542,7 @@ describe('WebShellSidebar standalone grouping', () => {
     expect(details?.textContent).not.toContain('/private/standalone');
   });
 
+  // 【補足】現在接続中の no-workspace 行では Delete を無効化したままにすること。
   it('keeps delete disabled on the current no-workspace row', async () => {
     const standaloneCapabilities = {
       ...capabilities,
@@ -8192,17 +8585,22 @@ describe('WebShellSidebar standalone grouping', () => {
     // The attached no-workspace session answers `session_busy`, so the row must
     // not offer a delete that can never succeed (#12619, option A): it stays
     // disabled, like on main, and says what unblocks it.
+    // 【訳】接続中の no-workspace セッションは `session_busy` を返すので、行は決して成功しない削除を
+    // 提示してはならない（#12619、案 A）。main と同様に無効化したまま、何をすれば解除されるかを示す。
     const current = inlineSessionAction('Current standalone chat', 'Delete')!;
     expect(current.disabled).toBe(true);
     expect(current.title).toContain('Open another chat first');
 
     // The guard is about the attachment, not about standalone sessions: a
     // no-workspace row this tab is not attached to stays deletable.
+    // 【訳】このガードは「接続中かどうか」に関するもので、standalone セッション一般の話ではない。
+    // このタブが接続していない no-workspace 行は削除可能なままである。
     const other = inlineSessionAction('Other standalone chat', 'Delete');
     expect(other).toBeDefined();
     expect(other!.disabled).toBe(false);
   });
 
+  // 【補足】「No workspace」を Projects の隣に置き、ワークスペースにロックされているときは隠すこと。
   it('puts No workspace beside Projects and hides it for a locked workspace', async () => {
     listStandaloneSessionsPage.mockResolvedValue({
       sessions: [
@@ -8259,6 +8657,7 @@ describe('WebShellSidebar standalone grouping', () => {
     expect(listStandaloneSessionsPage).not.toHaveBeenCalled();
   });
 
+  // 【補足】standalone のアーカイブを設定画面の共通アーカイブ一覧の中に読み込むこと。
   it('loads standalone archive inside the shared settings archive list', async () => {
     const standaloneCapabilities = {
       ...capabilities,
@@ -8297,6 +8696,7 @@ describe('WebShellSidebar standalone grouping', () => {
     expect(group!.closest('[class*="archivedList"]')).not.toBeNull();
   });
 
+  // 【補足】カテゴリを離れたら standalone アーカイブをアンマウントし、再訪時に再取得すること。
   it('unmounts standalone archives on category exit and refreshes on re-entry', async () => {
     const standaloneCapabilities = {
       ...capabilities,
@@ -8346,6 +8746,7 @@ describe('WebShellSidebar standalone grouping', () => {
     );
   });
 
+  // 【補足】設定画面のアーカイブ一覧は、サイドバーの検索条件とは無関係に表示すること。
   it('shows settings archives independently of the sidebar search', async () => {
     archived.sessions.push({
       sessionId: 'archive-search-independent',
@@ -8374,6 +8775,7 @@ describe('WebShellSidebar standalone grouping', () => {
     );
   });
 
+  // 【補足】アーカイブ行をワークスペースのラベルごとにグループ化すること。
   it('groups archived rows under their workspace labels', async () => {
     const groupedCapabilities = {
       ...capabilities,
@@ -8430,6 +8832,7 @@ describe('WebShellSidebar standalone grouping', () => {
     );
   });
 
+  // 【補足】デーモンが primary の cwd を省略しても、アーカイブ行を表示し続けること。
   it('keeps archived rows visible when the daemon omits its primary cwd', async () => {
     const capabilitiesWithoutWorkspace = {
       ...capabilities,
@@ -8454,6 +8857,7 @@ describe('WebShellSidebar standalone grouping', () => {
     expect(projectGroup?.textContent).toContain('Archive without cwd');
   });
 
+  // 【補足】standalone アーカイブの読み込み失敗を、共通の再試行ボタンから再実行できること。
   it('retries a failed standalone archive load from the shared retry', async () => {
     const standaloneCapabilities = {
       ...capabilities,
@@ -8489,6 +8893,7 @@ describe('WebShellSidebar standalone grouping', () => {
   });
 });
 
+// 【補足】ゴール（goal: セッションに設定された長期目標と、その実行状態）のマーカー表示を検証する。
 describe('WebShellSidebar goal markers', () => {
   const goalSession = (
     goal: NonNullable<DaemonSessionSummary['goal']>,
@@ -8500,6 +8905,7 @@ describe('WebShellSidebar goal markers', () => {
       root.querySelectorAll<HTMLElement>('[class*="sessionRow"]'),
     ).find((row) => row.textContent?.includes(label));
 
+  // 【補足】実行中マーカーを表示し、マーカーのクリックでそのセッションを開くこと。
   it('renders the running marker and opens the session on marker click', async () => {
     active.sessions.push(
       goalSession({
@@ -8531,6 +8937,7 @@ describe('WebShellSidebar goal markers', () => {
     expect(onLoadSession).toHaveBeenCalledWith('goal-session', '/tmp/project');
   });
 
+  // 【補足】PR バッジが無くゴールだけの行でも、操作ボタン用の幅を確保すること（レイアウトずれ防止）。
   it('reserves the actions width for a goal-only row without a PR badge', async () => {
     active.sessions.push(
       goalSession({
@@ -8550,6 +8957,8 @@ describe('WebShellSidebar goal markers', () => {
     const goalRow = rowFor('Goal session')!;
     // No PR badge is rendered, so the reservation must come from the goal
     // marker alone (reserveActionsWidth's `|| hasGoalMarker` arm).
+    // 【訳】PR バッジは描画されないので、幅の確保はゴールマーカーだけから来なければならない
+    // （reserveActionsWidth の `|| hasGoalMarker` 分岐）。
     expect(goalRow.querySelector('[class*="sessionPrBadge"]')).toBeNull();
     expect(
       goalRow.querySelector('[data-testid="session-goal-marker"]'),
@@ -8559,6 +8968,7 @@ describe('WebShellSidebar goal markers', () => {
     ).not.toBeNull();
 
     // A goal-less, PR-less row reserves nothing.
+    // 【訳】ゴールも PR も無い行は何も確保しない。
     expect(
       rowFor('Plain session')!.querySelector(
         '[class*="sessionMetaSlotReserved"]',
@@ -8566,6 +8976,7 @@ describe('WebShellSidebar goal markers', () => {
     ).toBeNull();
   });
 
+  // 【補足】一時停止中のゴールは注意（attention）色で表示すること。
   it('paints the attention tone for a paused goal', async () => {
     active.sessions.push(
       goalSession({
@@ -8585,6 +8996,7 @@ describe('WebShellSidebar goal markers', () => {
     );
   });
 
+  // 【補足】完了したゴールやゴールの無いセッションにはマーカーを出さないこと。
   it('renders no marker for a completed goal or a goal-less session', async () => {
     active.sessions.push(
       goalSession({
@@ -8615,6 +9027,10 @@ describe('WebShellSidebar goal markers', () => {
     // (a goal without a PR badge forces the reservation). This case adds the
     // completed-specific arm: dropping status !== 'complete' would reserve
     // the hover-actions slot on every completed row, shifting its icons left.
+    // 【訳】上のゴールのみのケースが、すでに `|| hasGoalMarker` 分岐を固定している（PR バッジ無しの
+    // ゴールで幅確保が強制される）。このケースは完了状態用の分岐を追加で固定する:
+    // `status !== 'complete'` の条件を落とすと、完了したすべての行でホバー操作用の枠が確保され、
+    // アイコンが左にずれてしまう。
     for (const name of ['Goal session', 'Plain session']) {
       expect(
         rowFor(name)!.querySelector('[class*="sessionMetaSlotReserved"]'),
@@ -8622,6 +9038,7 @@ describe('WebShellSidebar goal markers', () => {
     }
   });
 
+  // 【補足】アーカイブ行のマーカーはクリックできない純粋な表示であること。
   it('renders the archived-row marker as a pure indicator', async () => {
     archived.sessions.push({
       ...goalSession({
@@ -8645,12 +9062,15 @@ describe('WebShellSidebar goal markers', () => {
   });
 });
 
+// 【補足】行のステータスドット（1 つの表示枠）を複数の状態が取り合うときの優先順位を検証する。
+// 優先度: バックグラウンド作業 > 未読（unread） > 実行中（active work）。
 describe('WebShellSidebar status dot precedence', () => {
   const findRow = (name: string) =>
     Array.from(
       container.querySelectorAll<HTMLElement>('[class*="sessionRow"]'),
     ).find((r) => r.textContent?.includes(name));
 
+  // 【補足】バックグラウンド作業のドットが未読ドットより優先されること。
   it('lets the background dot own the slot over the unread dot', async () => {
     const session = {
       sessionId: 'bg-unread',
@@ -8669,6 +9089,8 @@ describe('WebShellSidebar status dot precedence', () => {
     await act(async () => Promise.resolve());
     // Control phase: prove the running→idle promotion actually marked the
     // row unread — with no background work the unread dot owns the slot.
+    // 【訳】対照フェーズ: running→idle への遷移で実際に行が未読になったことを示す。
+    // バックグラウンド作業が無ければ、未読ドットが枠を占める。
     active.sessions = [
       { ...session, hasActivePrompt: false, hasRunningBackgroundTasks: false },
     ];
@@ -8694,8 +9116,12 @@ describe('WebShellSidebar status dot precedence', () => {
     // render-before-effect transient; the unread-over-running leg is pinned
     // at hover level by the tooltip unread matrix, and the resume cleanup is
     // pinned directly below.
+    // 【訳】実行中ドットの !completedUnread ガードは、エフェクト前に描画される過渡状態への防御。
+    // 「未読が実行中に勝つ」側はツールチップの未読マトリクスでホバー単位で固定されており、
+    // 再開時のクリア処理はすぐ下のテストで直接固定している。
   });
 
+  // 【補足】未読ドットが実行中（active work）ドットより優先されること。
   it('lets the unread dot own the slot over the active-work dot', async () => {
     const unreadSession = {
       sessionId: 'unread-active',
@@ -8736,6 +9162,8 @@ describe('WebShellSidebar status dot precedence', () => {
     expect(controlRow).toBeDefined();
     // Control row proves activeWorkState='active' actually drives the
     // active-work dot in this render, so the null check below is non-vacuous.
+    // 【訳】対照行で activeWorkState='active' がこの描画で実際に実行中ドットを出すことを示し、
+    // 下の null チェックが空振り（vacuous）でないことを保証する。
     expect(
       controlRow!.querySelector('[data-web-shell-session-active-work]'),
     ).not.toBeNull();
@@ -8747,6 +9175,7 @@ describe('WebShellSidebar status dot precedence', () => {
     ).toBeNull();
   });
 
+  // 【補足】完了して未読になったセッションが再び実行を始めたら、未読ドットを消すこと。
   it('clears the unread dot when a completed session starts running again', async () => {
     const session = {
       sessionId: 'unread-resume',
@@ -8762,6 +9191,7 @@ describe('WebShellSidebar status dot precedence', () => {
       ),
     ).not.toBeNull();
     // Control phase: prove the running→idle promotion marked the row unread.
+    // 【訳】対照フェーズ: running→idle の遷移で行が未読になったことを示す。
     active.sessions = [{ ...session, hasActivePrompt: false }];
     renderSidebar();
     await act(async () => Promise.resolve());
@@ -8772,6 +9202,8 @@ describe('WebShellSidebar status dot precedence', () => {
     ).not.toBeNull();
     // Resume phase: once the session runs again, the tracker clears unread
     // and the running dot reclaims the slot.
+    // 【訳】再開フェーズ: セッションが再び動き出すと、トラッカーが未読をクリアし、
+    // 実行中ドットが枠を取り戻す。
     active.sessions = [{ ...session, hasActivePrompt: true }];
     renderSidebar();
     await act(async () => Promise.resolve());
@@ -8786,7 +9218,10 @@ describe('WebShellSidebar status dot precedence', () => {
   });
 });
 
+// 【補足】設定画面のアーカイブ一覧パネルの操作（ソート、並び順、ページング）を検証する。
 describe('WebShellSidebar archived panel controls', () => {
+  // 【補足】アーカイブ取得では organized ビューを指定しない、ワークスペース順に並ぶ、ソート設定をサイドバーとは
+  // 別に保存する、「Load more」でページ送りし失敗時は再試行できる、をまとめて確認する。
   it('omits organized view from archived queries, follows workspace order, persists sort independently, and paginates Load more', async () => {
     const projectSessions: DaemonSessionSummary[] = [
       {
@@ -8893,6 +9328,7 @@ describe('WebShellSidebar archived panel controls', () => {
     expect(sectionLabels).toEqual(['Archived: other', 'Archived: project']);
 
     // Archived sort starts at Updated even when sidebar sort is Last question.
+    // 【訳】サイドバーのソートが「Last question」でも、アーカイブのソートは「Updated」から始まる。
     const filterTrigger =
       archivedSessionsTarget.querySelector<HTMLButtonElement>(
         'button[aria-label="Filter and sort archived conversations"]',
@@ -8918,6 +9354,7 @@ describe('WebShellSidebar archived panel controls', () => {
     ).toBe('alphabetical');
 
     // Load more fails once, shows error alert, and succeeds on retry.
+    // 【訳】Load more は一度失敗してエラー表示を出し、再試行で成功する。
     const loadMoreBtn = Array.from(
       archivedSessionsTarget.querySelectorAll<HTMLButtonElement>('button'),
     ).find((button) => button.textContent?.trim() === 'Load more')!;

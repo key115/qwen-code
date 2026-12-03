@@ -243,6 +243,8 @@ public final class ManagedContextProtocol {
                 boot.leaseId(), boot.epoch(), URI.create(url));
     }
 
+    // 【補足】attestation（Worker が正しい文脈で起動したことの相互確認）の要求本文と、期待する応答本文を boot から作る。
+    // token は秘密情報なので必ず除外する。protocolVersion 3 は attestation 系 API の版番号。
     public static Map<String, Object> attestationRequest(Map<String, Object> boot) {
         Map<String, Object> body = new LinkedHashMap<>(boot);
         Set.of("type", "version", "token", "runtimeInstanceId",
@@ -258,6 +260,10 @@ public final class ManagedContextProtocol {
         return Map.copyOf(response);
     }
 
+    // 【補足】Session を Workspace コンテキストに「インストール」する依頼本文を作る（CONTEXT_PATH 宛て）。
+    // 要求スコープと ContextBinding のテナント/Workspace/世代/ストレージが一致することを先に確認し、
+    // 食い違う組み合わせ（別 Workspace の Session を紐付ける等）を送らないようにする。
+    // 数値はすべて 10 進文字列で送る（JS 側の 64 ビット整数精度問題を避けるため。ContextBinding.encode() と同じ方針）。
     public static Map<String, Object> installation(RuntimeProvisionRequest request,
             String operationId, String sessionId, ContextBinding binding) {
         require(request != null && request.isManagedContext() && binding != null);
@@ -283,6 +289,8 @@ public final class ManagedContextProtocol {
                 "binding", fields, "contextDigest", binding.getContextDigest());
     }
 
+    // 【補足】installation に対して Worker が返すべき受領確認（receipt）の期待値を作る。
+    // 実際の応答と verify() で比較し、一致しなければ 409 identity_conflict にする。
     public static Map<String, Object> receipt(RuntimeProvisionSeed seed,
             String operationId, String sessionId, ContextBinding binding) {
         return Map.of("protocolVersion", 3, "managedContext", PROTOCOL,
@@ -294,6 +302,9 @@ public final class ManagedContextProtocol {
                 "workspaceGeneration", Long.toString(binding.getWorkspaceGeneration()));
     }
 
+    // 【補足】Worker 応答のバイト列を厳密な UTF-8 としてデコードし（不正バイトは CharacterCodingException）、
+    // fastjson2 で Map に変換する。小数は BigDecimal で読み、浮動小数点の丸めで値が変わらないようにする。
+    // どんな失敗も 502 managed_runtime_attestation_invalid に統一する。
     public static Map<String, Object> parse(byte[] bytes) {
         try {
             String json = StandardCharsets.UTF_8.newDecoder()
@@ -307,6 +318,8 @@ public final class ManagedContextProtocol {
         }
     }
 
+    // 【補足】parseCanonical() 用の厳格な Jackson 設定: ネスト深さ 64 まで、文字列 32 MiB まで、
+    // 重複キー検出を有効化、JSON 本体の後ろに余計なトークンがあれば失敗。
     private static final ObjectMapper CANONICAL_JSON = new ObjectMapper(JsonFactory.builder()
             .streamReadConstraints(StreamReadConstraints.builder()
                     .maxNestingDepth(64).maxStringLength(32 * 1024 * 1024).build()).build())
@@ -318,6 +331,14 @@ public final class ManagedContextProtocol {
      * canonical safe integer, and duplicate keys or trailing content are
      * rejected. {@link #parse(byte[])} is intentionally lenient about number
      * representation; drain proofs are not.
+     *
+     * 日本語
+     * 外部 Runtime の drain proof（処理の排出完了を示す証明）用の厳格なリーダー。JSON の数値はすべて
+     * 正規形の安全な整数（先頭ゼロなし、2^53 未満、小数・指数表記なし）でなければならず、
+     * 重複キーや末尾の余分な内容も拒否する。{@link #parse(byte[])} は数値表現に意図的に寛容だが、drain proof はそうではない。
+     * 【補足】手順: 1) サイズ上限確認 → 2) 厳密 UTF-8 デコード → 3) トークンを先に走査して数値の形式を確認
+     * → 4) 改めて Map として読み込む。証明の内容は後で期待値と比較されるため、同じ値が複数の表記
+     * （1 と 1.0 など）を持たないよう正規形に限定している。
      */
     public static Map<String, Object> parseCanonical(byte[] bytes, int limit) {
         try {
@@ -341,6 +362,8 @@ public final class ManagedContextProtocol {
         }
     }
 
+    // 【補足】実際の応答が期待値と JSON として同値か比較する（数値型の違いなどは BrokerValues.sameJsonMap が吸収）。
+    // 不一致は 409 managed_runtime_identity_conflict（別の Runtime/Session と取り違えた可能性）。
     public static void verify(Map<String, Object> actual, Map<String, Object> expected) {
         if (!BrokerValues.sameJsonMap(actual, expected)) {
             throw new RuntimeBrokerException(409,
@@ -367,6 +390,8 @@ public final class ManagedContextProtocol {
         }
     }
 
+    // 【補足】mountRoot は絶対パスであること（"/..."、"C:\..." / "C:/..."、UNC パス "\\..." のいずれか）、
+    // UTF-8 で 4096 バイト以下、制御文字（C0 / DEL / C1）を含まないことを確認する。
     private static void mountRoot(String value) {
         wellFormed(value);
         require(value.matches("(?s)(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\).*"));
@@ -396,6 +421,8 @@ public final class ManagedContextProtocol {
         return integer(value) == expected;
     }
 
+    // 【補足】このクラス内の検証の共通出口。条件が偽なら詳細を出さない固定メッセージの例外を投げる
+    // （どの値が不正かを応答に含めないことで、トークン等の値がエラー経由で漏れるのを防ぐ【推測】）。
     private static void require(boolean condition) {
         if (!condition) {
             throw new IllegalArgumentException("Managed context record is invalid.");

@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: StandardFileSystemService（fileSystemService.ts、ローカルディスク用の
+// ファイル I/O 実装）とその補助関数の単体テスト。ReadFile / WriteFile / Edit などのツールは、
+// Config.getFileSystemService() 経由でこのサービスを使ってファイルを読み書きする。
+// 検証の柱:
+//   - withReadFile: ファイルを「パス」で渡すか「開いたディスクリプタ」で渡すかの判定と、ハンドルを必ず 1 回だけ閉じること
+//   - readTextFile: 実処理（readFileWithLineAndLimit）へ引数を正しく渡し、エンコーディング等のメタ情報を返すこと
+//   - writeTextFile: BOM・非 UTF-8 エンコーディング・改行コード（CRLF）を元ファイルに合わせて保って書くこと
+//   - Windows 固有: .bat/.cmd は CRLF、非 UTF-8 コードページでの .ps1 は UTF-8 BOM が必要
+// fs/promises・os・システムエンコーディング検出・アトミック書き込みはすべてモックし、実ファイルには触れない。
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { constants } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -20,6 +29,8 @@ import {
 import { encodeTextFileContent } from './sync-file-encoding.js';
 import { FileReadOpenError } from '../utils/file-read-source.js';
 
+// 【補足】os.platform() とシステムエンコーディング（Windows のコードページ等）を切り替えるためのモック。
+// vi.hoisted() は vi.mock() ファクトリー（ファイル先頭へ巻き上げられる）から参照するために必要。
 const mockPlatform = vi.hoisted(() => vi.fn().mockReturnValue('linux'));
 const mockGetSystemEncoding = vi.hoisted(() =>
   vi.fn().mockReturnValue('utf-8'),
@@ -36,6 +47,8 @@ vi.mock('../utils/systemEncoding.js', () => ({
   getSystemEncoding: mockGetSystemEncoding,
 }));
 
+// 【補足】アトミック書き込みは、モック化した fs.writeFile をそのまま呼ぶ単純な実装に差し替える。
+// これにより、テストは fs.writeFile に渡された最終的な内容（文字列か Buffer か）を検証できる。
 vi.mock('../utils/atomicFileWrite.js', () => ({
   atomicWriteFile: vi.fn(
     async (
@@ -53,6 +66,7 @@ vi.mock('../utils/atomicFileWrite.js', () => ({
   ),
 }));
 
+// 【補足】readFileWithLineAndLimit（実際の読み込み処理）だけをモックし、引数の受け渡しを検証する。
 vi.mock('../utils/fileUtils.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../utils/fileUtils.js')>();
   return {
@@ -78,6 +92,8 @@ describe('StandardFileSystemService', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】Awaited<ReturnType<typeof f>> は「関数 f の戻り値の Promise を剥がした型」を得る TypeScript の型演算。
+  // mockRead は readFileWithLineAndLimit が返す結果を指定内容で偽装するヘルパー。
   type ReadResult = Awaited<ReturnType<typeof readFileWithLineAndLimit>>;
   const mockRead = (content: string, over: Partial<ReadResult> = {}) =>
     vi.mocked(readFileWithLineAndLimit).mockResolvedValue({
@@ -101,7 +117,7 @@ describe('StandardFileSystemService', () => {
       ...(_meta ? { _meta } : {}),
     });
   }
-  // Writes `content` and expects `expected` to reach fs.writeFile as UTF-8 text.
+  // Writes `content` and expects `expected` to reach fs.writeFile as UTF-8 text. （`content` を書き込み、fs.writeFile に UTF-8 テキストとして `expected` が渡されたことを検証する）
   async function expectWrite(
     path: string,
     content: string,
@@ -111,18 +127,24 @@ describe('StandardFileSystemService', () => {
     await write(path, content, _meta);
     expect(fs.writeFile).toHaveBeenCalledWith(path, expected, 'utf-8');
   }
-  // Asserts the first fs.writeFile call wrote a Buffer to /test/file.txt.
+  // Asserts the first fs.writeFile call wrote a Buffer to /test/file.txt. （最初の fs.writeFile 呼び出しが /test/file.txt に Buffer を書いたことを検証する）
   function writtenBuffer(): Buffer {
     const [writtenPath, data] = vi.mocked(fs.writeFile).mock.calls[0];
     expect(writtenPath).toBe('/test/file.txt');
     expect(data).toBeInstanceOf(Buffer);
     return data as Buffer;
   }
+  // 【補足】実行環境の OS（と省略可能なシステムエンコーディング）を切り替えるヘルパー。
   const onHost = (platform: string, encoding?: string | null) => {
     mockPlatform.mockReturnValue(platform);
     if (encoding !== undefined) mockGetSystemEncoding.mockReturnValue(encoding);
   };
 
+  // 【補足】withReadFile の振り分けロジックの検証:
+  //   - Linux/macOS 以外の OS、または mediaDelivery が 'omni' のときは、ファイルを開かずパスで渡す
+  //   - 通常ファイルでない（FIFO・デバイス等）か、サイズ 0（procfs/sysfs の疑似ファイル）ならパスで渡す
+  //     （FIFO などは開くこと自体が副作用になり、疑似ファイルはサイズ 0 でも中身があるため）
+  //   - それ以外は O_RDONLY | O_NONBLOCK | O_NOCTTY で開いたディスクリプタを渡し、コールバック完了後に 1 回だけ閉じる
   describe('withReadFile', () => {
     const regularStats = (size: number) =>
       ({
@@ -178,6 +200,8 @@ describe('StandardFileSystemService', () => {
       },
     );
 
+    // 【補足】コールバックが実行中（pending を待っている間）はハンドルを閉じず、完了後にちょうど 1 回閉じること。
+    // 早く閉じるとコールバック内の読み込みが失敗し、閉じ忘れるとファイルディスクリプタがリークする。
     it('retains and closes once after the entire callback', async () => {
       const stats = regularStats(4);
       const close = vi.fn(async () => undefined);
@@ -219,6 +243,8 @@ describe('StandardFileSystemService', () => {
       );
     });
 
+    // 【補足】stat ではサイズ 4 だったが、開いた後の fstat でサイズ 0 だった（その間に差し替えられた）場合は、
+    // ディスクリプタを閉じてパスで渡すこと。
     it('returns to the pathname source when the opened inode has no extent', async () => {
       vi.mocked(fs.stat).mockResolvedValue(regularStats(4));
       const close = vi.fn(async () => undefined);
@@ -241,6 +267,8 @@ describe('StandardFileSystemService', () => {
       expect(close).toHaveBeenCalledTimes(1);
     });
 
+    // 【補足】fstat・コールバック・close のどこで失敗しても、ハンドルはちょうど 1 回閉じられ、エラーが伝わること。
+    // fstat の失敗は「開けなかった」ことを表す FileReadOpenError に包まれる。
     it.each(['stat', 'callback', 'close'])(
       'reports %s failure after closing exactly once',
       async (stage) => {
@@ -276,6 +304,8 @@ describe('StandardFileSystemService', () => {
     );
   });
 
+  // 【補足】readTextFile は readFileWithLineAndLimit に引数（行・件数・バイト上限・キャッシュ済み stats）を
+  // そのまま渡し、結果のエンコーディングや BOM 等を _meta として返すこと。行指定が無いときは limit: Infinity。
   describe('readTextFile', () => {
     it('should read file content and return ReadTextFileResponse', async () => {
       mockRead('Hello, World!');
@@ -362,6 +392,13 @@ describe('StandardFileSystemService', () => {
     // behaviour is covered against real files in `read-text-range.test.ts`
     // and at the real boundary in `workspace-file-system.test.ts`; only the
     // argument validation below needs a unit test, and it needs no mock.
+    //
+    // 日本語
+    // ハンドルに紐付いた読み込みは、もう `readFileWithLineAndLimit` を経由しないので、それに渡された引数を検証しても
+    // 何もテストしたことにならない。その振る舞いは `read-text-range.test.ts` で実ファイルに対して、
+    // `workspace-file-system.test.ts` で実際の境界で検証されている。単体テストが必要なのは下の引数検証だけで、
+    // それにはモックが要らない。
+    // 【補足】handleRead / cursorRead は、既定値に一部だけ上書きして読み込み要求を作るヘルパー。
     const handleRead = (over: Partial<CoreReadTextFileHandleRequest>) =>
       fileSystem.readTextFileFromHandle({
         fileHandle: {} as import('node:fs/promises').FileHandle,
@@ -382,6 +419,7 @@ describe('StandardFileSystemService', () => {
         ...over,
       });
 
+    // 【補足】上限が無限大・0・負の値の読み込み要求は拒否すること。上限なしの読み込みは巨大ファイルでメモリを使い果たす危険がある。
     it.each([
       ['maxOutputBytes', { maxOutputBytes: Number.POSITIVE_INFINITY }],
       ['maxScanBytes', { maxScanBytes: Number.POSITIVE_INFINITY }],
@@ -443,6 +481,7 @@ describe('StandardFileSystemService', () => {
       },
     );
 
+    // 【補足】GBK（中国語の文字コード）のファイルは gb18030 として検出され、その情報が _meta で返ること。
     it('should return encoding info for GBK file', async () => {
       mockRead('你好世界', { encoding: 'gb18030' });
 
@@ -463,6 +502,8 @@ describe('StandardFileSystemService', () => {
     });
   });
 
+  // 【補足】writeTextFile の検証。読み込み時に検出した BOM・エンコーディング・改行コードを _meta として渡すと、
+  // それを保ったまま書き戻す（エージェントが編集しても元ファイルの形式を壊さない）。
   describe('writeTextFile', () => {
     it('encodeTextFileContent returns final bytes for UTF-8 and CRLF metadata', () => {
       const encoded = encodeTextFileContent('/test/file.txt', 'a\nb\n', {
@@ -486,7 +527,7 @@ describe('StandardFileSystemService', () => {
     it('should write file with BOM when bom option is true', async () => {
       await write('/test/file.txt', 'Hello, World!', { bom: true });
 
-      // fs.writeFile got a Buffer that starts with the BOM.
+      // fs.writeFile got a Buffer that starts with the BOM. （fs.writeFile には BOM で始まる Buffer が渡された）
       const buffer = writtenBuffer();
       expect(buffer[0]).toBe(0xef);
       expect(buffer[1]).toBe(0xbb);
@@ -500,18 +541,18 @@ describe('StandardFileSystemService', () => {
     });
 
     it('should not duplicate BOM when content already has BOM character', async () => {
-      // Content that includes the BOM character (as readTextFile would return)
+      // Content that includes the BOM character (as readTextFile would return) （BOM 文字を含む内容（readTextFile が返すのと同じ形））
       await write('/test/file.txt', '﻿' + 'Hello', { bom: true });
 
-      // fs.writeFile got a Buffer with exactly one BOM.
+      // fs.writeFile got a Buffer with exactly one BOM. （fs.writeFile にはちょうど 1 つの BOM を持つ Buffer が渡された）
       const buffer = writtenBuffer();
-      // First three bytes should be BOM
+      // First three bytes should be BOM （先頭 3 バイトは BOM のはず）
       expect(buffer[0]).toBe(0xef);
       expect(buffer[1]).toBe(0xbb);
       expect(buffer[2]).toBe(0xbf);
-      // Fourth byte should be 'H' (0x48), not another BOM
+      // Fourth byte should be 'H' (0x48), not another BOM （4 バイト目は 2 つ目の BOM ではなく H（0x48）のはず）
       expect(buffer[3]).toBe(0x48);
-      // Count BOM sequences in the buffer - should be only one
+      // Count BOM sequences in the buffer - should be only one （バッファ中の BOM の並びを数える ― 1 つだけのはず）
       let bomCount = 0;
       for (let i = 0; i <= buffer.length - 3; i++) {
         if (
@@ -527,7 +568,7 @@ describe('StandardFileSystemService', () => {
 
     it('should write file with non-UTF-8 encoding using iconv-lite', async () => {
       await write('/test/file.txt', '你好世界', { encoding: 'gbk' });
-      // fs.writeFile got an iconv-encoded Buffer.
+      // fs.writeFile got an iconv-encoded Buffer. （fs.writeFile には iconv でエンコードされた Buffer が渡された）
       writtenBuffer();
     });
 
@@ -545,6 +586,7 @@ describe('StandardFileSystemService', () => {
 
       // iconv-lite encodes as UTF-16LE; with bom:true the FF FE BOM is
       // prepended, so the first two bytes must be FF FE.
+      // iconv-lite は UTF-16LE でエンコードする。bom:true なので FF FE の BOM が先頭に付き、最初の 2 バイトは FF FE のはず。
       const buf = writtenBuffer();
       expect(buf[0]).toBe(0xff);
       expect(buf[1]).toBe(0xfe);
@@ -558,10 +600,13 @@ describe('StandardFileSystemService', () => {
 
       // No BOM prepended: the raw iconv-encoded buffer is written directly,
       // so the first two bytes should NOT be FF FE (the UTF-16LE BOM).
+      // BOM は付けない: iconv でエンコードした生のバッファをそのまま書くので、最初の 2 バイトは FF FE（UTF-16LE の BOM）ではないはず。
       const buf = writtenBuffer();
       expect(!(buf[0] === 0xff && buf[1] === 0xfe)).toBe(true);
     });
 
+    // 【補足】Windows のバッチファイル（.bat/.cmd）は LF 改行だと cmd.exe が誤動作することがあるため、
+    // Windows 上では CRLF に変換して書く。既存の CRLF は二重変換しない。他の拡張子や他の OS では変換しない。
     it('should convert LF to CRLF when writing .bat files on Windows', async () => {
       onHost('win32');
       await expectWrite(
@@ -622,6 +667,9 @@ describe('StandardFileSystemService', () => {
     });
   });
 
+  // 【補足】Windows のコードページが UTF-8 でない環境では、PowerShell（.ps1）が BOM なしの UTF-8 を
+  // システムの文字コードとして誤解釈するため、UTF-8 BOM を付ける必要がある。その判定関数の検証。
+  // OS とエンコーディングの判定結果はキャッシュされる（resetUtf8BomCache でテストごとにリセット）。
   describe('needsUtf8Bom', () => {
     beforeEach(() => {
       resetUtf8BomCache();
@@ -660,7 +708,7 @@ describe('StandardFileSystemService', () => {
       needsUtf8Bom('/test/script.ps1');
       needsUtf8Bom('/test/other.ps1');
 
-      // getSystemEncoding should only be called once due to caching
+      // getSystemEncoding should only be called once due to caching （キャッシュのため getSystemEncoding は 1 回だけ呼ばれるはず）
       expect(mockGetSystemEncoding).toHaveBeenCalledTimes(1);
     });
 
@@ -670,6 +718,7 @@ describe('StandardFileSystemService', () => {
     });
   });
 
+  // 【補足】改行コードの検出: CRLF が 1 つでもあれば crlf、無ければ lf（空文字や改行なしも lf）。
   describe('detectLineEnding', () => {
     it.each([
       ['should detect CRLF line endings', 'line1\r\nline2\r\n', 'crlf'],
@@ -713,6 +762,7 @@ describe('StandardFileSystemService', () => {
     });
   });
 
+  // 【補足】_meta.lineEnding に 'crlf' を指定すれば、OS や拡張子に関係なく CRLF で書くこと（元ファイルの改行コードの保持）。
   describe('writeTextFile with lineEnding preservation', () => {
     it('should convert LF to CRLF when lineEnding is crlf', async () => {
       await expectWrite(

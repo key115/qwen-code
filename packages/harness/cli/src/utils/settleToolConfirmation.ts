@@ -9,6 +9,15 @@ import {
   ToolConfirmationOutcome,
   type ToolConfirmationPayload,
 } from '@qwen-code/core';
+// 【補足】このファイルの役割: ツール実行の承認ダイアログでユーザーが選んだ結果（ToolConfirmationOutcome）を、
+// 承認待ちプロンプトオブジェクト（approve/reject/abort を持つ）への操作に変換して確定（settle）させる。
+// 主な呼び出し元: ui/session/localTuiSessionAdapter.ts（TUI の承認ダイアログの応答処理）。
+// LLM がシェル実行やファイル書き込みなどのツールを呼ぶと、権限設定によってはユーザー承認が必要になり、
+// その応答がここを通ってエージェント側に伝わる。
+
+// 【補足】選択結果から承認の有効範囲（scope）を決める。
+// 'once' = 今回だけ、'session' = このセッション中は以後自動承認、'persist' = 設定に保存して恒久的に承認。
+// キャンセルなど承認でないものは undefined。
 function getToolConfirmationScope(
   outcome: ToolConfirmationOutcome,
 ): 'once' | 'session' | 'persist' | undefined {
@@ -27,6 +36,10 @@ function getToolConfirmationScope(
   }
 }
 
+// 【補足】承認プロンプトを確定させる本体。
+// - Cancel: 人による拒否なら reject（拒否理由のフィードバック付き）、プログラムによる取り消しなら abort。
+// - それ以外（承認系）: approve を呼ぶ。'once' は既定動作なので scope を付けず、
+//   ペイロードがあれば元の入力にマージした修正入力（input）として渡す。
 export function settleToolConfirmation(
   prompt: {
     toolName: string;
@@ -74,6 +87,8 @@ export function settleToolConfirmation(
   });
 }
 
+// 【補足】値が普通のオブジェクト（null・配列ではない）なら Record として返す型の絞り込みヘルパー。
+// unknown 型は Java の Object に近いが、使う前に型チェックが必須になる点が異なる。
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)

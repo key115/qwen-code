@@ -33,8 +33,28 @@ import { persistentState } from '../../utils/persistentState.js';
 import type { ConfirmationRequest } from '../types.js';
 import type { UseHistoryManagerReturn } from '../hooks/useHistoryManager.js';
 
+// 【補足】このファイルの役割: `/terminal-setup` コマンドと起動時の案内で使う「端末の自動設定」機能。
+// 端末によっては Shift+Enter（入力欄での改行）や修飾キー付きのキーを CLI が区別して受け取れないため、
+// ユーザーの端末アプリの設定ファイルへキー割り当てを追記して使えるようにする。
+// 主な流れ:
+// 1. detectTerminal(): 環境変数・端末の応答・親プロセス名から端末の種類を推定する
+// 2. assessTerminalSetup(): 端末ごとに「設定済みか／自動設定できるか」を評価する（設定ファイルは読むだけ）
+// 3. terminalSetup(): 実際に設定を書き込む（必ず事前にバックアップを取る）
+//    - VS Code 系（VS Code/Cursor/Windsurf/Antigravity）: keybindings.json に sendSequence を追加
+//    - Alacritty: alacritty.toml に [[keyboard.bindings]] を追記
+//    - Zed: keymap.json の Terminal コンテキストに shift-enter を追加
+//    - macOS ターミナル.app: plist の「Option キーをメタキーとして使用」とベル音を変更
+// 4. useTerminalSetupPrompt(): 初回起動時に一度だけ確認ダイアログを出す React フック
+// 呼び出し元: ui/AppContainer.tsx（useTerminalSetupPrompt）、ui/commands/terminalSetupCommand.ts。
+// ユーザーのホーム配下の設定ファイルを書き換えるため、既存の別割り当てがあれば上書きせず
+// 'unknown'（自動設定しない）として扱う、という保守的な設計になっている。
+
+// 【補足】UseHistoryManagerReturn['addItem'] はインデックスアクセス型で、
+// その型の addItem プロパティの型（関数シグネチャ）だけを取り出している。
 type AddItemFn = UseHistoryManagerReturn['addItem'];
 
+// 【補足】VS Code 系端末で Shift+Enter に割り当てる送信文字列。「\」+ CR + LF で、
+// 入力欄の「行末のバックスラッシュ + Enter で改行」機能を利用して改行を入れる仕組み。
 export const VSCODE_SHIFT_ENTER_SEQUENCE = '\\\r\n';
 /**
  * CSI u encoding of Ctrl+Enter. VS Code's terminal cannot report the modifier
@@ -46,10 +66,17 @@ export const VSCODE_SHIFT_ENTER_SEQUENCE = '\\\r\n';
 // アイドル時は改行、モデルの応答中は即時送信になる。
 export const VSCODE_CTRL_ENTER_SEQUENCE = '\u001b[13;5u';
 
+// 【補足】ESC + CR。端末上では Alt(Option)+Enter と同じバイト列で、CLI はこれを改行入力として扱う。
+// Alacritty と Zed の Shift+Enter にはこの値を送らせる。
+// execAsync / execFileAsync は Node.js のコールバック式 API を promisify で Promise 化したもの。
 const ALTERNATE_ENTER_SEQUENCE = '\u001b\r';
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
 
+// 【補足】端末の分類:
+// - ConfigurableTerminal: 設定ファイルを書き換えて対応させる端末
+// - NativeTerminal: 修飾付き Enter を元から区別できる（kitty キーボードプロトコル等）ため設定不要な端末
+// TypeScript の文字列リテラルのユニオン型で、Java の enum に近い使い方をしている。
 type ConfigurableTerminal =
   | 'vscode'
   | 'cursor'
@@ -71,6 +98,8 @@ export type DetectedTerminal =
   | NativeTerminal
   | 'apple-terminal';
 
+// 【補足】どの設定手順を取るかの分類。'remote' は tmux/screen/SSH 越しでローカル端末の
+// 設定ファイルに触れられない状態、'unknown' は自動設定できない端末。
 export type TerminalSetupRoute =
   | 'remote'
   | 'apple-terminal'
@@ -85,6 +114,8 @@ export type TerminalConfigurationStatus =
   | 'not_configured'
   | 'unknown';
 
+// 【補足】assessTerminalSetup() の評価結果。canConfigure は自動設定が可能か、
+// configurationStatus は設定済み／未設定／判定不能、message・detail はユーザー向けの説明。
 export interface TerminalSetupAssessment {
   route: TerminalSetupRoute;
   terminal: DetectedTerminal | null;
@@ -110,6 +141,8 @@ interface TerminalData {
   appName: string;
 }
 
+// 【補足】VS Code 系エディタの表示名と、設定ディレクトリ名に使うアプリ名の対応表。
+// Exclude<A, B> は A のユニオンから B を除いた型（ここでは alacritty と zed を除外）。
 const VSCODE_TERMINAL_DATA: Record<
   Exclude<ConfigurableTerminal, 'alacritty' | 'zed'>,
   TerminalData
@@ -163,6 +196,12 @@ interface ZedInspection {
   detail?: string;
 }
 
+// 【補足】VS Code 系の keybindings.json に追加するキー割り当て。端末にフォーカスがあるとき
+// （when: 'terminalFocus'）に、指定キーで決まった文字列を端末へ送る（sendSequence）。
+// - shift+enter / ctrl+enter: 改行・即時送信用
+// - cmd+z / alt+z / shift+cmd+z / shift+alt+z: CSI u 形式（ESC [ 122 ; 修飾 u。122 は 'z'）で
+//   Undo/Redo を CLI の入力欄に届ける。修飾値 9=Cmd, 3=Alt, 10=Shift+Cmd, 4=Shift+Alt。
+// 配列の先頭（shift+enter）は inspectVSCodeStyle() で「設定済み判定」に使われるので順序に意味がある。
 const VSCODE_TARGET_BINDINGS: readonly Keybinding[] = [
   {
     key: 'shift+enter',
@@ -220,6 +259,8 @@ const VSCODE_SUPERSEDED_BINDINGS: readonly Keybinding[] = [
   },
 ];
 
+// 【補足】以下は型ガード（戻り値 `value is X`）。true を返した後の呼び出し側では、
+// value が X 型として扱える（Java の instanceof チェック後のキャストを関数化したもの）。
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -243,12 +284,16 @@ function getProcessErrorText(error: unknown): string {
     .join('\n');
 }
 
+// 【補足】PlistBuddy の Print で項目が存在しないときのエラーかを判定する。
+// その場合は「未設定（false）」として扱い、それ以外のエラーは呼び出し元へ再送出する。
 function isMissingPlistEntryError(error: unknown): boolean {
   return /(?:entry.*does not exist|does not exist.*entry)/i.test(
     getProcessErrorText(error),
   );
 }
 
+// 【補足】このコマンドが追加したものと同一の割り当てか（key・command・送信文字列が一致するか）。
+// when は比較しない。
 function isOurBinding(value: unknown, target: Keybinding): boolean {
   if (!isKeybinding(value)) return false;
   return (
@@ -258,6 +303,9 @@ function isOurBinding(value: unknown, target: Keybinding): boolean {
   );
 }
 
+// 【補足】JSONC（コメントと末尾カンマを許す JSON。VS Code や Zed の設定ファイル形式）を
+// 配列として解析する。戻り値は { ok: true; value } | { ok: false; error } の判別共用体で、
+// 例外を投げずに成否を返す（Java の Result/Either 型に近いパターン）。
 function parseJsoncArray(
   content: string,
 ): { ok: true; value: unknown[] } | { ok: false; error: string } {
@@ -275,6 +323,8 @@ function parseJsoncArray(
   return { ok: true, value };
 }
 
+// 【補足】既存ファイルのインデント（タブかスペースか、幅）と改行コード（CRLF/LF）を推定する。
+// 追記時に元の書式を崩さないよう、jsonc-parser の modify() にこの設定を渡す。
 function getFormattingOptions(content: string): FormattingOptions {
   const usesTabs = /\n\t+\S/.test(content);
   const indentMatch = content.match(/\n( +)\S/);
@@ -285,6 +335,10 @@ function getFormattingOptions(content: string): FormattingOptions {
   };
 }
 
+// 【補足】JSONC 配列の末尾（startIndex 以降）に値を 1 つずつ追加する。jsonc-parser の
+// modify() は編集内容（差分）を返すだけなので、applyEdits() で文字列に適用する。
+// 文字列として部分編集するため、ユーザーが書いたコメントや書式が保たれる
+// （JSON.parse → stringify で書き戻すとコメントが消えてしまう）。
 function appendJsoncArrayValues(
   content: string,
   startIndex: number,
@@ -301,12 +355,17 @@ function appendJsoncArrayValues(
   return next;
 }
 
+// 【補足】書き換え前に「元ファイル名.ランダム8桁16進.bak」へコピーし、そのパスを返す。
+// 失敗時の案内メッセージに表示して、ユーザーが手動で復元できるようにする。
 async function backupFile(filePath: string): Promise<string> {
   const backupPath = `${filePath}.${randomBytes(4).toString('hex')}.bak`;
   await fs.copyFile(filePath, backupPath);
   return backupPath;
 }
 
+// 【補足】VS Code 系のユーザー設定ディレクトリを OS ごとに返す。
+// macOS: ~/Library/Application Support/<App>/User、Windows: %APPDATA%\<App>\User、
+// Linux: ~/.config/<App>/User。Windows で APPDATA が無ければ null（判定不能）。
 function getVSCodeStyleConfigDir(appName: string): string | null {
   if (os.platform() === 'darwin') {
     return path.join(
@@ -335,6 +394,10 @@ function getVSCodeTerminalData(
     : null;
 }
 
+// 【補足】環境変数だけで端末を推定する（同期・高速）。判定順に意味があり、
+// 例えば Cursor は VS Code の派生で TERM_PROGRAM=vscode を設定するため、
+// Cursor・Windsurf・Antigravity の判定を vscode より先に行っている
+// （VSCODE_GIT_ASKPASS_MAIN にアプリのパスが含まれることを利用）。
 export function getTerminalProgram(): DetectedTerminal | null {
   const termProgram = process.env['TERM_PROGRAM']?.toLowerCase();
   const term = process.env['TERM']?.toLowerCase();
@@ -369,6 +432,8 @@ export function getTerminalProgram(): DetectedTerminal | null {
   return null;
 }
 
+// 【補足】判定結果ではなく Promise 自体をキャッシュしている。同時に複数回呼ばれても
+// 判定処理（子プロセス起動を含む）は 1 回だけ走り、全員が同じ結果を待つ。
 let detectTerminalPromise: Promise<DetectedTerminal | null> | null = null;
 
 async function detectTerminal(): Promise<DetectedTerminal | null> {
@@ -380,6 +445,10 @@ export function resetDetectTerminalCacheForTesting(): void {
   detectTerminalPromise = null;
 }
 
+// 【補足】判定の順序:
+// 1. 環境変数（getTerminalProgram）
+// 2. 端末への問い合わせ応答から得た端末名（terminalCapabilityManager）
+// 3. Windows 以外では `ps` で親プロセス名を調べる（環境変数が引き継がれない場合の最終手段）
 async function detectTerminalImpl(): Promise<DetectedTerminal | null> {
   const envTerminal = getTerminalProgram();
   if (envTerminal) return envTerminal;
@@ -407,6 +476,11 @@ async function detectTerminalImpl(): Promise<DetectedTerminal | null> {
   return null;
 }
 
+// 【補足】VS Code 系の keybindings.json を読み、Shift+Enter の設定状況を判定する（書き込みはしない）。
+// - ファイルが無い → not_configured（content は '[]\n' として後で新規作成できるようにする）
+// - 読めない／JSONC として壊れている → unknown（勝手に直さない）
+// - Shift+Enter に別の割り当てがある → unknown（ユーザー設定を尊重して上書きしない）
+// - 我々の割り当てがある → configured、無ければ not_configured
 async function inspectVSCodeStyle(
   terminalName: string,
   appName: string,
@@ -485,6 +559,8 @@ async function inspectVSCodeStyle(
   };
 }
 
+// 【補足】Alacritty の設定ファイル候補を優先順に返す（XDG_CONFIG_HOME → ~/.config、
+// Windows では %APPDATA% も）。inspectAlacritty() は最初に見つかったものを使う。
 function getAlacrittyConfigPaths(): string[] {
   const paths: string[] = [];
   const xdgConfigHome = process.env['XDG_CONFIG_HOME'];
@@ -504,6 +580,9 @@ function getAlacrittyConfigPaths(): string[] {
   return paths;
 }
 
+// 【補足】TOML パーサーは使わず、正規表現で [[keyboard.bindings]] ブロックを 1 つずつ切り出し、
+// key = "Return" かつ mods に Shift を含むものを探す。chars が ESC+CR なら設定済み、
+// 別の値なら既存の割り当てがあるため unknown（上書きしない）。
 function inspectAlacrittyBinding(content: string): {
   status: TerminalConfigurationStatus;
   detail?: string;
@@ -565,6 +644,8 @@ async function inspectAlacritty(): Promise<AlacrittyInspection> {
   };
 }
 
+// 【補足】Zed のキーマップは「{ context, bindings } の配列」。context が 'Terminal' の要素の
+// bindings に 'shift-enter': ['terminal::SendText', ESC+CR] があれば設定済みとみなす。
 function getZedConfigPath(): string {
   return path.join(homedir(), '.config', 'zed', 'keymap.json');
 }
@@ -622,6 +703,8 @@ async function inspectZed(): Promise<ZedInspection> {
     };
   }
 
+  // 【補足】最初に見つかった Terminal コンテキストの位置を記録しておき（`??=` は null/undefined の
+  // ときだけ代入する演算子）、設定時にはそこへ shift-enter を追加する。無ければ新しい要素を末尾に足す。
   let terminalContextIndex: number | null = null;
   for (let index = 0; index < parsed.value.length; index++) {
     const item = parsed.value[index];
@@ -667,6 +750,8 @@ async function inspectZed(): Promise<ZedInspection> {
   };
 }
 
+// 【補足】外部コマンドを実行する。exec と違いシェルを介さない execFile を使うので、
+// プロファイル名などに特殊文字が含まれてもシェルインジェクションにならない。
 async function runCommand(command: string, args: readonly string[]) {
   return execFileAsync(command, [...args], { encoding: 'utf8' });
 }
@@ -680,6 +765,8 @@ function getAppleTerminalPlistPath(): string {
   );
 }
 
+// 【補足】ターミナル.app の「デフォルト」と「起動時」のプロファイル名を `defaults read` で取得し、
+// 重複を除いて返す（同じプロファイルなら 1 件）。両方に設定を適用するため。
 async function getAppleTerminalProfiles(): Promise<string[]> {
   const [defaultProfile, startupProfile] = await Promise.all([
     runCommand('defaults', [
@@ -700,6 +787,8 @@ async function getAppleTerminalProfiles(): Promise<string[]> {
   return [...new Set(profiles)];
 }
 
+// 【補足】PlistBuddy のキーパス（:'Window Settings':'<プロファイル名>':項目）を組み立てる。
+// プロファイル名に ' が含まれてもパスが壊れないようエスケープする。
 function escapePlistBuddySegment(segment: string): string {
   return segment.replaceAll("'", "\\'");
 }
@@ -762,6 +851,12 @@ async function isAppleProfileAudibleBellDisabled(
   }
 }
 
+// 【補足】ターミナル.app の設定状況を評価する。確認する項目は 2 つ:
+// 1. 「Option キーをメタキーとして使用」: macOS 26 以前（メジャー版 < 27）のみ必要。
+//    有効にすると Option+Enter が ESC+CR を送り、改行入力として使える。
+//    【推測】27 以降は OS 側で Shift+Return を区別できるため不要と判断している。
+// 2. ベル音（Bell）の無効化: スクリーンリーダー利用時は音を手がかりにするため変更しない。
+// 対象プロファイルすべてで条件を満たせば configured。Promise.all で並行に問い合わせる。
 async function inspectAppleTerminal(
   options: TerminalSetupOptions,
 ): Promise<TerminalSetupAssessment> {
@@ -819,6 +914,13 @@ function nativeAssessment(
   };
 }
 
+// 【補足】端末設定の評価の入口。分岐の順序:
+// 1. tmux / screen / SSH 内 → 'remote'（ローカル端末の設定ファイルに触れないため対象外）
+// 2. macOS ターミナル.app → plist を調べる
+// 3. 端末が修飾付き Enter を既に区別できる、または対応済み端末として既知 → 'native'（設定不要）
+// 4. VS Code 系 / Alacritty / Zed → 各設定ファイルを調べる
+// 5. それ以外 → 'unknown'（Ctrl+J かバックスラッシュ + Enter で改行するよう案内）
+// 呼び出し元: terminalSetup()、shouldPromptForTerminalSetup()、useTerminalSetupPrompt()。
 export async function assessTerminalSetup(
   options: TerminalSetupOptions = {},
 ): Promise<TerminalSetupAssessment> {
@@ -921,6 +1023,9 @@ export async function assessTerminalSetup(
   };
 }
 
+// 【補足】評価結果を永続状態（persistentState。ユーザーごとの小さな状態ファイル）へ反映する。
+// 保存したフラグ（optionAsMetaKeyInstalled / shiftEnterKeyBindingInstalled）は、
+// キー入力処理側で Shift+Enter 等の案内表示を切り替えるのに使われる【推測】。判定不能なら何もしない。
 function syncInstalledState(assessment: TerminalSetupAssessment): void {
   if (assessment.configurationStatus === 'unknown') return;
   const configured = assessment.configurationStatus === 'configured';
@@ -948,6 +1053,11 @@ async function configureVSCodeStyle(
     };
   }
 
+  // 【補足】目標の割り当てを 1 つずつ分類する:
+  // - 既に同じものがある → 何もしない
+  // - 旧版が入れた割り当て（SUPERSEDED）がある → その位置で置き換え（replacements）
+  // - 同じキーに別の割り当てがある → ユーザー設定を尊重して見送り（skipped）
+  // - どれでもない → 末尾に追加（additions）
   const skipped: string[] = [];
   const additions: Keybinding[] = [];
   const replacements: Array<{ index: number; binding: Keybinding }> = [];
@@ -1035,6 +1145,8 @@ async function configureVSCodeStyle(
   }
 }
 
+// 【補足】macOS は設定値を cfprefsd プロセスがキャッシュしているため、plist を直接書き換えた後に
+// cfprefsd を終了させてキャッシュを捨てさせる（自動で再起動する）。失敗してもデバッグログのみ。
 async function refreshApplePreferences(): Promise<void> {
   try {
     await runCommand('killall', ['cfprefsd']);
@@ -1054,6 +1166,8 @@ async function restoreApplePreferences(backupPath: string): Promise<boolean> {
   }
 }
 
+// 【補足】PlistBuddy の Add は項目が既にあると失敗するので、その場合は Set で上書きする
+// （「無ければ追加、あれば更新」の upsert）。
 async function setAppleTerminalBoolean(
   plistPath: string,
   key: string,
@@ -1074,6 +1188,13 @@ async function setAppleTerminalBoolean(
   }
 }
 
+// 【補足】ターミナル.app の設定を書き換える。手順:
+// 1. 変更が不要なら何もせず成功を返す
+// 2. `defaults export` で設定全体をバックアップし、ファイルが出来たことを確認する
+// 3. 各プロファイルに Option をメタキーに／ベル音オフを設定し、cfprefsd を再起動
+// 4. 途中で失敗したらバックアップから `defaults import` で復元を試み、
+//    復元も失敗したら手動で復元するためのコマンドを案内する
+// ターミナル.app の再起動が必要なため restartNotice を付けて返す。
 async function configureAppleTerminal(
   options: TerminalSetupOptions,
 ): Promise<TerminalSetupResult> {
@@ -1186,6 +1307,8 @@ async function configureAlacritty(): Promise<TerminalSetupResult> {
     };
   }
 
+  // 【補足】既存の内容の後に空行を 1 行挟んで TOML のブロックを追記する。
+  // TOML 文字列内の "\u001B\r" は Alacritty が ESC + CR として解釈する。
   let content = inspection.content;
   if (content && !content.endsWith('\n')) content += '\n';
   if (content) content += '\n';
@@ -1238,6 +1361,9 @@ async function configureZed(): Promise<TerminalSetupResult> {
     };
   }
 
+  // 【補足】既存の Terminal コンテキストがあれば、その bindings に shift-enter を追加する
+  // （JSON パス [index, 'bindings', 'shift-enter'] を指定して modify）。無ければ
+  // { context: 'Terminal', bindings: {...} } を配列末尾に追加する。
   const formattingOptions = getFormattingOptions(inspection.content);
   const nextContent =
     inspection.terminalContextIndex !== null
@@ -1279,6 +1405,12 @@ async function configureZed(): Promise<TerminalSetupResult> {
   }
 }
 
+// 【補足】`/terminal-setup` の本体（ui/commands/terminalSetupCommand.ts から呼ばれる）。
+// 1. 現状を評価し、永続状態を同期する
+// 2. 設定済み（VS Code 系とターミナル.app 以外）なら何もせず成功。VS Code 系は Undo/Redo 等の
+//    追加割り当てがあり得るため、ターミナル.app は評価が粗いため、設定済みでも設定処理を通す【推測】
+// 3. 判定不能なら理由を返す（remote / unknown は「失敗」ではなく案内なので success: true）
+// 4. 端末ごとの configure*() を実行し、成功したら設定済みとして永続状態を更新する
 export async function terminalSetup(
   options: TerminalSetupOptions = {},
 ): Promise<TerminalSetupResult> {
@@ -1349,6 +1481,9 @@ function getConsentMessage(
   return `${BRAND_CLI_NAME} can configure Shift+Enter in ${assessment.terminalName}. Configure it now?`;
 }
 
+// 【補足】確認ダイアログを表示し、ユーザーの回答を Promise<boolean> で返す。
+// コールバック式の UI（onConfirm/onCancel）を Promise に包み、await で回答を待てるようにしている。
+// setConfirmationRequest(null) でダイアログを閉じてから resolve する。
 function requestTerminalSetupConsent(
   prompt: string,
   setConfirmationRequest: (value: ConfirmationRequest | null) => void,
@@ -1369,6 +1504,7 @@ function requestTerminalSetupConsent(
   });
 }
 
+// 【補足】自動設定が可能で未設定のときだけ、画面に出すヒント文（/terminal-setup の案内）を返す。
 function getTerminalSetupTip(
   assessment: TerminalSetupAssessment | null,
 ): string | undefined {
@@ -1392,6 +1528,7 @@ export function formatTerminalSetupResultMessage(
     : result.message;
 }
 
+// 【補足】自動設定を勧めるべき状態（設定可能かつ未設定）かを返す。
 export async function shouldPromptForTerminalSetup(): Promise<boolean> {
   const assessment = await assessTerminalSetup();
   return (
@@ -1413,6 +1550,11 @@ export interface UseTerminalSetupPromptResult {
   terminalSetupTip?: string;
 }
 
+// 【補足】ui/AppContainer.tsx から使う React フック。マウント時に一度、端末設定を評価し、
+// 自動設定が可能で未設定かつ過去に一度も聞いていなければ確認ダイアログを出す。
+// 承認されたら terminalSetup() を実行し、結果を履歴に info/error として表示する。
+// 「一度聞いた」フラグ（terminalSetupPromptShown）は回答前に保存するので、断っても再度は聞かない。
+// 戻り値の assessment と terminalSetupTip はステータス表示などで使われる。
 export function useTerminalSetupPrompt({
   addConfirmUpdateExtensionRequest,
   addItem,
@@ -1422,6 +1564,9 @@ export function useTerminalSetupPrompt({
     useState<TerminalSetupAssessment | null>(null);
 
   useEffect(() => {
+    // 【補足】cancelled はアンマウント（または依存値の変化による再実行）後に、
+    // 非同期処理の続きで状態更新やダイアログ表示をしないためのフラグ。
+    // useEffect のコールバック自体は async にできないため、中で async の即時実行関数を呼んでいる。
     let cancelled = false;
 
     // eslint-disable-next-line @typescript-eslint/no-floating-promises

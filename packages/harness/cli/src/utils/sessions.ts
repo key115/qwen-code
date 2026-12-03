@@ -17,10 +17,18 @@ import {
 } from './sessionUtils.js';
 import { deleteSessionTranscript } from './sessionTranscriptDeletion.js';
 
+// 【補足】このファイルの役割: CLI オプション --list-sessions / --delete-session の実処理。
+// 現在のプロジェクトの保存済みセッション一覧を標準出力に表示し、指定セッションを削除する。
+// 呼び出し元: startup/options/listSessions.ts、startup/options/deleteSession.ts（動的 import で読み込まれる）。
+// セッションの検索・一覧は sessionUtils.ts の SessionSelector に任せている。
+
+// 【補足】タイトルが長すぎる場合に末尾を '...' にして maxLength 文字に収める。
+
 function truncateTitle(name: string, maxLength = 100): string {
   return name.length > maxLength ? name.slice(0, maxLength - 3) + '...' : name;
 }
 
+// 【補足】セッション一覧を「番号. タイトル (相対時刻, current) [ID]」の形式で表示する。
 export async function listSessions(config: Config): Promise<void> {
   const sessionSelector = new SessionSelector(config);
   const sessions = await sessionSelector.listSessions();
@@ -44,6 +52,8 @@ export async function listSessions(config: Config): Promise<void> {
   });
 }
 
+// 【補足】identifier（一覧の番号またはセッション ID）でセッションを探して削除する。
+// エラーは例外にせず標準エラー出力に表示して終わる（CLI コマンドとしての振る舞い）。
 export async function deleteSession(
   config: Config,
   identifier: string,

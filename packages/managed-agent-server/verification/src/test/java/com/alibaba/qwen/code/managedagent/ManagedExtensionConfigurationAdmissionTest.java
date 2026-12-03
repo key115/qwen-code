@@ -1,4 +1,12 @@
 package com.alibaba.qwen.code.managedagent;
+// 【補足】このファイルの役割: Session に対する拡張機能（extension）設定の「受付（admission）」規則を、
+// Spring Boot を起動した状態（H2 の MySQL 互換モード）で検証する結合寄りのテスト。
+// - 拡張設定の適用は config_install レコード（preparing → prepared → committed → active）として Session ジャーナルに記録される
+//   （段階の詳細は ManagedConfigInstallContractTest を参照）。
+// - ここでは「どのツールプロファイルの Session なら適用できるか」「子 Session 実行中や committed 状態のとき
+//   他の操作をどう止めるか」「復旧に必要なリソース参照（ma_resource_ref）が正しく保持されるか」を確認する。
+// - ExtensionRecordJournal（同ディレクトリのテスト用ヘルパー）で、Harness が書くのと同じ形式のジャーナルトランザクションをコミットする。
+// ManagedExtensionConfigurationMySqlIT がこのクラスを継承し、同じテストを MySQL で再実行する。
 
 import com.alibaba.qwen.code.managedagent.contracts.persistence.ManagedSessionStoreModels.CommitResource;
 import com.alibaba.qwen.code.managedagent.contracts.session.AgentStateStore;
@@ -35,6 +43,8 @@ import static org.assertj.core.api.Assertions.*;
         "qwen.managed-agent.harness.enabled=false"
 })
 class ManagedExtensionConfigurationAdmissionTest {
+    // 【補足】@Autowired で Spring コンテナから Bean を注入する（Java の DI。コンストラクタ注入ではなくフィールド注入）。
+    // @Qualifier は同じ型の Bean が複数あるときに名前で選ぶための指定。
     @Autowired private JdbcManagedSessionStore store;
     @Autowired private AgentStateStore sessions;
     @Qualifier("managedJdbcTemplate")
@@ -43,12 +53,17 @@ class ManagedExtensionConfigurationAdmissionTest {
     @Qualifier("managedAgentTransactionManager")
     @Autowired private PlatformTransactionManager transactionManager;
 
+    // 【補足】AgentStateStore は Spring の AOP プロキシ（トランザクション等）に包まれているため、
+    // AopTestUtils で中身の実オブジェクトを取り出し、workspaceFilesEnabled フラグをリフレクションで true にする。
+    // テストに必要な「ストア側の受付分岐」だけを有効化するための操作。
     @BeforeEach
     void enableOnlyTheStoreAdmissionBranch() {
         Object target = AopTestUtils.getUltimateTargetObject(sessions);
         com.alibaba.qwen.code.managedagent.VerificationFixtures.setAgentStoreField(target, "workspaceFilesEnabled", true);
     }
 
+    // 【補足】canApplyExtensions() が、ツールプロファイル FILES / READ / SHELL / SHELL_V3 の Session では true、
+    // FILES_V3 では false を返すことを確認する（作成時に許した Session が適用時に拒否される食い違いを防ぐ）。
     @Test
     void canApplyMatchesTheDefaultReadAndPublicShellProfilesButRejectsFilesV3() {
         String workspace = registerWorkspace();
@@ -69,6 +84,11 @@ class ManagedExtensionConfigurationAdmissionTest {
         assertThat(sessions.canApplyExtensions(sessions.findSessionById(id).orElseThrow())).isFalse();
     }
 
+    // 【補足】親 Session に実行中の子 Session（child_agent、状態 admitted）があるとき:
+    // 1. 親への変更を伴う拡張管理（mutation=true）と、設定の確定（requireConfigurationCommit）は session_context_busy で拒否。
+    //    読み取りのみ（mutation=false）は許可。子が古い設定のまま動いている最中に設定を差し替えないため。
+    // 2. 同じワークスペースの兄弟 Session（sibling）は影響を受けない（ブロックは Session 単位）。
+    // 3. 子を cancelled（未開始が証明された取消）にすると、親の変更操作も再び許可される。
     @Test
     void liveChildBlocksBothOperatorSelectionAndConfigurationCommitButNotASiblingSession() throws Exception {
         String workspace = registerWorkspace();
@@ -104,6 +124,8 @@ class ManagedExtensionConfigurationAdmissionTest {
         assertThatCode(() -> transaction(() -> sessions.requireExtensionManagement("tenant", "actor", parent, operation, true))).doesNotThrowAnyException();
     }
 
+    // 【補足】子実行（child_run）レコードを、ExtensionRecordJournal 経由で 1 トランザクションとしてコミットする補助メソッド。
+    // commit() で書き込み、committed() でコミット完了を記録する 2 段階になっている。
     private void commitChild(ExtensionRecordJournal journal, ObjectNode child, CommitResource input, String phase, long occurredAt) {
         var request = journal.request("commitDomainRecord", "live-child:" + phase, ExtensionRecordJournal.bytes(child), occurredAt,
                 event -> ((ObjectNode) event.path("payload")).put("operationId", "live-child"), records -> records,
@@ -112,6 +134,11 @@ class ManagedExtensionConfigurationAdmissionTest {
         journal.committed(request);
     }
 
+    // 【補足】committed 段階の記録には「設定のバインド（config.bound イベント）」を同じトランザクションで含める必要がある:
+    // 1. preparing → prepared までは普通にコミットできる。
+    // 2. committed をバインド無しでコミット → 拒否、リビジョン不一致（99）のバインド付き → 拒否。どちらも MCP 設定は prepared のまま。
+    // 3. 正しいバインド付きなら成功し、その Session はブロック状態（blocked=true）になる。兄弟 Session はブロックされない。
+    // 4. ブロック中の Session に新たな拡張管理を行うと session_config_recovery_required で拒否される。
     @Test
     void committedPhaseRequiresAtomicMatchingConfigBindingAndItsBarrierStaysSessionScoped() throws Exception {
         String workspace = registerWorkspace();
@@ -136,6 +163,10 @@ class ManagedExtensionConfigurationAdmissionTest {
                 .isInstanceOfSatisfying(ManagedAgentException.class, error -> assertThat(error.getCode()).isEqualTo("session_config_recovery_required"));
     }
 
+    // 【補足】拡張パッケージ設定のリソース連鎖（設定バンドル → contributions マニフェスト → その part）を作り、
+    // preparing → prepared → committed → active まで進めた後、ma_resource_ref（リソースの参照カウント代わりの表）に
+    // バンドル・マニフェスト・part と、過去段階のレコード本体がすべて SESSION_RECORD 所有として残っていることを確認する。
+    // 障害時に前の設定へ戻す（recoverPrevious）には、これらのリソースが削除されずに残っている必要があるため（閉包＝closure の保持）。
     @Test
     void packageConfigProjectionRetainsItsRecoveryResourceClosure() throws Exception {
         String workspace = registerWorkspace();
@@ -188,6 +219,10 @@ class ManagedExtensionConfigurationAdmissionTest {
                         ExtensionRecordJournal.resourceId(ExtensionRecordJournal.bytes(committed)));
     }
 
+    // 【補足】リソース参照の投影が「差分だけ追加」されることを確認する:
+    // 1. preparing をコミット後、既存の参照行の gmt_create を目印の値（12345）に書き換えておく。
+    // 2. prepared をコミットしても、目印の行は同数のまま（＝既存行を消して作り直していない）。
+    // 3. 新しいリソース ID は追加され、全体として重複が無い。
     @Test
     void packageConfigProjectionGrowsByDeltaWithoutRewritingRetainedRows() throws Exception {
         String workspace = registerWorkspace();
@@ -258,6 +293,10 @@ class ManagedExtensionConfigurationAdmissionTest {
         commit(journal, id, workspace, body, binding, mismatch, resources());
     }
 
+    // 【補足】config_install レコードを 1 件コミットする補助メソッド。
+    // - binding=true のとき、ジャーナルの 2 行目に config.bound イベント（設定がこの Session に結び付いたことを示す）を差し込む。
+    //   records は改行区切りの行（JSON Lines）で、1 行目の直後（cut の位置）に挿入している。
+    // - mismatch=true のときは、そのイベントのリビジョンをわざと 99 にして不一致を作る。
     private void commit(ExtensionRecordJournal journal, String id, String workspace, ObjectNode body,
             boolean binding, boolean mismatch, List<CommitResource> resources) {
         String operation = body.path("operationId").asText();
@@ -279,6 +318,8 @@ class ManagedExtensionConfigurationAdmissionTest {
         journal.committed(request);
     }
 
+    // 【補足】共有フィクスチャの内容 name からリビジョン revision のレコードを作る。previous があれば
+    // previousRecordRef にそのレコード本体のハッシュ参照を入れ、各参照のダイジェストはダミーリソース "{}" のものに揃える。
     private ObjectNode phase(String name, long revision, JsonNode previous) throws Exception {
         ObjectNode body = ManagedConfigInstallContractTest.record(ManagedConfigInstallContractTest.content(name), revision);
         if (previous != null) {
@@ -299,6 +340,8 @@ class ManagedExtensionConfigurationAdmissionTest {
         return body;
     }
 
+    // 【補足】レコードが参照するダミーリソース（中身 "{}"）一式。root=ルートスナップショット、bundle=設定バンドル、
+    // hstage/rstage・henable/renable は Harness 側・Runtime 側の配置（stage）／有効化（enable）確認応答と思われる【推測】。
     private List<CommitResource> resources() {
         List<CommitResource> resources = new ArrayList<>();
         for (String id : List.of("root", "bundle", "hstage", "rstage", "henable", "renable")) {
@@ -307,6 +350,7 @@ class ManagedExtensionConfigurationAdmissionTest {
         return resources;
     }
 
+    // 【補足】新しいワークスペースを登録し、actor に OPERATOR 権限を付けて ID を返す。
     private String registerWorkspace() {
         String workspace = UUID.randomUUID().toString();
         jdbc.update("INSERT INTO ma_workspace (tenant_id, workspace_id, workspace_generation, storage_id, display_name, config_ref, policy_ref, state)"
@@ -315,6 +359,8 @@ class ManagedExtensionConfigurationAdmissionTest {
         return workspace;
     }
 
+    // 【補足】ジャーナルを開いて Session を作成し、その Session を「公開（PUBLIC）のワークスペース Shell Session」に書き換える。
+    // 公開ルートで作るのと同じ列値を直接 UPDATE で用意している。
     private ExtensionRecordJournal publicJournal(String id, String workspace) {
         var journal = new ExtensionRecordJournal(store, "tenant", workspace, id).open();
         jdbc.update("UPDATE ma_session SET session_kind='PUBLIC', agent_id='qwen-code', workspace_id=?, workspace_generation=1, workspace_storage_id='storage',"
@@ -325,6 +371,7 @@ class ManagedExtensionConfigurationAdmissionTest {
         return journal;
     }
 
+    // 【補足】transaction: 処理をトランザクション内で実行。assertBusy: session_context_busy で拒否されることを確認する。
     private <T> T transaction(java.util.function.Supplier<T> work) { return new TransactionTemplate(transactionManager).execute(status -> work.get()); }
     private void assertBusy(org.assertj.core.api.ThrowableAssert.ThrowingCallable work) {
         assertThatThrownBy(work).isInstanceOfSatisfying(ManagedAgentException.class, error -> assertThat(error.getCode()).isEqualTo("session_context_busy"));

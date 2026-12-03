@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: textUtils.ts の文字列サニタイズ（無害化）系関数の単体テスト。
+// LLM の出力・ツール引数・シェル出力・MCP サーバー由来の文字列には、端末を操作する制御文字や
+// ANSI エスケープ（色・カーソル移動）、見た目を偽装する BiDi 文字が混ざりうる。
+// これらをそのまま端末に描画すると、表示の崩れや「承認ダイアログで実際と違うコマンドに見せる」攻撃につながるため、
+// 除去（stripUnsafeCharacters）・可視化（escapeAnsiCtrlCodes）・検出（containsControlCharacters）を検証する。
+
 import { describe, it, expect } from 'vitest';
 import type { SerializableConfirmationDetails } from '@qwen-code/core';
 import {
@@ -16,6 +22,8 @@ import {
 } from './textUtils.js';
 
 describe('textUtils', () => {
+  // 【補足】sanitizeForDisplay(): 一覧表示用に 1 行へ整形する（ANSI 除去・改行/タブを空白化・連続空白の圧縮・長さ制限）。
+  // 【注意: 実装との差異】describe 名は 'sanitizeForListDisplay' だが、実際に検証している関数は sanitizeForDisplay。
   describe('sanitizeForListDisplay', () => {
     it('should strip ANSI codes and replace newlines/tabs with spaces', () => {
       const input = '\u001b[31mLine 1\nLine 2\tTabbed\r\nEnd\u001b[0m';
@@ -27,6 +35,7 @@ describe('textUtils', () => {
       expect(sanitizeForDisplay(input)).toBe('Multiple newlines and tabs');
     });
 
+    // 【補足】最大長 20 を超えたら、末尾の '...' を含めて 20 文字に収める（17 文字 + '...'）。
     it('should truncate long strings', () => {
       const longInput = 'a'.repeat(50);
       expect(sanitizeForDisplay(longInput, 20)).toBe('a'.repeat(17) + '...');
@@ -43,6 +52,8 @@ describe('textUtils', () => {
     });
   });
 
+  // 【補足】getCachedStringWidth(): 端末上の表示幅（全角=2 など）を計算し結果をキャッシュする関数。
+  // 外部ライブラリ string-width が特定の文字で例外を投げた過去の不具合への回帰テスト。
   describe('getCachedStringWidth', () => {
     it('should handle unicode characters that crash string-width', () => {
       // U+0602 caused string-width to crash (see #16418)
@@ -59,6 +70,9 @@ describe('textUtils', () => {
     });
   });
 
+  // 【補足】stripUnsafeCharacters(): 表示・保存してよい文字だけを残す関数。
+  // 残すもの: TAB/LF/CR・印字可能 ASCII・DEL・0xA0 以上の Unicode（絵文字や ZWJ 連結を含む）。
+  // 消すもの: それ以外の C0 制御文字（0x00-0x1F）、C1 制御文字（0x80-0x9F）、ANSI エスケープ、BiDi 制御・ゼロ幅文字。
   describe('stripUnsafeCharacters', () => {
     describe('preserved characters', () => {
       it('should preserve TAB (0x09)', () => {
@@ -104,12 +118,16 @@ describe('textUtils', () => {
         );
       });
 
+      // 【補足】家族や虹の旗の絵文字は、複数の絵文字を ZWJ（ゼロ幅接合子）でつないで 1 文字に見せている。
+      // ZWJ を消すと絵文字がバラバラに表示されるため残す必要がある。
       it('should preserve complex emoji sequences (ZWJ)', () => {
         const input = 'Family: 👨‍👩‍👧‍👦 Flag: 🏳️‍🌈';
         expect(stripUnsafeCharacters(input)).toBe('Family: 👨‍👩‍👧‍👦 Flag: 🏳️‍🌈');
       });
     });
 
+    // 【補足】C0 制御文字（ASCII の 0x00-0x1F）を 1 文字ずつ網羅的に確認する。BELL（ビープ音）や
+    // BACKSPACE（表示上で直前の文字を消せる）などは、表示の偽装や端末の誤動作につながる。
     describe('stripped C0 control characters (0x00-0x1F except TAB/LF/CR)', () => {
       it('should strip NULL (0x00)', () => {
         const input = 'hello\x00world';
@@ -257,7 +275,7 @@ describe('textUtils', () => {
         // Test a few representative C1 control chars
         // 代表的な C1 制御文字をいくつか検証する。
         expect(stripUnsafeCharacters('hello\x80world')).toBe('helloworld');
-        expect(stripUnsafeCharacters('hello\x85world')).toBe('helloworld'); // NEL
+        expect(stripUnsafeCharacters('hello\x85world')).toBe('helloworld'); // NEL （次の行へ進む制御文字 Next Line）
         expect(stripUnsafeCharacters('hello\x8Aworld')).toBe('helloworld');
         expect(stripUnsafeCharacters('hello\x90world')).toBe('helloworld');
         expect(stripUnsafeCharacters('hello\x9Fworld')).toBe('helloworld');
@@ -270,6 +288,8 @@ describe('textUtils', () => {
       });
     });
 
+    // 【補足】ESC [ ... で始まる ANSI エスケープは、ESC だけでなくシーケンス全体を取り除くこと。
+    // カーソル移動（\x1b[9D＝左へ 9 文字）や行消去（\x1b[K）は、表示済みの文字を上書きして偽装できる。
     describe('ANSI escape sequence stripping', () => {
       it('should strip ANSI color codes', () => {
         const input = '\x1b[31mRed\x1b[0m text';
@@ -337,6 +357,9 @@ describe('textUtils', () => {
       });
     });
 
+    // 【補足】BiDi（双方向テキスト）制御文字は表示順を反転できるため、例えば 'safe\u202Etxt.sh' は
+    // 画面上で 'safehs.txt' のように見え、実際は .sh ファイルなのに .txt に偽装できる（Trojan Source 型の攻撃）。
+    // ゼロ幅文字も見えないまま文字列の中身を変えられるので除去する。ZWJ/ZWNJ は正当な用途があるので残す。
     describe('BiDi and deceptive Unicode characters', () => {
       it('should strip BiDi override characters', () => {
         const input = 'safe\u202Etxt.sh';
@@ -367,6 +390,7 @@ describe('textUtils', () => {
       });
     });
 
+    // 【補足】describe 名は性能比較だが、実際には実在しうる端末出力（色・ベル・カーソル表示）を正しく除去できるかの確認のみ。
     describe('performance: regex vs array-based', () => {
       it('should handle real-world terminal output with control chars', () => {
         // Simulate terminal output with various control sequences
@@ -379,8 +403,12 @@ describe('textUtils', () => {
       });
     });
   });
+  // 【補足】escapeAnsiCtrlCodes(): ANSI の ESC 文字（\u001b）を消すのではなく、目に見える文字列 '\\u001b' に置き換える。
+  // ツール実行の承認ダイアログで「実際のコマンドに何が含まれているか」をユーザーに見せるために使う
+  // （消してしまうと、隠された操作があったことに気付けない）。文字列だけでなくオブジェクトも再帰的に処理する。
   describe('escapeAnsiCtrlCodes', () => {
     describe('escapeAnsiCtrlCodes string case study', () => {
+      // 【補足】2 つ目の例は、'bad#' 以降をカーソル左移動＋行消去で画面から隠し、安全なコマンドに見せかける攻撃の再現。
       it('should replace ANSI escape codes with a visible representation', () => {
         const text = '\u001b[31mHello\u001b[0m';
         const expected = '\\u001b[31mHello\\u001b[0m';
@@ -400,6 +428,10 @@ describe('textUtils', () => {
         expect(escapeAnsiCtrlCodes('')).toBe('');
       });
 
+      // 【補足】承認ダイアログ用の詳細情報（SerializableConfirmationDetails）の種類ごとに、
+      // 表示される文字列フィールドがすべてエスケープされることを確認する。
+      // type はユニオン型の判別子（discriminant）で、if (sanitized.type === 'exec') により
+      // TypeScript が型を絞り込み、その種類固有のフィールド（command など）にアクセスできるようになる。
       describe('toolConfirmationDetails case study', () => {
         it('should sanitize command and rootCommand for exec type', () => {
           const details: SerializableConfirmationDetails = {
@@ -488,6 +520,8 @@ describe('textUtils', () => {
         });
       });
 
+      // 【補足】エスケープ対象が無ければ、コピーを作らず同じオブジェクト（toBe＝参照一致）を返すこと。
+      // 無駄なオブジェクト生成と、React での不要な再描画を避けるため【推測】。
       it('should not change the object if no sanitization is needed', () => {
         const details: SerializableConfirmationDetails = {
           type: 'info',
@@ -500,6 +534,7 @@ describe('textUtils', () => {
         expect(sanitized).toBe(details);
       });
 
+      // 【補足】入れ子のオブジェクト・配列内の文字列も再帰的にエスケープし、数値・null・関数は変更しないこと。
       it('should handle nested objects and arrays', () => {
         const details = {
           a: '\u001b[31mred\u001b[0m',
@@ -532,6 +567,8 @@ describe('textUtils', () => {
     });
   });
 
+  // 【補足】containsControlCharacters(): 入力欄から送信しようとしている本文に制御文字が残っていないかを判定する。
+  // 端末からのキー入力で解析しきれなかったエスケープシーケンスの残骸が混入するのを検出するのが目的。
   describe('containsControlCharacters', () => {
     it('detects an ESC left over from an unparsed escape sequence', () => {
       expect(containsControlCharacters('\x1b')).toBe(true);

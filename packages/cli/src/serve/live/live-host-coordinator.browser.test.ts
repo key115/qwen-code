@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: live-host-coordinator.ts の LiveHostCoordinator のうち、「ブラウザ Host」
+// （Web Shell のブラウザタブが Host 役になり、マイク・スピーカー・画面共有を担う。/live/web 経由で
+// attachBrowserHost() に接続）に関する振る舞いを検証するテスト。ネイティブ Host 側は live-host-coordinator.test.ts。
+// 主な観点:
+// 1. ブラウザの hello は OS レベルの権限（アクセシビリティ等）を要求せず受け入れ、入口と種類の食い違いは拒否する。
+// 2. Host の席は 1 つ: ネイティブ Host はブラウザより優先され、ブラウザ同士は明示的な takeover でだけ交代する。
+// 3. 画面キャプチャは「共有できると申告したページ」にだけ要求し、受け取った画像はデーモン側で保存する
+//    （ページが主張するファイルパスは信用しない）。
+// 4. 画面フィード（screen feed: 画面の連続配信）を現在の epoch・feedId にだけ流し、不正入力は切断する。
 import { EventEmitter } from 'node:events';
 import { WebSocket } from 'ws';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -20,6 +29,10 @@ import {
   type LiveDaemonMessage,
 } from './types.js';
 
+// 【補足】ws の WebSocket の代わりに使うテスト用ソケット（live-host-coordinator.test.ts のものとほぼ同じ）。
+// 送信内容を sent に記録し、receive()/receiveAudio() で Host からの受信を 'message' イベントとして再現する。
+// こちらは切断理由（closeReason）も記録し、「何に置き換えられたか」の文言まで検証できるようにしている。
+// receiveAudio() のフレーム形式は「先頭 8 バイト = 通話 epoch + PCM16 音声」。
 class FakeSocket extends EventEmitter {
   readyState: number = WebSocket.OPEN;
   bufferedAmount = 0;
@@ -62,6 +75,8 @@ class FakeSocket extends EventEmitter {
   }
 }
 
+// 【補足】作成したコーディネーター一覧（afterEach で dispose する）と、プロバイダー・Appshot を ready にした
+// テスト用コーディネーターの生成関数。
 const coordinators: LiveHostCoordinator[] = [];
 
 function coordinator(
@@ -77,7 +92,9 @@ function coordinator(
   return value;
 }
 
-/** What a Web Shell page sends: no OS-level permissions or self-checks. */
+/** What a Web Shell page sends: no OS-level permissions or self-checks. （Web Shell のページが送る hello。OS レベルの権限やセルフチェックは含まない） */
+// 【補足】kind='browser' と Web 用のバンドル ID を名乗り、権限はマイクだけ、セルフチェックは音声入出力だけ。
+// ブラウザにはアクセシビリティ権限やグローバルショートカットという概念が無いため。
 function browserHello(overrides: Record<string, unknown> = {}) {
   return {
     type: 'host.hello',
@@ -92,6 +109,7 @@ function browserHello(overrides: Record<string, unknown> = {}) {
   };
 }
 
+// 【補足】全権限・全セルフチェックが揃ったネイティブ Host（macOS アプリ）の hello。kind は付けない。
 function nativeHello() {
   return {
     type: 'host.hello',
@@ -114,19 +132,21 @@ function nativeHello() {
   };
 }
 
-/** A 1x1 JPEG: enough to satisfy the wire's SOI/EOI and base64 checks. */
+/** A 1x1 JPEG: enough to satisfy the wire's SOI/EOI and base64 checks. （1x1 の JPEG。通信時の SOI/EOI マーカー検査と Base64 検査を通すのに十分なもの） */
 const JPEG = Buffer.from([
   0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01,
   0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xff, 0xd9,
 ]).toString('base64');
 
-/** A page that reported it can be asked for a screen. */
+/** A page that reported it can be asked for a screen. （画面の提供を求めてよいと申告したページ） */
+// 【補足】selfChecks.screenShare=true を含む hello。これが無いページには画面キャプチャや画面フィードを要求しない。
 function sharingHello() {
   return browserHello({
     selfChecks: { audioInput: true, audioOutput: true, screenShare: true },
   });
 }
 
+// 【補足】画面キャプチャ要求（host.capture_visual）に対する成功応答を作る。requestId で要求と対応付ける。
 function screenResult(requestId: string) {
   return {
     type: 'host.visual_capture_result',
@@ -143,6 +163,9 @@ function screenResult(requestId: string) {
   };
 }
 
+// 【補足】visual-capture-store.ts（受け取った画像をデーモン側の非公開ディレクトリに保存する仕組み）の偽物。
+// 実際にはファイルを書かず、受け取った画像を stored に記録して `/captures/stored-<n>.jpg` というパスを返す。
+// failWith を設定すると保存失敗を再現できる。
 class FakeCaptureStore {
   readonly stored: Buffer[] = [];
   failWith?: Error;
@@ -156,7 +179,8 @@ class FakeCaptureStore {
   dispose(): void {}
 }
 
-/** An active call whose coordinator session is the one allowed to ask. */
+/** An active call whose coordinator session is the one allowed to ask. （通話を開始し、キャプチャを要求できるコーディネーターセッションを設定する） */
+// 【補足】Appshot/画面キャプチャを要求できるのは、現在の通話のコーディネーターセッション（'coordinator-1'）だけ。
 function startSharedCall(value: LiveHostCoordinator) {
   const call = value.start('resume');
   value.setCoordinator(call.epoch, {
@@ -166,6 +190,8 @@ function startSharedCall(value: LiveHostCoordinator) {
   return call;
 }
 
+// 【補足】ブラウザ Host として接続して hello を受信させる。ブラウザ側は discovery nonce を使わない
+// （Web Shell は既に認証済みの HTTP 接続から来るため【推測】）。takeover=true は「他のタブから Host 役を奪う」指定。
 function connectBrowser(
   value: LiveHostCoordinator,
   hello: unknown = browserHello(),
@@ -177,6 +203,7 @@ function connectBrowser(
   return socket;
 }
 
+// 【補足】正しい discovery nonce でネイティブ Host として接続し、hello を受信させる。
 function connectNative(value: LiveHostCoordinator): FakeSocket {
   const socket = new FakeSocket();
   value.attachHost(socket as unknown as WebSocket, value.daemonInstanceNonce);
@@ -190,6 +217,8 @@ afterEach(() => {
 });
 
 describe('LiveHostCoordinator browser Host', () => {
+  // 【補足】ブラウザの hello はネイティブ専用の項目が無くても受け入れられ、available=true になる。
+  // 状態の host には kind='browser' が付き、requirements にはブラウザに関係する要件だけが並ぶ。
   it('admits a browser hello without the native-only permissions and self-checks', () => {
     const value = coordinator();
     const socket = connectBrowser(value);
@@ -217,6 +246,8 @@ describe('LiveHostCoordinator browser Host', () => {
     ]);
   });
 
+  // 【補足】ネイティブ Host とは逆に、ブラウザ Host（Web Shell）にはコーディネーターセッションの所在を
+  // host.state で即座に送る。Web Shell はこれを使って Live の会話セッションを画面に表示する。
   it('pushes the coordinator locator to the browser Host as soon as it exists', () => {
     const value = coordinator();
     const socket = connectBrowser(value);
@@ -237,6 +268,7 @@ describe('LiveHostCoordinator browser Host', () => {
     });
   });
 
+  // 【補足】ネイティブ Host の場合は状態の host に kind を付けない（既存クライアントとの互換のため【推測】）。
   it('does not mark a native status with a kind', () => {
     const value = coordinator();
     connectNative(value);
@@ -246,6 +278,11 @@ describe('LiveHostCoordinator browser Host', () => {
     });
   });
 
+  // 【補足】接続口（ingress）と hello の中身が食い違う場合はコード 4006 で拒否する:
+  // 1. ネイティブ用の入口（attachHost）にブラウザの hello。
+  // 2. ブラウザ用の入口（attachBrowserHost）にネイティブの hello。
+  // 3. ブラウザの入口でブラウザのバンドル ID なのに kind='native' と偽る。
+  // ブラウザがネイティブを装って、権限の強い扱いを受けるのを防ぐため。
   it('rejects a hello whose bundle or kind does not match its ingress', () => {
     const viaNative = coordinator();
     const nativeSocket = new FakeSocket();
@@ -266,6 +303,8 @@ describe('LiveHostCoordinator browser Host', () => {
     ).toBe(4006);
   });
 
+  // 【補足】ブラウザでも最低限の要件は必須: マイク権限、音声出力デバイス、デーモン側の Appshot 経路。
+  // それぞれ欠けると対応する blocker で利用不可になる。
   it('still requires the microphone, the audio devices and the Live runtime', () => {
     const denied = coordinator();
     connectBrowser(
@@ -291,10 +330,12 @@ describe('LiveHostCoordinator browser Host', () => {
       available: false,
       blocker: 'appshot',
       // Not the native "self-check failed" wording: a page has no self-check.
+      // （ネイティブ向けの「セルフチェック失敗」という文言ではない。ページにはセルフチェックが無いため）
       message: 'The dedicated Live Appshot channel is unavailable.',
     });
   });
 
+  // 【補足】必須項目（audioOutput）が欠けたブラウザ hello は不正メッセージとしてコード 1002 で切断し、Host 要件は ready にしない。
   it('rejects a malformed browser hello', () => {
     const value = coordinator();
     const socket = connectBrowser(
@@ -305,6 +346,8 @@ describe('LiveHostCoordinator browser Host', () => {
     expect(value.getStatus().requirements?.host).not.toBe('ready');
   });
 
+  // 【補足】ネイティブ Host が接続中なら、ブラウザは takeover を指定しても席を奪えず 4009 で拒否される。
+  // ネイティブ Host の方が機能（グローバルショートカット・Appshot 等）が多いため優先される。
   it('never lets a browser displace a native Host', () => {
     const value = coordinator();
     const native = connectNative(value);
@@ -313,12 +356,15 @@ describe('LiveHostCoordinator browser Host', () => {
     expect(browser.closeCode).toBe(4009);
     expect(native.closeCode).toBeUndefined();
     // Still the native Host: its status carries no kind.
+    // （まだネイティブ Host のまま。その状態には kind が付かない）
     expect(value.getStatus().host).toEqual({
       version: '1.0.0',
       protocolVersion: LIVE_HOST_PROTOCOL_VERSION,
     });
   });
 
+  // 【補足】逆にネイティブ Host が後から接続すると、ブラウザを 4010（置き換え）で切断して席を引き継ぐ。
+  // その際、ブラウザで進行中だった通話を先に停止する（onStop に旧通話）。引き継ぎ後は idle で利用可能。
   it('lets a native Host supersede a browser and stops its call first', () => {
     const onStop = vi.fn();
     const value = coordinator({ handlers: { onStop } });
@@ -335,6 +381,7 @@ describe('LiveHostCoordinator browser Host', () => {
     });
     expect(native.closeCode).toBeUndefined();
     // Still the native Host: its status carries no kind.
+    // （ネイティブ Host が席に就いている。その状態には kind が付かない）
     expect(value.getStatus().host).toEqual({
       version: '1.0.0',
       protocolVersion: LIVE_HOST_PROTOCOL_VERSION,
@@ -342,6 +389,9 @@ describe('LiveHostCoordinator browser Host', () => {
     expect(value.getStatus()).toMatchObject({ available: true, state: 'idle' });
   });
 
+  // 【補足】ブラウザ同士の場合: 2 つ目のタブは通常 4009 で拒否されるが、takeover=true を指定したタブは
+  // 既存のタブを 4010（'Superseded by another Web Shell tab.'）で切断して席を引き継ぐ。
+  // ユーザーが別タブで「ここで Live を使う」と明示したときだけ交代させるため。
   it('displaces another browser tab only on an explicit takeover', () => {
     const value = coordinator();
     const first = connectBrowser(value);
@@ -364,6 +414,8 @@ describe('LiveHostCoordinator browser Host', () => {
     expect(value.getStatus().available).toBe(true);
   });
 
+  // 【補足】ブラウザ Host でも音声の入出力はネイティブと同じフレーム形式（epoch ヘッダー付きバイナリ）を使う。
+  // 入力は onInputAudio へ、出力は先頭に epoch が入ったフレームとしてソケットへ送られる。
   it('carries call audio both ways with the native framing', () => {
     const onInputAudio = vi.fn(() => true);
     const value = coordinator({ handlers: { onInputAudio } });
@@ -387,6 +439,8 @@ describe('LiveHostCoordinator browser Host', () => {
     );
   });
 
+  // 【補足】画面共有の能力を申告していないページには、キャプチャ要求自体を送らずに
+  // LiveBrowserHostUnsupportedError で即座に失敗させる（応答の来ない要求でタイムアウトを待たせない）。
   it('refuses screen capture without asking a page that cannot share', async () => {
     const value = coordinator();
     const socket = connectBrowser(value);
@@ -404,6 +458,8 @@ describe('LiveHostCoordinator browser Host', () => {
     );
   });
 
+  // 【補足】共有できるページには host.capture_visual を送り、返ってきた JPEG の「バイト列」をデーモン側の
+  // キャプチャストアに保存して、その保存先パスを呼び出し側（エージェントのツール）に返す。
   it('asks a sharing page for the screen and stores what it sends', async () => {
     const store = new FakeCaptureStore();
     const value = coordinator({ visualCaptures: store });
@@ -425,9 +481,13 @@ describe('LiveHostCoordinator browser Host', () => {
       screenshotPath: '/captures/stored-1.jpg',
     });
     // The bytes the page sent, not a path it named.
+    // （保存されたのはページが送ってきたバイト列であり、ページが指定したパスではない）
     expect(store.stored).toEqual([Buffer.from(JPEG, 'base64')]);
   });
 
+  // 【補足】セキュリティ: ページが screenshotPath に '/etc/passwd' のような任意のパスを書いてきても無視し、
+  // デーモン自身が保存したパスを返す。ブラウザ（信頼度の低い相手）が指定したパスをエージェントに読ませると、
+  // 任意ファイルの読み出しに悪用されうるため。
   it('ignores a path a page claims and hands over the one it stored', async () => {
     const store = new FakeCaptureStore();
     const value = coordinator({ visualCaptures: store });
@@ -448,6 +508,7 @@ describe('LiveHostCoordinator browser Host', () => {
     });
   });
 
+  // 【補足】ページが失敗応答（例: ユーザーが画面を共有していない）を返したら、そのエラーメッセージで reject する。
   it('reports a page that answers with a failure', async () => {
     const value = coordinator({ visualCaptures: new FakeCaptureStore() });
     const socket = connectBrowser(value, sharingHello());
@@ -467,6 +528,7 @@ describe('LiveHostCoordinator browser Host', () => {
     await expect(pending).rejects.toThrow('The user is not sharing a screen.');
   });
 
+  // 【補足】画像の保存に失敗した場合は、存在しないパスを返すのではなく、保存失敗の理由付きで reject する。
   it('reports a capture it could not store rather than a path that is not there', async () => {
     const store = new FakeCaptureStore();
     store.failWith = new Error('The Live capture directory is not private.');
@@ -485,6 +547,9 @@ describe('LiveHostCoordinator browser Host', () => {
     );
   });
 
+  // 【補足】ネイティブ Host は従来どおり自分でスクリーンショットを保存してパスを返す責任がある。
+  // キャプチャストアが設定されていても、ネイティブの応答に screenshotPath が無ければ 'did not persist' で失敗する。
+  // `{ screenshotPath: _dropped, ...withoutPath }` は分割代入で screenshotPath だけを取り除いた残りを作る書き方。
   it('still requires a native Host to persist its own Appshot', async () => {
     const value = coordinator({ visualCaptures: new FakeCaptureStore() });
     const socket = connectNative(value);
@@ -502,12 +567,18 @@ describe('LiveHostCoordinator browser Host', () => {
     await expect(pending).rejects.toThrow('did not persist');
   });
 
+  // 【補足】ブラウザ Host 接続中のショートカット変更は、確認相手がいないので即座に確定して設定値として保持し、
+  // ブラウザには host.set_shortcut を送らない。後でネイティブ Host が接続したら welcome でその値を伝える。
   it('keeps a shortcut change as a setting for the next native Host', async () => {
     const value = coordinator();
     const browser = connectBrowser(value);
 
     // Resolves at once: a page has no global shortcut to confirm, and the
     // native round trip would otherwise time out.
+    //
+    // 日本語
+    // すぐに解決する。ページには確認すべきグローバルショートカットが無く、
+    // ネイティブ向けの往復確認を待つとタイムアウトしてしまうため。
     const status = await value.setShortcut('Alt+Space');
     expect(status.shortcut).toBe('Alt+Space');
     expect(browser.messages().map((message) => message.type)).not.toContain(
@@ -522,7 +593,11 @@ describe('LiveHostCoordinator browser Host', () => {
   });
 });
 
+// 【補足】画面フィード（screen feed）: ブラウザが共有中の画面を連続した JPEG フレームとして送り、
+// エージェントが「画面を見続ける」ための拡張機能。onScreenFeed ハンドラーが登録されている場合だけ有効になる。
 describe('browser screen feed ownership', () => {
+  // 【補足】welcome メッセージの screenFeedV1=true は「この拡張を使ってよい」という告知。onScreenFeed が
+  // 配線されたコーディネーターでだけ付き、未配線の場合はプロパティ自体が無い（古いページとの互換）。
   it('advertises the extension only for a wired browser endpoint', () => {
     const value = coordinator({ handlers: { onScreenFeed: vi.fn() } });
     const socket = connectBrowser(value, sharingHello());
@@ -535,6 +610,12 @@ describe('browser screen feed ownership', () => {
     ).not.toHaveProperty('screenFeedV1');
   });
 
+  // 【補足】フィードの振り分け規則を順に確認する:
+  // 1. 古い epoch の開始要求は無視（ハンドラーに渡さない）。
+  // 2. 現在の epoch の開始要求は渡すが、同じ開始要求の再送（retransmission）は二重に渡さない。
+  // 3. 現在のフィード ID（'watch-1'）以外のフレームは無視し、一致するフレームだけ渡す。
+  // 4. setScreenFeedState も現在のフィードに対してだけ true（反映）を返す。
+  // 5. 停止要求は渡され、通話を stop() した後の開始要求はもう渡されない（呼び出し回数 3 のまま）。
   it('routes only the active epoch and feed, without restarting retransmissions', () => {
     const handler = vi.fn();
     const value = coordinator({ handlers: { onScreenFeed: handler } });
@@ -586,6 +667,7 @@ describe('browser screen feed ownership', () => {
     expect(handler).toHaveBeenCalledTimes(3);
   });
 
+  // 【補足】screenShare を申告していないページからのフィード開始は受け付けず、invalid_message のエラーを返す。
   it('refuses streaming without a declared share capability', () => {
     const handler = vi.fn();
     const value = coordinator({ handlers: { onScreenFeed: handler } });
@@ -604,6 +686,7 @@ describe('browser screen feed ownership', () => {
     });
   });
 
+  // 【補足】画面フィードはブラウザ Host 専用の拡張なので、ネイティブ Host から送られても処理しない。
   it('rejects native-host feed messages', () => {
     const handler = vi.fn();
     const value = coordinator({ handlers: { onScreenFeed: handler } });
@@ -629,6 +712,9 @@ describe('browser screen feed ownership', () => {
       image: Buffer.alloc(191 * 1024).toString('base64'),
     },
   ])('rejects invalid or unbounded input: $type', (payload) => {
+    // 【補足】不正または大きすぎる入力（負の epoch、129 文字以上のフィード ID、JPEG でない画像、
+    // 191 KiB の画像 = 上限 190 KiB（MAX_HOST_VISUAL_IMAGE_BYTES）超え）は、コード 1002 で切断しハンドラーにも渡さない。
+    // `$type` はテスト名にケースの type プロパティを埋め込む vitest の書式。
     const handler = vi.fn();
     const value = coordinator({ handlers: { onScreenFeed: handler } });
     const socket = connectBrowser(value, sharingHello());

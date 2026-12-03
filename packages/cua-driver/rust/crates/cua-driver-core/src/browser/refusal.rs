@@ -13,6 +13,16 @@
 //! 拒否は `structuredContent` に `{"status":"refused","refusal":{code,...}}` として
 //! シリアライズする。以下の定義済み集合から、安定したスネークケースの `code` を用いる。
 
+// 【補足】このファイルの役割: ブラウザー操作ツール（browser_* 系 MCP ツール）が「安全に実行できないので断る」
+// ときの共通形式を定義する。
+// - BrowserRefusalCode: 拒否理由の列挙（閉じた語彙）。AI エージェントはこのコード文字列を見て
+//   「browser_prepare を実行し直す」「tab_id を指定して再試行する」などの次の手を選ぶ。
+// - BrowserRefusal: コード＋メッセージ＋任意の詳細 JSON。engine.rs / tools.rs / prepare.rs など
+//   browser モジュール全体で `Result<T, BrowserRefusal>` のエラー型として使われ、各 OS 向けクレートの
+//   プラットフォームアダプター（platform-macos/src/browser/platform.rs など）も同じ型で拒否を返す。
+// - to_tool_result(): 最終的に MCP の ToolResult へ変換する。isError を立てない点が設計上の要点
+//   （例外ではなく「正常に判定した結果としての拒否」として扱う）。
+
 use serde::Serialize;
 use serde_json::Value;
 
@@ -24,6 +34,9 @@ use crate::protocol::ToolResult;
 ///
 /// ブラウザーの拒否コードはここで定義したものに限る。既存コードに応じて処理を
 /// 分ける利用者がいるため、名称変更や削除は破壊的変更となり、追加だけを認める。
+// 【補足】`#[serde(rename_all = "snake_case")]` により、JSON 化すると `BrowserRouteUnavailable` が
+// `"browser_route_unavailable"` になる。下の as_str() と同じ文字列を手書きでも持っているため、
+// 両者の一致をテスト every_code_serializes_to_the_documented_snake_case_string で保証している。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BrowserRefusalCode {
@@ -150,6 +163,8 @@ impl BrowserRefusalCode {
 ///
 /// 構造化した拒否結果。安定したコードと人が読めるメッセージに
 /// 加え、候補一覧やヒントなど、任意の機械判読可能な詳細を持つ。
+// 【補足】`#[serde(skip_serializing_if = "Option::is_none")]` は、detail が None のとき JSON に
+// `"detail": null` を出さずキーごと省略する指定（Jackson の @JsonInclude(NON_NULL) に相当）。
 #[derive(Debug, Clone, Serialize)]
 pub struct BrowserRefusal {
     pub code: BrowserRefusalCode,
@@ -159,6 +174,8 @@ pub struct BrowserRefusal {
 }
 
 impl BrowserRefusal {
+    // 【補足】拒否を生成する。`impl Into<String>` は &str と String のどちらでも受け取れるようにする書き方
+    // （Java のオーバーロードを 1 つにまとめたイメージ）。
     pub fn new(code: BrowserRefusalCode, message: impl Into<String>) -> Self {
         Self {
             code,
@@ -167,6 +184,8 @@ impl BrowserRefusal {
         }
     }
 
+    // 【補足】ビルダー風に詳細 JSON（候補一覧・ヒント等）を付けて自分自身を返す。
+    // 例: `BrowserRefusal::new(code, "msg").with_detail(json!({"hint": "run browser_prepare"}))`
     pub fn with_detail(mut self, detail: Value) -> Self {
         self.detail = Some(detail);
         self
@@ -179,6 +198,9 @@ impl BrowserRefusal {
     /// ツールの結果として表す。呼び出しは正しく実行され、その結果が
     /// 拒否だったので MCP プロトコルエラーではない。`isError` は設定せず、
     /// エージェントは `structuredContent.status` を見て処理を分ける。
+    // 【補足】出力は 2 系統:
+    //   1. テキスト: `refused (browser_requires_setup): メッセージ` — 構造化出力を読めないクライアント向け。
+    //   2. structuredContent: `{"status":"refused","refusal":{"code":...,"message":...,"detail":...}}`。
     pub fn to_tool_result(&self) -> ToolResult {
         let text = format!("refused ({}): {}", self.code.as_str(), self.message);
         ToolResult::text(text).with_structured(serde_json::json!({
@@ -192,6 +214,8 @@ impl BrowserRefusal {
 mod tests {
     use super::*;
 
+    // 【補足】全コードについて、as_str() の手書き文字列と serde による JSON 文字列が一致することを検証する。
+    // コードを追加したのに as_str() の綴りを間違えた、といった不整合（＝エージェントの分岐ミス）を防ぐ。
     #[test]
     fn every_code_serializes_to_the_documented_snake_case_string() {
         let all = [
@@ -265,6 +289,8 @@ mod tests {
         }
     }
 
+    // 【補足】to_tool_result() の出力形（isError 未設定、status/refusal の JSON 構造、テキストにコードを含む）
+    // が変わっていないことを検証する。エージェント側がこの形に依存して分岐するため、互換性の回帰テスト。
     #[test]
     fn refusal_tool_result_shape_is_stable() {
         let refusal = BrowserRefusal::new(
@@ -299,6 +325,7 @@ mod tests {
         assert!(text.contains("browser_requires_setup"), "{text}");
     }
 
+    // 【補足】detail を付けない拒否では JSON に "detail" キー自体が出ないこと（skip_serializing_if の効果）を確認する。
     #[test]
     fn detail_is_omitted_when_absent() {
         let refusal = BrowserRefusal::new(BrowserRefusalCode::BrowserRefStale, "ref p1:2 not live");

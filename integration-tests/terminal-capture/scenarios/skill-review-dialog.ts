@@ -1,5 +1,11 @@
 import type { ScenarioConfig } from '../scenario-runner.js';
 
+// 【補足】このファイルの役割: スキルレビューダイアログの表示を、実 CLI ではなく
+// skill-review-harness/text-capture.tsx（ダイアログ部品だけを描画するテスト用ハーネス）で撮影する。
+// - base: 4 シナリオ共通の端末設定（`satisfies Pick<ScenarioConfig, ...>` で一部の型だけ検査）
+// - spawn の最後の引数（before / after-preview / after-second / after-turn-off）でハーネスの表示状態を切り替える
+// - flow は入力なしの単独撮影のみ。sleep 7 秒で描画完了を待ってから撮影する
+// オブジェクトのスプレッド `...base` は Java には無い構文で、base のプロパティを展開してコピーする。
 const base = {
   terminal: {
     cols: 112,

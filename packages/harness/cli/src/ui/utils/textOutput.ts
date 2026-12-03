@@ -13,7 +13,14 @@
 
 import stripAnsi from 'strip-ansi';
 
+// 【補足】このファイルの役割: 出力ストリーム（既定は process.stdout）への書き込みを包み、
+// 「今カーソルが行頭にいるか」を追跡するクラス TextOutput を提供する。
+// これにより「必要なときだけ改行を足す」ことができ、余分な空行や行の連結を防ぐ。
+// 現時点で本パッケージ内の利用は textOutput.test.ts のみ（Ink を使わない
+// 非対話的なテキスト出力向けの部品と思われる【推測】）。
+
 export class TextOutput {
+  // 【補足】最後に書いた可視文字が改行で終わっていれば true。初期状態は行頭とみなす。
   private atStartOfLine = true;
   private outputStream: NodeJS.WriteStream;
 
@@ -32,6 +39,8 @@ export class TextOutput {
       return;
     }
     this.outputStream.write(str);
+    // 【補足】色付けなどの ANSI エスケープコードは画面上の文字ではないため除去してから判定する。
+    // 除去後に空（色コードだけの書き込み）なら行頭状態は変えない。
     const strippedStr = stripAnsi(str);
     if (strippedStr.length > 0) {
       this.atStartOfLine = strippedStr.endsWith('\n');

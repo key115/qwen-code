@@ -9,6 +9,16 @@ import { describe, it, expect } from 'vitest';
 import { customDeepMerge } from './deepMerge.js';
 import { MergeStrategy } from '../config/settingsSchema.js';
 
+// 【補足】このファイルの役割: deepMerge.ts の customDeepMerge() のテスト。複数スコープの settings.json
+// （システム既定 → User → Project など）を 1 つの設定にまとめるときに使う深いマージ関数。
+// 第 1 引数 getMergeStrategy は「キーのパス（例: ['hooks', 'disabled']）→ マージ方法」を返す関数で、
+// 設定スキーマ（config/settingsSchema.ts）の定義に従って次のどれかを選ぶ:
+//   - undefined（既定）: オブジェクトは再帰的にマージ、配列やプリミティブは後勝ちで置き換え
+//   - CONCAT: 配列を連結（例: フック一覧はスコープをまたいで全部実行したい）
+//   - UNION: 配列の和集合（重複除去。例: 無効化リスト）
+//   - SHALLOW_MERGE: そのオブジェクトのプロパティを 1 段だけマージ
+// 後に渡したソースほど優先される（Project が User を上書きする、という設定の優先順位を表す）。
+
 describe('customDeepMerge', () => {
   it('should merge simple objects', () => {
     const target = { a: 1, b: 2 };
@@ -79,6 +89,8 @@ describe('customDeepMerge', () => {
   });
 
   it('should return a deep copy of the first source if only one is provided', () => {
+    // 【補足】ソースが 1 つでも同じ参照を返さずコピーを返す（toEqual で中身は同じ、not.toBe で別物）。
+    // 結果を後で書き換えても元の設定オブジェクトに影響しないようにするため。
     const target = { a: { b: 1 } };
     const getMergeStrategy = () => undefined;
     const result = customDeepMerge(getMergeStrategy, target);
@@ -87,6 +99,8 @@ describe('customDeepMerge', () => {
   });
 
   it('should not mutate the original source objects', () => {
+    // 【補足】JSON.parse(JSON.stringify(x)) は手軽なディープコピーのイディオム。マージ前の内容を
+    // 保存しておき、マージ後もソースが一切書き換わっていないことを確認する。
     const target = { a: { x: 1 }, b: [1, 2] };
     const source = { a: { y: 2 }, b: [3, 4] };
     const originalTarget = JSON.parse(JSON.stringify(target));
@@ -154,6 +168,10 @@ describe('customDeepMerge', () => {
   });
 
   it('should not pollute the prototype', () => {
+    // 【補足】プロトタイプ汚染（prototype pollution）対策の確認。JavaScript では全オブジェクトが
+    // Object.prototype を共有しているため、悪意ある設定ファイルの "__proto__" / "constructor.prototype" /
+    // "prototype" キーをそのままマージすると、プログラム中のすべての {} に任意のプロパティが生えてしまう
+    // （Java にはない JS 特有の脆弱性）。これらのキーは無視され、空の {} にも何も追加されないことを確認する。
     const maliciousSource = JSON.parse('{"__proto__": {"polluted1": "true"}}');
     const getMergeStrategy = () => undefined;
     let result = customDeepMerge(getMergeStrategy, {}, maliciousSource);
@@ -239,6 +257,7 @@ describe('customDeepMerge', () => {
   });
 
   it('should not overwrite with undefined', () => {
+    // 【補足】ソース側の値が undefined のキーは「未設定」とみなし、既存の値を消さない。
     const target = { a: 1 };
     const source = { a: undefined };
     const getMergeStrategy = () => undefined;

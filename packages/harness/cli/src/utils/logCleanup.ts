@@ -9,6 +9,10 @@ import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 import { getTaskOutputDir, isNodeError, runLogger } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: バックグラウンドタスク（バックグラウンド実行したシェルコマンド等）の
+// 出力ファイル（TaskOutput ディレクトリの *.output）のうち、最終更新から 7 日以上経ったものを削除する。
+// deferredStartupTasks.ts の runStartupCleanup() から起動時に（1 日 1 回程度）呼ばれる。
+// 結果の failed が 1 以上だと、呼び出し側は「完了」の印（センチネル）を更新せず次回再試行する。
 const RETENTION_PERIOD_MS = 7 * 24 * 60 * 60 * 1000; // 7 days （7 日間）
 
 export interface BackgroundLogCleanupResult {

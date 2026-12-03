@@ -53,6 +53,19 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+// 【補足】このファイルの役割: ツール実行結果（tool result）と、その出力の成果物（artifact = stdout/stderr 等のバイト列）を
+// 読み出す HTTP API の結合テスト。対象コントローラーは ManagedArtifactController（公開 API /v1/agents/...）と
+// ManagedToolDetailsController（Web Shell 向け /api/agent/web-shell/v1/tool-details/get）。
+// 前提データは ToolPublicationStoreTest.apiFixture() が作る: tenant-1 / session-1 に、run_shell_command の
+// 結果 1 件（stdout="abc"、stderr=空）が公開（publication）済みの状態。
+// 主な観点:
+// 1. 認証（actor 必須）・ワークスペース権限・テナント分離。権限が無い場合は 403 ではなく 404 にして存在自体を隠す。
+// 2. 元のバイト列の読み出し（HTTP Range / If-Match / If-Range による部分取得、Repr-Digest によるハッシュ提示）。
+// 3. 隔離（quarantine）・削除中セッションでは中身を隠すが、実行結果の事実（成功/失敗など）は残す。
+// 4. ツール詳細（入力引数・出力テキスト・構造化シェル結果）のサイズ上限・切り詰め・非公開フィールド除去。
+// 5. レスポンスが OpenAPI 定義（managed-agent-public-api.openapi.json）に適合すること（contract()）。
+// MockMvcBuilders.standaloneSetup で、Spring コンテキスト全体を起動せずコントローラーだけを組み立てている。
+// サブクラス ManagedToolDetailsMySqlIT が dataSource() を上書きし、同じテストを MySQL で再実行する。
 class ManagedArtifactApiIntegrationTest {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String ROOT = "/v1/agents/sessions/session-1";
@@ -63,6 +76,8 @@ class ManagedArtifactApiIntegrationTest {
     JsonNode stderr;
     String itemId;
 
+    // 【補足】各テストの前に、フィクスチャ（テスト用 DB とサンプルの公開済みツール結果）を作り直し、API を組み立て、
+    // stdout/stderr の成果物記述子（descriptor: id, revision, sha256 等）と、ツール呼び出しメッセージの itemId を取り出しておく。
     @BeforeEach
     void setup() {
         var source = dataSource();
@@ -75,10 +90,18 @@ class ManagedArtifactApiIntegrationTest {
                 .items().getFirst().itemId();
     }
 
+    // 【補足】null なら H2 のフィクスチャを使う。MySQL 版のサブクラスがこのメソッドを上書きして実 DB を差し込む（テンプレートメソッドパターン）。
     protected javax.sql.DataSource dataSource() {
         return null;
     }
 
+    // 【補足】API の組み立て。
+    // 1. ワークスペース workspace-1 を作り、reader と metadata-reader に READER 権限を付与する。
+    // 2. 一時的な Spring コンテキストを refresh→close している。【推測】Bean 定義が依存関係を満たして起動できることの確認のため。
+    // 3. 成果物ポリシー: 公開は常に許可、ただし元データの読み出し（readOriginal）は "reader" だけに許可する。
+    //    metadata-reader は「メタデータは見られるが中身は読めない」役として使う。
+    // 4. alwaysDo で、全レスポンスに「JSON の 200 応答は Cache-Control: private, no-store」を自動検査させる
+    //    （個人データを共有キャッシュやブラウザに残さないため）。
     void configureApi() {
         fixture.jdbc().update("INSERT INTO ma_workspace (tenant_id, workspace_id,"
                 + " workspace_generation, storage_id, display_name, config_ref, policy_ref, state)"
@@ -128,6 +151,8 @@ class ManagedArtifactApiIntegrationTest {
                 }).build();
     }
 
+    // 【補足】read_file が失敗した場合（エラー文のみ）でも、成果物（ma_artifact）や出力キャプチャが無くても、
+    // コミット済みのジャーナルからツール詳細を読めることを確認する。入力は file_path だけ公開され、offset/limit は返さない。
     @Test
     void readsCommittedFileErrorsWithoutAnArtifactPublication() throws Exception {
         savedDetails("read_file", "error", "Path must be relative to the Workspace.",
@@ -144,6 +169,7 @@ class ManagedArtifactApiIntegrationTest {
                         response.getResponse().getContentAsString()));
     }
 
+    // 【補足】保存済みのシェル出力テキストがそのまま返ること、出力が空文字の場合も null ではなく "" として区別されることを確認する。
     @Test
     void preservesSavedShellTextAndDistinguishesEmptyOutput() throws Exception {
         String text = "Command: printf sentinel\nDirectory: /workspace\nOutput: sentinel\nExit Code: 0";
@@ -157,6 +183,7 @@ class ManagedArtifactApiIntegrationTest {
                 .andExpect(jsonPath("$.output").value(""));
     }
 
+    // 【補足】output と error の両方がある場合、空行で連結して両方とも返す（どちらかを捨てない）ことを確認する。
     @Test
     void preservesBothSavedShellOutputAndFailureText() throws Exception {
         savedDetails("run_shell_command", JSON.createObjectNode().put("command", "false"),
@@ -165,6 +192,8 @@ class ManagedArtifactApiIntegrationTest {
                 .andExpect(jsonPath("$.output").value("saved stdout\n\nsaved failure"));
     }
 
+    // 【補足】上流（Harness 側）で既にプレビューが切り詰められていた場合、テキストが短くても truncated=true を保つ。
+    // previewTruncated フラグが直下にある形式と、capture オブジェクト内にある形式の両方を試す。
     @Test
     void preservesUpstreamTruncationForShortSavedShellPreviews() throws Exception {
         for (boolean nested : new boolean[] {false, true}) {
@@ -182,6 +211,8 @@ class ManagedArtifactApiIntegrationTest {
         }
     }
 
+    // 【補足】構造化シェル結果（resultDisplay の type=shell_result, version=1）があれば shellResult として返す。
+    // 終了コード・PID・シグナル・結果種別・通知・出力ファイルなどを含み、内部用の privateCaptureRef は外に出さない。
     @Test
     void readsSavedStructuredShellResultsThroughTheExistingDetailsRoute() throws Exception {
         var display = savedShellDisplay();
@@ -207,6 +238,8 @@ class ManagedArtifactApiIntegrationTest {
                         response.getResponse().getContentAsString()));
     }
 
+    // 【補足】タイムアウト（timed_out）・シグナル 15（SIGTERM）・上流での切り詰めを保持し、旧形式テキストが無ければ
+    // 表示用テキスト（text）を output に使うことを確認する。
     @Test
     void structuredShellResultsPreserveTimeoutSignalAndUpstreamTruncationWithoutLegacyText() throws Exception {
         var display = savedShellDisplay().put("outcome", "timed_out").put("signal", 15).put("truncated", true);
@@ -220,6 +253,9 @@ class ManagedArtifactApiIntegrationTest {
                 .andExpect(jsonPath("$.truncated").value(true));
     }
 
+    // 【補足】構造化シェル結果のテキスト系フィールド（text/output/error/notices）の合計を 8192 バイト・200 行以内に切り詰めつつ、
+    // 終了コードなどの実行メタデータは落とさないことを確認する。マルチバイト文字「界」を使い、UTF-8 の途中で切って
+    // 置換文字（U+FFFD）が出ていないことも確認している。
     @Test
     void boundsCombinedStructuredShellTextWithoutDroppingExecutionMetadata() throws Exception {
         var display = savedShellDisplay().put("text", "界\n".repeat(3000)).put("output", "界".repeat(5000))
@@ -248,6 +284,9 @@ class ManagedArtifactApiIntegrationTest {
         assertThat(lines).isLessThanOrEqualTo(200);
     }
 
+    // 【補足】構造化シェル結果が不正・未対応・不一致の場合は、shellResult を出さずに旧形式テキストへフォールバックする。
+    // 不正例: 未知のバージョン、巨大な数値、型違い、JS の安全な整数（2^53）超え、未知の outcome、上限超えの文字列・配列、
+    // 必須フィールド欠落。さらに呼び出し ID（callId）不一致や、シェル以外のツール（read_file）でも採用しない。
     @Test
     void malformedUnsupportedAndMismatchedShellDisplaysFallBackToText() throws Exception {
         var invalid = new java.util.ArrayList<JsonNode>();
@@ -274,6 +313,7 @@ class ManagedArtifactApiIntegrationTest {
         assertShellDisplayFallback("read_file", savedShellDisplay(), "model-1");
     }
 
+    // 【補足】ヘルパー: 前回のリソースを消して指定の表示データで保存し直し、旧テキストが返って shellResult が無いことを確認する。
     private void assertShellDisplayFallback(String tool, JsonNode display, String callId) throws Exception {
         fixture.jdbc().update("DELETE FROM ma_resource WHERE resource_id IN (?, ?)", "details-call", "details-result");
         savedDetails(tool, JSON.createObjectNode(), JSON.createObjectNode().put("output", "legacy text"), display, callId);
@@ -282,6 +322,7 @@ class ManagedArtifactApiIntegrationTest {
                 .andExpect(jsonPath("$.shellResult").doesNotExist());
     }
 
+    // 【補足】ヘルパー: 正しい形式の構造化シェル結果（shell_result v1）のサンプルを作る。各テストはこれを一部書き換えて使う。
     private com.fasterxml.jackson.databind.node.ObjectNode savedShellDisplay() {
         var display = JSON.createObjectNode().put("type", "shell_result").put("version", 1)
                 .put("text", "saved display text").put("output", "saved stdout").put("directory", "/workspace/project")
@@ -292,6 +333,8 @@ class ManagedArtifactApiIntegrationTest {
         return display;
     }
 
+    // 【補足】ツール詳細 API の認可: actor 無しは 401、他テナント・権限なしは 404（存在を隠す）、
+    // READER 権限があれば 200。権限を剥奪すると即座に 404 になる（キャッシュされた権限で読めてしまわない）。
     @Test
     void toolDetailsRequireActorAndCurrentWorkspaceGrant() throws Exception {
         savedDetails("read_file", "error", "private error");
@@ -305,6 +348,8 @@ class ManagedArtifactApiIntegrationTest {
         mvc.perform(asReader(toolDetails())).andExpect(status().isNotFound());
     }
 
+    // 【補足】廃止済みの設定 tool-details-enabled=false を Binder で後から流し込んでも、ツール詳細は引き続き読めることを確認する
+    // （古い設定ファイルが残っていても機能が勝手に止まらない）。
     @Test
     void toolDetailsIgnoreObsoleteDisableConfiguration() throws Exception {
         savedDetails("read_file", "error", "saved error");
@@ -317,6 +362,8 @@ class ManagedArtifactApiIntegrationTest {
                 .andExpect(jsonPath("$.output").value("saved error"));
     }
 
+    // 【補足】入力引数が大きすぎる場合は input を null にして省くが、出力が完全なら truncated=false のまま。
+    // 「入力の省略」と「出力の切り詰め」を混同しないことの確認。
     @Test
     void oversizedArgumentsDoNotMarkCompleteOutputAsTruncated() throws Exception {
         savedDetails("run_shell_command", "output", "complete output",
@@ -327,6 +374,8 @@ class ManagedArtifactApiIntegrationTest {
                 .andExpect(jsonPath("$.truncated").value(false));
     }
 
+    // 【補足】入力引数は許可リスト方式で公開: 型が合わない timeout や内部用 captureRef は返さない。
+    // また対応外のツール（MCP ツール mcp__private など）は詳細自体を 404 にする。
     @Test
     void toolDetailsExcludeUnsupportedToolsAndPrivateArgumentFields() throws Exception {
         savedDetails("run_shell_command", "output", "saved output",
@@ -341,6 +390,8 @@ class ManagedArtifactApiIntegrationTest {
         mvc.perform(asReader(toolDetails())).andExpect(status().isNotFound());
     }
 
+    // 【補足】ジャーナル上の記録が別プロンプトのもの（prompt_id 不一致）なら、似た記録で代用せず 404。
+    // 削除中（DELETING）のセッションも 404 にする。
     @Test
     void toolDetailsDoNotSubstituteAnotherPromptOrExposeDeletingSessions() throws Exception {
         savedDetails("read_file", "error", "private error");
@@ -350,6 +401,8 @@ class ManagedArtifactApiIntegrationTest {
         mvc.perform(asReader(toolDetails())).andExpect(status().isNotFound());
     }
 
+    // 【補足】長い出力は 8192 バイト以内に切り詰めて truncated=true。保存済みバイト列が改ざん・破損して
+    // ハッシュと一致しなければ 409 Conflict で拒否する（壊れたデータを黙って返さない）。
     @Test
     void boundsToolDetailsAndRejectsCorruptCommittedBytes() throws Exception {
         savedDetails("read_file", "output", "界".repeat(4000));
@@ -362,6 +415,8 @@ class ManagedArtifactApiIntegrationTest {
         mvc.perform(asReader(toolDetails())).andExpect(status().isConflict());
     }
 
+    // 【補足】64KiB を超えるメッセージは複数チャンク（managed-message-chunks）に分割保存されるが、それも読めること、
+    // ジャーナル行が 8MiB を超えると 413 Payload Too Large で拒否すること（メモリ枯渇の防止）を確認する。
     @Test
     void readsChunkedToolMessagesAndRefusesOversizedJournalRows() throws Exception {
         savedDetails("read_file", "output", "saved chunk\n".repeat(7000));
@@ -373,6 +428,11 @@ class ManagedArtifactApiIntegrationTest {
         mvc.perform(asReader(toolDetails())).andExpect(status().isPayloadTooLarge());
     }
 
+    // 【補足】ツール呼び出しと結果が別々のジャーナルトランザクション（リビジョン）にまたがり、メッセージ側が
+    // 古い方のシーケンス番号（sourceSequence）を保持しているケースの回帰テスト。【推測】O3 は投影（projection）処理の段階名。
+    // 1. 古いリビジョンには呼び出し行だけを残し、結果は新しいリビジョンにある状態にする。
+    // 2. sourceSequence を古い値にし、公開イベントの source_key から新しいシーケンスを辿れるようにする → 結果が読める。
+    // 3. sourceSequence を新しい値にし、公開イベントを消しても → 結果が読める。
     @Test
     void readsTheLaterCommittedMessageWhenO3KeptAnEarlierItemSequence() throws Exception {
         savedDetails("read_file", "error", "saved file error");
@@ -404,11 +464,16 @@ class ManagedArtifactApiIntegrationTest {
                 .andExpect(jsonPath("$.output").value("saved file error"));
     }
 
+    // 【補足】ヘルパー: Web Shell のツール詳細取得リクエスト（POST + JSON ボディ）を組み立てる。
     private MockHttpServletRequestBuilder toolDetails() {
         return post("/api/agent/web-shell/v1/tool-details/get").contentType(MediaType.APPLICATION_JSON)
                 .content(JSON.createObjectNode().put("sessionId", "session-1").put("itemId", itemId).toString());
     }
 
+    // 【補足】savedDetails は 4 つのオーバーロードで段階的に引数を補い、最終的に一番下のメソッドがテストデータを保存する。
+    // 保存内容: ツール呼び出し（functionCall）と結果（functionResponse）を Qwen Code の会話記録形式で作り、
+    // message.committed イベントとしてジャーナル行（ma_session_journal_tx）の record_bytes を上書きする。
+    // display を渡すと toolCallResult.resultDisplay（構造化シェル結果）も付ける。
     private void savedDetails(String tool, String field, String output) throws Exception {
         var input = JSON.createObjectNode();
         input.put("read_file".equals(tool) ? "file_path" : "command",
@@ -447,6 +512,8 @@ class ManagedArtifactApiIntegrationTest {
                 bytes, bytes.length, org.apache.commons.codec.digest.DigestUtils.sha256Hex(bytes));
     }
 
+    // 【補足】ヘルパー: 会話記録 1 件を ma_resource に保存し、それを参照する message.committed イベント JSON（1 行）を返す。
+    // 64KiB を超える場合は 60KiB ごとのパートに分割し、パート一覧（manifest）を別リソースとして保存する。
     private String detailsEvent(String role, JsonNode record) throws Exception {
         String id = record.path("uuid").asText();
         byte[] bytes = JSON.writeValueAsBytes(record);
@@ -468,6 +535,7 @@ class ManagedArtifactApiIntegrationTest {
         return JSON.createObjectNode().set("managedSession", event).toString();
     }
 
+    // 【補足】ヘルパー: バイト列を DB インライン（MYSQL_INLINE）のリソースとして SHA-256 付きで保存し、その参照（contentRef）を返す。
     private JsonNode detailsResource(String id, String kind, byte[] bytes) {
         String digest = org.apache.commons.codec.digest.DigestUtils.sha256Hex(bytes);
         fixture.jdbc().update("INSERT INTO ma_resource (tenant_id, workspace_id, session_id,"
@@ -479,6 +547,8 @@ class ManagedArtifactApiIntegrationTest {
                 .put("schemaVersion", 1).put("byteLength", bytes.length).put("digest", digest);
     }
 
+    // 【補足】ワークスペースに紐付かない（unbound）セッションでは、成果物機能を capabilities で false と公開し、
+    // 公開 API・Web Shell API のすべての成果物系ルートが artifact_not_found（404）になることを確認する。
     @Test
     void unboundReadableSessionHasNoArtifactCapabilityOrRoutes() throws Exception {
         fixture.jdbc().update("UPDATE ma_session SET workspace_id=NULL, workspace_generation=NULL, workspace_storage_id=NULL, cwd_relative=NULL, context_config_ref=NULL, context_revision=NULL, workspace_config_ref=NULL, workspace_policy_ref=NULL");
@@ -502,6 +572,9 @@ class ManagedArtifactApiIntegrationTest {
         }
     }
 
+    // 【補足】中身の読み出し時に、成果物カタログの存在確認（reader.available）は 1 回だけ行い、
+    // 権限ポリシー（readOriginal）は受付時とチャンク送出時の両方で（2 回以上）チェックされることを spy で確認する。
+    // 読み出し途中で権限が剥奪された場合にも止められるようにするため。
     @Test
     void contentAdmissionChecksCatalogOnceAndChunkGuardsStillRun() throws Exception {
         var reader = org.mockito.Mockito.spy(fixture.reader());
@@ -516,6 +589,8 @@ class ManagedArtifactApiIntegrationTest {
         org.mockito.Mockito.verify(policy, org.mockito.Mockito.atLeast(2)).readOriginal("tenant-1", "reader", "workspace-1", "session-1");
     }
 
+    // 【補足】成果物の読み出し可否が capabilities.artifacts として公開され、セッションが削除中になると false に変わること、
+    // READER には sessionClose（セッション終了）権限が無いことを確認する。
     @Test
     void advertisesConfiguredArtifactReadsUntilSessionDeletion() {
         assertThat(sessions.getPublicSession("tenant-1", "reader", "session-1").capabilities().artifacts()).isTrue();
@@ -527,6 +602,17 @@ class ManagedArtifactApiIntegrationTest {
         assertThat(sessions.getWebShellSession("tenant-1", "reader", "session-1").capabilities().artifacts()).isFalse();
     }
 
+    // 【補足】最も包括的なシナリオ。書き込み権を封印（seal）してセッションを CLOSED にした後でも、
+    // コミット済みの元バイト列を読めることを確認する。
+    // 1. tool-result: 実行・キャプチャ・配信状態が返り、内部識別子（publicationId, writerToken 等）は漏れない。
+    // 2. artifacts 一覧: stdout/stderr の 2 件。
+    // 3. content: Range で部分取得（206, Content-Range, Repr-Digest）、全体取得（200）、空の stderr（長さ 0）、
+    //    If-Match 不一致は 412、範囲外は 416。nosniff や no-transform ヘッダーも検査。
+    // 4. 読み出しで状態（SEALED）やイベント数が変化しない（読み取りは副作用なし）。
+    // 5. 応答をまとめた JSON を、Web Shell クライアント側のテストが使うフィクスチャファイル
+    //    （web-shell/client/components/managed/managed-tool-result.java-fixture.json）と比較し、
+    //    Java サーバーと TypeScript クライアントの間で形式がずれていないことを保証する。
+    //    システムプロパティ qwen.o3.fixture-output を指定すると、そのフィクスチャを再生成できる。
     @Test
     void exposesOriginalCommittedBytesAfterWriterSealAndSessionClose() throws Exception {
         new TransactionTemplate(fixture.manager()).executeWithoutResult(ignored ->
@@ -599,6 +685,11 @@ class ManagedArtifactApiIntegrationTest {
                 .isEqualTo(JSON.readTree(normalizeTimes(committed).toString()));
     }
 
+    // 【補足】3 段階のアクセス制御を区別して確認する:
+    // 1. 信頼できる actor（認証済み主体）が無い → 401 actor_required
+    // 2. ワークスペース権限が無い・他テナント・別セッション → 404（ETag も返さず存在を隠す）
+    // 3. 権限はあるが中身読み出しポリシーで不許可（metadata-reader）→ メタデータは 200、中身は 403
+    //    （不正な Range ヘッダーよりも権限チェックが先に評価される）
     @Test
     void distinguishesTrustedActorWorkspaceGrantAndOriginalContentPolicy() throws Exception {
         mvc.perform(bytes(stdout).header(TenantContextFilter.HEADER, "tenant-1"))
@@ -623,6 +714,8 @@ class ManagedArtifactApiIntegrationTest {
         mvc.perform(asReader(bytes(stdout))).andExpect(status().isNotFound());
     }
 
+    // 【補足】Web Shell 向けルート（POST + JSON）が公開 API と同じ保存データを返すこと、
+    // 一覧のページング（limit=1 → nextCursor → 次ページ）で重複なく取得できることを確認する。
     @Test
     void webShellRoutesUseTheSameStoredResultsAndBoundedCursor() throws Exception {
         mvc.perform(asReader(post("/api/agent/web-shell/v1/tool-results/get"))
@@ -662,6 +755,8 @@ class ManagedArtifactApiIntegrationTest {
                 .isNotEqualTo(firstPage.path("data").get(0).path("artifact").path("id"));
     }
 
+    // 【補足】最初の投影（projection）前に出力が隔離（quarantine: 安全でない等の理由で中身を公開停止）された場合、
+    // 実行結果の事実（成功・完了・コミット済み）は返すが、成果物・プレビューは空で、中身の読み出しも不可になることを確認する。
     @Test
     void quarantineBeforeFirstProjectionPreservesExecutionFactsWithoutContent() throws Exception {
         fixture = ToolPublicationStoreTest.quarantinedApiFixture();
@@ -680,6 +775,8 @@ class ManagedArtifactApiIntegrationTest {
                 .isTrue();
     }
 
+    // 【補足】公開後に隔離されると、成果物は unavailable・中身は 503 になるが、実行結果は success のまま。
+    // さらにセッションが削除中になると一覧・中身とも 404 になる。
     @Test
     void deletionAndQuarantineHideContentWithoutChangingExecutionFacts() throws Exception {
         fixture.jdbc().update("UPDATE ma_output_capture SET is_quarantined = TRUE WHERE publication_id = 'pub-1'");
@@ -694,6 +791,10 @@ class ManagedArtifactApiIntegrationTest {
         mvc.perform(asReader(bytes(stdout))).andExpect(status().isNotFound());
     }
 
+    // 【補足】入力検証のエラーコードが安定していること（クライアントがコードで分岐できるように）を確認する:
+    // limit 範囲外 → invalid_limit、壊れたカーソルや他テナント用カーソル → invalid_cursor、
+    // 不正な Range → invalid_range、複数範囲 → unsupported_range、revision 未指定 → revision_required。
+    // カーソルは Base64URL の JSON で、テナント等を埋め込んで他テナントでの流用を防いでいる。
     @Test
     void rejectsInvalidCursorLimitsAndRangesWithStableCodes() throws Exception {
         for (String limit : new String[] {"0", "101"}) {
@@ -732,6 +833,8 @@ class ManagedArtifactApiIntegrationTest {
                 .andExpect(jsonPath("$.error.code").value("revision_required"));
     }
 
+    // 【補足】HTTP の If-Range: 指定した ETag が一致すれば Range どおり部分応答（206）、
+    // 一致しなければ（内容が変わった可能性があるので）全体を 200 で返す、という RFC 9110 の仕様どおりかを確認する。
     @Test
     void ifRangeUsesTheWholeRepresentationWhenItsValidatorDoesNotMatch() throws Exception {
         mvc.perform(
@@ -749,6 +852,7 @@ class ManagedArtifactApiIntegrationTest {
                 .andExpect(header().doesNotExist("Content-Range"));
     }
 
+    // 【補足】権限の無い actor や他テナントには、成果物の存在だけでなくセッションの存在も隠す（session_not_found）。
     @Test
     void hidesMetadataFromActorsWithoutGrantsAndAllWebBodyRoutesFromForeignTenants()
             throws Exception {
@@ -782,6 +886,8 @@ class ManagedArtifactApiIntegrationTest {
         }
     }
 
+    // 【補足】OpenAPI 定義側の検証: capture_scope / reason_code に未知の値を入れると、スキーマ検証でエラーになる
+    // （列挙値が定義に明記されている）ことを確認する。
     @Test
     void contractRejectsUnknownCaptureScopesAndReasons() throws Exception {
         var result = fixture.results().findResult("tenant-1", "session-1", itemId).orElseThrow();
@@ -793,6 +899,8 @@ class ManagedArtifactApiIntegrationTest {
         }
     }
 
+    // 【補足】中身の読み出し準備（lease 取得）中にセッションが削除された競合ケース。内部エラー
+    // tool_output_session_retired（409）をそのまま返さず、外部には 404 として見せることを確認する（内部状態を漏らさない）。
     @Test
     void deletionDuringLeaseAdmissionPreservesPublicNotFound() {
         var reader = org.mockito.Mockito.spy(fixture.reader());
@@ -810,11 +918,14 @@ class ManagedArtifactApiIntegrationTest {
                         error -> assertThat(error.getStatus()).isEqualTo(org.springframework.http.HttpStatus.NOT_FOUND.value()));
     }
 
+    // 【補足】ヘルパー: 成果物の中身取得リクエスト（GET .../content?revision=...）を作る。revision は必須パラメータ。
     private static MockHttpServletRequestBuilder bytes(JsonNode artifact) {
         return get(ROOT + "/artifacts/" + artifact.path("id").asText() + "/content")
                 .param("revision", artifact.path("revision").asText());
     }
 
+    // 【補足】ヘルパー: OpenAPI 定義で operationId の 200 応答スキーマが期待のコンポーネントを参照していること、
+    // 実際の JSON 応答がそのスキーマに適合することを検証する。
     private static void contract(String operationId, String component, String json)
             throws Exception {
         var contract = OpenApiContract.load();
@@ -825,6 +936,8 @@ class ManagedArtifactApiIntegrationTest {
         assertThat(contract.validate(schema, JSON.readTree(json))).isEmpty();
     }
 
+    // 【補足】ヘルパー: バイナリ応答が OpenAPI 定義の必須ヘッダー（ETag, Repr-Digest 等）を備えていることを検証する。
+    // 206（部分応答）では Content-Range あり、200 では Content-Range なしで Connection: close になる。
     private static void binaryContract(
             org.springframework.mock.web.MockHttpServletResponse response) {
         var contract = OpenApiContract.load();
@@ -859,6 +972,7 @@ class ManagedArtifactApiIntegrationTest {
         }
     }
 
+    // 【補足】"abc" の SHA-256 を RFC 9530 の Repr-Digest ヘッダー形式（sha-256=:Base64:）で返す。
     private static String reprDigest() throws Exception {
         return "sha-256=:"
                 + Base64.getEncoder()
@@ -868,6 +982,7 @@ class ManagedArtifactApiIntegrationTest {
                 + ":";
     }
 
+    // 【補足】フィクスチャ比較用に、毎回変わる時刻とイベント ID を固定値に置き換える（再帰的に JSON 全体を走査）。
     private static JsonNode normalizeTimes(JsonNode value) {
         JsonNode copy = value.deepCopy();
         if (copy.isObject()) {
@@ -892,10 +1007,12 @@ class ManagedArtifactApiIntegrationTest {
         return copy;
     }
 
+    // 【補足】ヘルパー: tenant-1 の reader（中身まで読める権限）としてリクエストする。
     private static MockHttpServletRequestBuilder asReader(MockHttpServletRequestBuilder request) {
         return asActor(request, "tenant-1", "reader");
     }
 
+    // 【補足】ヘルパー: テナントヘッダーと認証済み actor（Principal）を付ける。
     private static MockHttpServletRequestBuilder asActor(MockHttpServletRequestBuilder request, String tenant, String actor) {
         return request.header(TenantContextFilter.HEADER, tenant).principal(new AuthenticatedTenantActor() {
             public String getName() { return actor; }

@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 存在しないスラッシュコマンドが入力されたときに「もしかして /update ?」
+// のような候補を出すための、文字列の近さ（編集距離）計算。
+// 主な呼び出し元: nonInteractiveCliCommands.ts、commands/index.ts の findClosestCommand()。
+
 /**
  * Optimal-string-alignment (OSA) edit distance between two strings.
  *
@@ -31,6 +35,10 @@ export function damerauLevenshtein(a: string, b: string): number {
     return rows;
   }
 
+  // 【補足】動的計画法（DP）の表。dp[i][j] は「a の先頭 i 文字」を「b の先頭 j 文字」に変える最小編集回数。
+  // 1 行目と 1 列目は空文字との距離（＝文字数）で初期化する。
+  // `dp[i]![j]!` の `!` は「undefined ではない」とコンパイラに伝える非 null アサーション
+  // （noUncheckedIndexedAccess 設定下では配列アクセスが undefined になりうる型になるため）。
   const dp: number[][] = Array.from({ length: rows + 1 }, (_, i) =>
     Array.from({ length: cols + 1 }, (__, j) => (i === 0 ? j : j === 0 ? i : 0)),
   );
@@ -39,9 +47,9 @@ export function damerauLevenshtein(a: string, b: string): number {
     for (let j = 1; j <= cols; j++) {
       const cost = a[i - 1] === b[j - 1] ? 0 : 1;
       dp[i]![j] = Math.min(
-        dp[i - 1]![j]! + 1, // deletion （削除）
-        dp[i]![j - 1]! + 1, // insertion （挿入）
-        dp[i - 1]![j - 1]! + cost, // substitution （置換）
+        dp[i - 1]![j]! + 1, // deletion （削除する）
+        dp[i]![j - 1]! + 1, // insertion （挿入する）
+        dp[i - 1]![j - 1]! + cost, // substitution （置き換える）
       );
       if (
         i > 1 &&
@@ -79,6 +87,7 @@ export function findClosestCommand(
   candidates: ReadonlyArray<{ name: string; aliases?: readonly string[] }>,
   options: { maxEditDistance?: number } = {},
 ): string | undefined {
+  // 【補足】既定の許容距離は 1（1 文字の誤字・脱字・入れ替えまで）。大きくすると無関係な候補が出やすくなる。
   const maxEditDistance = options.maxEditDistance ?? 1;
   const names = candidates.flatMap((candidate) => [
     candidate.name,

@@ -22,9 +22,24 @@ import org.springframework.stereotype.Service;
 import java.util.List;
 import java.util.Set;
 
+// 【補足】このファイルの役割: セッションの「復旧ビュー（recovery view）」を判定するサービス。
+// サーバー再起動・Harness 障害・ターンの異常終了などの後、そのセッションで次のターンを始めてよいか、
+// まだ復旧中か、運用者（operator）の介入が必要かを、永続状態と Harness の証拠（evidence）から決める。
+// - 呼び出し元:
+//     query()/recheck(): server の api/PublicAgentController・WebShellAgentController（session-recovery API）
+//     projection(): ManagedAgentService（セッション情報の応答に復旧状態を埋め込むとき）
+// - 判定結果 SessionRecovery の state:
+//     ready              … 次のターンを開始してよい
+//     recovering         … ターンが実行中 / 決着待ち（待てば進む）
+//     awaiting_evidence  … 判定に必要な証拠がまだ揃っていない
+//     cleanup_pending    … 入力は確定済みで、後処理（cleanup）だけ残っている
+//     operator_required  … 自動では進めない。運用者の再検査（recheck）・取り消し・新セッションでの続行が必要
+// - 判断材料: DB のターン記録（TurnRecord）、ジャーナルのヘッド（HeadRecovery: 封印/印/投影の版）、
+//   Harness からの復旧状態（RecoveryStatus）。複数レプリカで同じ答えになるよう、可能な限り永続状態を優先する。
 @Service
 public class SessionRecoveryService {
     private static final Logger LOG = LoggerFactory.getLogger(SessionRecoveryService.class);
+    // 【補足】ACTIVE=実行中とみなすターン状態、TERMINAL=終了済みの状態、STATES=Harness が返してよい復旧状態の一覧。
     private static final Set<String> ACTIVE = Set.of("ACCEPTED", "RUNNING", "CANCELLING");
     private static final Set<String> TERMINAL = Set.of("COMPLETED", "FAILED", "CANCELLED");
     private static final Set<String> STATES = Set.of("recovering", "awaiting_evidence",
@@ -46,16 +61,24 @@ public class SessionRecoveryService {
         this.journals = journals;
     }
 
+    // 【補足】復旧ビューの照会（閲覧権限があれば誰でも可）。
     public SessionRecovery query(String tenantId, String actorId, String sessionId) {
         SessionRecord session = sessions.requireReadableSession(tenantId, actorId, sessionId);
         return inspect(session, actorId, true);
     }
 
+    // 【補足】セッション応答に埋め込む用。単に「ターン実行中」なだけなら復旧情報としては出さない（null）。
     SessionRecovery projection(SessionRecord session, String actorId) {
         SessionRecovery recovery = inspect(session, actorId, true);
         return "turn_active".equals(recovery.reasonCode()) ? null : recovery;
     }
 
+    // 【補足】運用者による「再検査（recheck）」。止まった復旧作業をもう一度動かす。手順:
+    //   1. 閲覧権限と復旧運用者権限を確認。指定 turnId が最新ターンと違えば 409（画面が古い）
+    //   2. 既に ready ならそのまま返す。再検査できる作業が無ければ 409
+    //   3. ターンが終了済み → Harness に後処理の再検査を依頼（受理前に取り消されたターンは、証拠から対象を得る）
+    //      ターンが実行中 → HarnessCoordinator.recheckRecovery() で実行の復旧を再試行し、だめなら後処理の再検査を試す
+    //   4. 最後にビューを判定し直し、何も再検査できず ready でもなければ 409
     public SessionRecovery recheck(String tenantId, String actorId,
             String sessionId, String turnId) {
         SessionRecord session = sessions.requireReadableSession(tenantId, actorId, sessionId);
@@ -131,6 +154,7 @@ public class SessionRecoveryService {
         }
     }
 
+    // 【補足】最新のセッション状態でビューを判定し直し、対象ターンが変わっていれば 409 にする（競合検出）。
     private SessionRecovery targetRecovery(SessionRecord session, String actorId, String turnId) {
         SessionRecord current = sessions.requireReadableSession(session.tenantId(), actorId, session.sessionId());
         SessionRecovery recovery = inspect(current, actorId, false);
@@ -141,6 +165,17 @@ public class SessionRecoveryService {
         return recovery;
     }
 
+    // 【補足】復旧ビュー判定の本体。上から順に条件を調べ、最初に当てはまったものを返す（早期 return の連鎖）:
+    //   1. セッションが ACTIVE でない → operator_required(session_not_active)
+    //   2. Harness を使った形跡があるのにジャーナルのヘッドが無い → operator_required(証拠なし)
+    //   3. ヘッドが READY でない → operator_required(ヘッドの理由)
+    //   4. まだ何も始まっていない初期状態（ターンなし等）でジャーナルも初期のまま → ready
+    //   5. ターン実行中で復旧の意図（取り消し中・復旧ブロック）が無い → recovering(turn_active)
+    //   6. ターン実行中（復旧ブロック等）→ 決着記録があれば recovering、無ければ awaiting_evidence
+    //   7. ジャーナルが封印済み（SEALED）なら、投影が最新か・ウェイク入力が無いと証明済みか・未決着の作業が無いかで ready 判定
+    //   8. Harness から証拠を取得（未接続なら接続せずに調べる unattached 版）し、証拠に基づいて state を決める
+    // publicView=true は API 照会からの呼び出しで、未接続 Harness への照会を許す。
+    // 戻り値の actions（recheck / cancel / continueInNewSession）は、利用者に提示してよい操作を表す。
     private SessionRecovery inspect(SessionRecord session, String actorId, boolean publicView) {
         TurnRecord turn = latest(session);
         boolean operator = operator(session, actorId);
@@ -290,6 +325,8 @@ public class SessionRecoveryService {
                 turn, false, recheck, cancel);
     }
 
+    // 【補足】接続中の Harness に復旧状態を問い合わせる。応答のプロンプト ID が対象と食い違えば、または失敗したら null
+    // （＝証拠なし）。例外を握りつぶすのは、証拠が取れないこと自体を「判定材料が無い」状態として扱うため。
     private RecoveryStatus evidence(SessionRecord session, TurnRecord turn) {
         String target = recoveryPrompt(turn);
         try {
@@ -300,6 +337,7 @@ public class SessionRecoveryService {
         }
     }
 
+    // 【補足】セッションを接続（attach）していない Harness に問い合わせる版。読めなければ awaiting_evidence の仮の証拠を返す。
     private RecoveryStatus unattachedEvidence(SessionRecord session, TurnRecord turn) {
         String target = recoveryPrompt(turn);
         try {
@@ -323,17 +361,21 @@ public class SessionRecoveryService {
         return turn == null || cancelledBeforeAdmission(turn) ? null : turn.promptId();
     }
 
+    // 【補足】証拠が「入力確定済みで後処理だけ残っており、続行可能で、対象プロンプト ID がある」ことを示すか。
     private static boolean hasCleanupTarget(RecoveryStatus evidence) {
         return evidence != null && "cleanup_pending".equals(evidence.state())
                 && evidence.inputSettled() && evidence.continuationReady()
                 && StringUtils.isNotBlank(evidence.promptId());
     }
 
+    // 【補足】Harness に送信を試みる前に（送信試行なし・イベント epoch なし）取り消されたターンか。
+    // このターンは Harness 側に痕跡が無いので、ローカルで取り消しが完結している。
     private static boolean cancelledBeforeAdmission(TurnRecord turn) {
         return turn != null && "CANCELLED".equals(turn.status())
                 && !turn.submissionAttempted() && turn.harnessEventEpoch() == null;
     }
 
+    // 【補足】セッションの最新ターンを読む。一覧には出るのに本体が読めない場合は 503（証拠が読めない）。
     private TurnRecord latest(SessionRecord session) {
         TurnSummary latest = store.findLatestTurns(session.tenantId(),
                 List.of(session.sessionId())).get(session.sessionId());
@@ -343,6 +385,7 @@ public class SessionRecoveryService {
                                 "recovery_evidence_unavailable", "The recovery evidence is unavailable."));
     }
 
+    // 【補足】この利用者が復旧運用者の権限を持ち、かつセッションが ACTIVE か（権限が無ければ例外を false に変換）。
     private boolean operator(SessionRecord session, String actorId) {
         try {
             sessions.requireRecoveryOperator(session, actorId);
@@ -352,6 +395,8 @@ public class SessionRecoveryService {
         }
     }
 
+    // 【補足】recoveryIntent: 実行中ターンが「復旧処理の対象」か（取り消し中、または Harness/ランタイム/ワークフローの
+    // 復旧ブロックのエラーコード付き）。recheckIntent: そのうち運用者の再検査で動かせるもの（取り消し中かランタイム復旧ブロック）。
     private static boolean recoveryIntent(TurnRecord turn) {
         return turn != null && ACTIVE.contains(turn.status())
                 && ("CANCELLING".equals(turn.status())
@@ -366,6 +411,8 @@ public class SessionRecoveryService {
                         || TurnExecutionStore.RUNTIME_RECOVERY_BLOCKED.equals(turn.errorCode()));
     }
 
+    // 【補足】判定結果を組み立てる。次のターンが許可されない場合は「新しいセッションで続ける」操作を常に提示する。
+    // 再検査可能な実行中ターンでは、次に再検査してよい時刻（retryAfter）を nextRecheckAt に入れる。
     private static SessionRecovery view(String state, String reason, TurnRecord turn,
             boolean nextTurnAllowed, boolean recheck, boolean cancel) {
         return new SessionRecovery(state, reason, turn == null ? null : turn.turnId(),

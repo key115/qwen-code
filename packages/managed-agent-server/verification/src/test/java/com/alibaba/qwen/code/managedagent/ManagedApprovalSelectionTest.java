@@ -41,6 +41,17 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+// 【補足】このファイルの役割: 「セッション作成時」に承認モード（approval mode）を選ぶ機能の検証。
+// （作成後の変更は ManagedApprovalChangeTest が担当）
+// 承認モード: default=ツール使用のたびに確認 / auto-edit=ファイル編集は自動承認 / yolo=すべて自動承認。
+// 主な観点:
+// - デプロイ設定（シェル実行を許可するか）によって選べるモードが変わる。シェル有効時は yolo を出さない
+//   （任意コマンドを無確認で実行させないため）。
+// - 不正なモードではセッションを一切作らない（DB に行を残さない）。
+// - 冪等キーによる再送は、設定が変わった後でも最初に受け付けた内容（モード・ダイジェスト）で応答する。
+// - エージェント定義（独自エージェント）のモードは固定で、作成時に上書きできない。
+// - HTTP API（MockMvc で実サーバーなしに Spring MVC を呼ぶ）での認証・テナント境界のチェック。
+// ストアは各テストが store() で個別に組み立て、設定を変えた「別デプロイ」を模擬している。
 @SpringBootTest(
         properties = {
             "spring.datasource.url=jdbc:h2:mem:approval-selection;MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE",
@@ -51,6 +62,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         })
 @AutoConfigureMockMvc
 class ManagedApprovalSelectionTest {
+    // 【補足】Web Shell 向け REST API のベースパス。各エンドポイントは POST + JSON ボディで呼ぶ形式。
     private static final String BASE = "/api/agent/web-shell/v1";
     @Autowired private @Qualifier("managedJdbcTemplate") JdbcTemplate jdbc;
     @Autowired private ObjectMapper json;
@@ -60,6 +72,7 @@ class ManagedApprovalSelectionTest {
     @Qualifier("managedAgentTransactionManager")
     @Autowired private PlatformTransactionManager manager;
 
+    // 【補足】ファイル操作のみ（シェル無効）の構成では 3 つのモードすべてが選べ、選んだモードがセッションに保存されることを確認する。
     @ParameterizedTest
     @ValueSource(strings = {"default", "auto-edit", "yolo"})
     void filesPersistTheSelectedMode(String mode) {
@@ -72,6 +85,10 @@ class ManagedApprovalSelectionTest {
                 .isEqualTo(mode);
     }
 
+    // 【補足】シェル有効の構成では「コマンド実行の承認」を残すモード（default, auto-edit）だけを提示し、
+    // yolo を指定した作成は unsupported_approval_mode で拒否されることを確認する。
+    // シェルは任意コマンドを実行できるため、無確認（yolo）にするとホストを壊されるリスクがある。
+    // ツールプロファイルが hosted-workspace-shell/1 になることも確認している。
     @ParameterizedTest
     @ValueSource(strings = {"default", "auto-edit"})
     void shellOffersOnlyModesThatKeepCommandApproval(String mode) {
@@ -91,6 +108,9 @@ class ManagedApprovalSelectionTest {
                                 assertThat(error.getCode()).isEqualTo("unsupported_approval_mode"));
     }
 
+    // 【補足】未対応・不正なモード（auto, plan, 空文字, 大文字の DEFAULT, 未知の値）は拒否され、
+    // ma_session に 1 行も作られないことを確認する（中途半端なセッションが残らない＝fail closed）。
+    // 大文字 "DEFAULT" を拒否するのは、大小文字を区別した厳密な一致で判定していることの確認。
     @ParameterizedTest
     @ValueSource(strings = {"auto", "plan", "", "DEFAULT", "unknown"})
     void unsupportedModesNeverCreateARegistrySession(String mode) {
@@ -108,6 +128,10 @@ class ManagedApprovalSelectionTest {
                 .isZero();
     }
 
+    // 【補足】冪等な再送の検証。files 構成で作ったセッションを、シェル構成（yolo 不可）に変わった後に同じキーで再送しても、
+    // 1. 同じセッション ID が返り、保存済みのモード yolo はそのまま（再送は新しい設定で再検証しない）。
+    // 2. モード省略で作ったもの（omitted）も、省略のまま再送すれば同じ ID が返る。
+    // 3. 同じキーで別のモードを送ると、リクエストダイジェスト（内容のハッシュ）が違うので idempotency_conflict。
     @Test
     void replayKeepsModeAndOldDigestAfterDeploymentChanges() {
         String tenant = workspace();
@@ -133,6 +157,11 @@ class ManagedApprovalSelectionTest {
                         error -> assertThat(error.getCode()).isEqualTo("idempotency_conflict"));
     }
 
+    // 【補足】エージェント定義 "model" のモードは定義側で固定され、選択肢はそのモード 1 つだけ。
+    // 1. 定義が default のとき、auto-edit を指定した作成は拒否される。
+    // 2. その後、定義を auto-edit に更新（リビジョン 2）しても、最初のキーの再送は当時のセッション（リビジョン 1 に固定＝pin）を返す。
+    // 3. 新規作成の選択肢は最新リビジョンの auto-edit だけになる。
+    // 4. 他テナントからはこの定義が見えない（agent_not_found）。テナント分離の確認。
     @Test
     void definitionPolicyIsFixedAndReplaysItsOriginalPin() throws Exception {
         String tenant = workspace();
@@ -171,6 +200,12 @@ class ManagedApprovalSelectionTest {
                         error -> assertThat(error.getCode()).isEqualTo("agent_not_found"));
     }
 
+    // 【補足】HTTP API のチェック:
+    // 1. 認証済みアクター（principal）が無いと 401 actor_required。
+    // 2. 正しいアクターなら、既定モード yolo と 3 つの選択肢が返る。
+    // 3. ヘッダーのテナント ID と、認証されたアクターのテナントが食い違うと 403 actor_scope_mismatch
+    //    （ヘッダー偽装で他テナントを操作されるのを防ぐ）。
+    // 4. ワークスペース一覧の capabilities に approvalModeSelection=true が載り、クライアントが機能の有無を判断できる。
     @Test
     void optionsRequireActorAndAdvertiseCompatibility() throws Exception {
         String tenant = workspace();
@@ -208,6 +243,10 @@ class ManagedApprovalSelectionTest {
                 .andExpect(jsonPath("$.capabilities.approvalModeSelection").value(true));
     }
 
+    // 【補足】HTTP API 経由の作成と取得:
+    // 1. ワークスペースを指定して auto-edit で作成すると 202 Accepted（非同期受付）、取得すると auto-edit が返る。
+    // 2. ワークスペース未指定（unbound）かつアクター無しのセッションではモード選択は不可（400 unsupported_approval_mode）。
+    // 3. モードを指定しない旧来形式（legacy）の作成では、取得結果に approvalMode フィールド自体が出ない。
     @Test
     void apiReadsTheSavedModeAndRejectsUnboundSelection() throws Exception {
         String tenant = workspace();
@@ -265,6 +304,9 @@ class ManagedApprovalSelectionTest {
                 .andExpect(jsonPath("$.approvalMode").doesNotExist());
     }
 
+    // 【補足】AgentStateStore インターフェースの default メソッドが、承認モード指定付きの作成要求に対して
+    // UnsupportedOperationException を投げることを確認する（CALLS_REAL_METHODS で default 実装を実際に呼ぶ）。
+    // 選択機能を実装していない古いストアが、指定モードを黙って無視してセッションを作る事故を防ぐ（fail closed）。
     @Test
     void storeImplementationsWithoutSelectionFailClosed() {
         AgentStateStore legacy = mock(AgentStateStore.class, CALLS_REAL_METHODS);
@@ -283,6 +325,7 @@ class ManagedApprovalSelectionTest {
                 .isInstanceOf(UnsupportedOperationException.class);
     }
 
+    // 【補足】テスト用ヘルパー: ランダムなテナント ID でワークスペース "ws" を作り、"actor" を OWNER にして、そのテナント ID を返す。
     private String workspace() {
         String tenant = UUID.randomUUID().toString();
         jdbc.update(
@@ -298,6 +341,7 @@ class ManagedApprovalSelectionTest {
         return tenant;
     }
 
+    // 【補足】テスト用ヘルパー: シェル有効/無効と既定の承認モードを指定してストアを組み立てる（＝デプロイ設定の違いを模擬）。
     private ManagedAgentStore store(boolean shell, String mode) {
         var properties = new ManagedAgentProperties();
         properties.getHarness().setWorkspaceFilesEnabled(true);
@@ -309,6 +353,7 @@ class ManagedApprovalSelectionTest {
         return result;
     }
 
+    // 【補足】テスト用ヘルパー: 指定ストア上のサービスでワークスペースセッションを作成する。mode が null なら「モード未指定」。
     private CommandAdmission create(
             ManagedAgentStore store, String tenant, String key, String agent, String mode) {
         var service =
@@ -334,6 +379,7 @@ class ManagedApprovalSelectionTest {
                                         mode));
     }
 
+    // 【補足】テスト用ヘルパー: エージェント "model" の定義を作成（初回）または更新（2 回目以降、リビジョン 2）する。
     private void define(String tenant, String mode) throws Exception {
         String body =
                 "{\"model\":{},\"instructions\":\"\",\"tools\":[{\"type\":\"hosted_profile\",\"profile\":\"hosted-workspace-files/1\"}],"
@@ -354,6 +400,8 @@ class ManagedApprovalSelectionTest {
         return new TransactionTemplate(manager);
     }
 
+    // 【補足】テスト用ヘルパー: 認証済みのアクターを表す Principal を作る（MockMvc の .principal() に渡す）。
+    // Java の匿名クラスでインターフェースをその場で実装している。
     private static AuthenticatedTenantActor actor(String tenant) {
         return new AuthenticatedTenantActor() {
             public String getName() {

@@ -9,6 +9,9 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { resolvePath } from './resolvePath.js';
 
+// 【補足】このファイルの役割: ディレクトリパスの入力補完（Tab 補完）候補を返す。
+// 主な呼び出し元: ui/commands/addDirCommand.tsx（/add-dir）、ui/components/shared/DirectoryPathInput.tsx。
+
 /**
  * Returns sub-directory candidates that complete a user-typed path fragment.
  *
@@ -38,6 +41,13 @@ export function getDirectoryCompletions(
   partialArg: string,
   cwd: string = process.cwd(),
 ): string[] {
+  // 【補足】処理の流れ（例: cwd=/home/u、入力 "./sr"）:
+  //  1. resolvePath() で ~ や %USERPROFILE% を展開し、相対なら cwd と結合 → /home/u/sr
+  //  2. 末尾が区切り文字でなく、そのパスが存在しなければ「途中まで入力した名前」とみなし、
+  //     親ディレクトリ /home/u を検索し、"sr" を前方一致の接頭辞にする。
+  //     存在する（または末尾が /）なら、そのディレクトリ直下の全サブディレクトリが候補。
+  //  3. 隠しディレクトリ（. 始まり）を除いたディレクトリだけを残し、入力と同じ形式（絶対/相対）で返す → ["src"]
+  // 同期 API（existsSync/readdirSync）を使っているのは、キー入力ごとの補完で結果をすぐ返すため。
   try {
     const expanded = resolvePath(partialArg);
     const base = path.isAbsolute(expanded)

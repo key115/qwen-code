@@ -34,11 +34,24 @@
 //! 5. 境界が一致しない場合、タイトルが一つだけ一致すれば
 //! 確度を Heuristic（読み取り専用）に落とす。それ以外は None。
 
+// 【補足】このファイルの役割: OS が見ている「ネイティブウィンドウ」（pid + window_id）と、
+// Chrome DevTools Protocol（CDP）が見ている「ページターゲット（タブ）」を結び付ける判定ロジック。
+// エージェントがスクリーンショット等で指定したウィンドウに対して、誤って別のブラウザー
+// ウィンドウを操作しないための安全装置である。
+// - 主な呼び出し元: browser/engine.rs のバインド処理（correlate() →
+//   必要に応じ cardinality_exact_candidate() → selected_tab_target_id()）。
+// - 結果の BindingQuality（types.rs）は、Exact なら変更操作可、Heuristic なら読み取り専用、
+//   として後続のツール全体の権限判定に影響する。
+// - I/O を一切行わない純粋関数だけなので、下部のテストで網羅的に検証している。
+
 use super::types::{BindingQuality, NativeWindowInfo, Rect};
 
 /// One CDP page target with its resolved CDP window geometry.
 ///
 /// 解決済みの CDP ウィンドウの位置とサイズを持つ、一つの CDP ページターゲット。
+// 【補足】engine.rs の window_candidates() が CDP から集めた情報を詰めたもの。
+// `#[derive(...)]` は Debug 表示・複製・等値比較の実装を自動生成する属性
+// （Java の toString/clone/equals を自動生成するイメージ）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct CdpWindowCandidate {
     pub cdp_target_id: String,
@@ -58,6 +71,8 @@ pub struct CdpWindowCandidate {
 /// Outcome of correlating one native window against the CDP candidates.
 ///
 /// 一つのネイティブウィンドウと各 CDP 候補を照合した結果。
+// 【補足】engine.rs ではこの結果で分岐し、Ambiguous なら BrowserBindingAmbiguous、
+// None（かつ件数による確定もできない）なら BrowserWrongTargetRefused として拒否する。
 #[derive(Debug, Clone, PartialEq)]
 pub enum BindingOutcome {
     Bound {
@@ -87,6 +102,9 @@ pub fn embedded_single_page_candidate(
     candidates: &[CdpWindowCandidate],
     is_only_exact_native_window: Option<bool>,
 ) -> Option<CdpWindowCandidate> {
+    // 【補足】`cond.then(|| value)` は「cond が true なら Some(value)、false なら None」を返す
+    // Rust の bool メソッド。4 条件（候補 1 件・ウィンドウ ID なし・境界なし・ネイティブ側も 1 枚）
+    // をすべて満たすときだけ候補を返す。
     let candidate = candidates.first()?;
     (candidates.len() == 1
         && candidate.cdp_window_id.is_none()
@@ -115,6 +133,9 @@ pub fn cardinality_exact_candidate(
     if let Some(candidate) = embedded_single_page_candidate(candidates, Some(true)) {
         return Some(candidate);
     }
+    // 【補足】タブを CDP ウィンドウ単位にまとめた結果が 1 つだけで、しかもウィンドウ ID が
+    // 確認できていれば、「ネイティブ 1 枚 ↔ CDP 1 枚」の一対一対応とみなす。
+    // engine.rs では correlate() が Heuristic / None だったときの救済として呼ばれる。
     let representatives = window_representatives(native_title, candidates);
     (representatives.len() == 1 && representatives[0].cdp_window_id.is_some())
         .then(|| representatives[0].clone())
@@ -147,6 +168,9 @@ pub fn selected_tab_target_id<'a>(
     candidates: &'a [CdpWindowCandidate],
     cdp_window_id: Option<i64>,
 ) -> Option<&'a str> {
+    // 【補足】まず対象ウィンドウに属するタブだけを抜き出す。ウィンドウ ID が無い
+    // （埋め込み Chromium の）場合は、ウィンドウ ID を持たない候補同士を同じグループとみなす。
+    // `<'a>` はライフタイム注釈で、戻り値の &str が candidates の中身を借用していることを示す。
     let tabs = candidates
         .iter()
         .filter(|candidate| match cdp_window_id {
@@ -182,6 +206,12 @@ fn window_representatives(
     native_title: &str,
     candidates: &[CdpWindowCandidate],
 ) -> Vec<CdpWindowCandidate> {
+    // 【補足】処理の流れ（例: 同じウィンドウ 1 に "Mail" と "Docs" のタブがあり、
+    // ネイティブのタイトルが "Docs - Chrome" の場合）:
+    //   1. "Mail" が先に来れば、ウィンドウ 1 の代表としていったん登録する。
+    //   2. "Docs" は同じウィンドウ 1 に属し、既存代表 "Mail" はタイトル不一致で "Docs" は一致
+    //      するため、代表を "Docs" に差し替える。
+    //   3. 結果はウィンドウ 1 の代表 1 件（"Docs"）となる。
     let mut representatives: Vec<CdpWindowCandidate> = Vec::new();
     for candidate in candidates {
         let Some(window_id) = candidate.cdp_window_id else {
@@ -215,6 +245,12 @@ pub fn correlate(
     candidates: &[CdpWindowCandidate],
     tolerance: f64,
 ) -> BindingOutcome {
+    // 【補足】geometry_exact が false（OS がウィンドウ座標を正確に保証できない）なら、
+    // 境界一致を一切使わずタイトル照合だけ（= 最大でも Heuristic）に落とす。
+    // 以下の match は bounds_matches の件数で分岐する:
+    //   1 件 → ウィンドウ ID があれば Exact、無ければ None
+    //   0 件 → タイトルのみで判定（Heuristic / Ambiguous / None）
+    //   2 件以上 → タイトルで一意に絞れれば Exact、絞れなければ Ambiguous
     let candidates = window_representatives(&native.title, candidates);
     let bounds_matches: Vec<&CdpWindowCandidate> = if native.geometry_exact {
         candidates
@@ -270,9 +306,12 @@ pub fn correlate(
 
 #[cfg(test)]
 mod tests {
+    // 【補足】correlate() などの照合規則を、架空のウィンドウ・タブ（ヘルパー native/cand）で
+    // 網羅的に検証するテスト群。「確信が持てないときは Exact にしない」ことが主眼。
     use super::*;
     use crate::browser::types::{NativeOwnershipMethod, NativeOwnershipProof};
 
+    // 【補足】pid 42 / window 7 の、座標が正確なネイティブウィンドウを作るヘルパー。
     fn native(title: &str, bounds: Rect) -> NativeWindowInfo {
         NativeWindowInfo {
             pid: 42,
@@ -288,26 +327,31 @@ mod tests {
         }
     }
 
+    // 【補足】CDP ウィンドウ ID=1 に属する通常のタブ候補を作るヘルパー。
     fn cand(id: &str, title: &str, bounds: Rect) -> CdpWindowCandidate {
         CdpWindowCandidate {
             cdp_target_id: id.into(),
             cdp_window_id: Some(1),
             title: title.into(),
             url: format!("https://example.test/{id}"),
+            // 【補足】url は照合に使われないため、ID から作ったダミー値で十分。
             bounds: Some(bounds),
         }
     }
 
+    // 【補足】ウィンドウ API を持たない埋め込み Chromium のタブ候補（ID・境界なし）を作るヘルパー。
     fn embedded_cand(id: &str, title: &str) -> CdpWindowCandidate {
         CdpWindowCandidate {
             cdp_target_id: id.into(),
             cdp_window_id: None,
             title: title.into(),
             url: format!("file:///fixture/{id}"),
+            // 【補足】埋め込み環境のローカルページを想定したダミー URL。
             bounds: None,
         }
     }
 
+    // 【補足】B は照合対象のネイティブウィンドウと同じ境界、OTHER はまったく別の位置・大きさ。
     const B: Rect = Rect {
         x: 100.0,
         y: 50.0,
@@ -321,6 +365,7 @@ mod tests {
         height: 480.0,
     };
 
+    // 【補足】境界が一致する候補が 1 つだけなら Exact で結び付くことを確認。
     #[test]
     fn unique_bounds_match_is_exact() {
         let n = native("Docs - Chrome", B);
@@ -334,6 +379,7 @@ mod tests {
         }
     }
 
+    // 【補足】許容差（tolerance）以内のずれは一致扱い、許容差を狭めると Heuristic に落ちることを確認。
     #[test]
     fn bounds_within_tolerance_still_match() {
         let n = native("Docs - Chrome", B);
@@ -363,6 +409,7 @@ mod tests {
         ));
     }
 
+    // 【補足】OS が枠の内側（可視領域）を返すと境界がずれて Heuristic になるが、外枠の矩形を使えば Exact に戻ることを確認。
     #[test]
     fn outer_window_rect_restores_exact_match_when_visible_frame_is_inset() {
         let outer = B;
@@ -394,6 +441,7 @@ mod tests {
         ));
     }
 
+    // 【補足】同じウィンドウ内の複数タブは候補が競合せず、表示中タイトルのタブを代表に Exact となることを確認。
     #[test]
     fn multiple_tabs_in_one_window_are_one_exact_candidate() {
         // Multiple page targets are tabs, not competing native windows.
@@ -410,6 +458,7 @@ mod tests {
         }
     }
 
+    // 【補足】同じタイトルのタブが同一ウィンドウにあっても、ウィンドウとしては 1 つなので Exact になることを確認。
     #[test]
     fn same_title_tabs_in_one_window_are_still_one_exact_candidate() {
         let n = native("Checkout - Chrome", B);
@@ -423,6 +472,7 @@ mod tests {
         ));
     }
 
+    // 【補足】選択中タブの特定は、タイトルが一意に一致する場合だけ成功し、重複・部分一致の衝突・空タイトルでは None になることを確認。
     #[test]
     fn selected_tab_requires_one_unique_native_title_match() {
         let tabs = [cand("first", "Checkout", B), cand("second", "Cart", B)];
@@ -450,6 +500,7 @@ mod tests {
         );
     }
 
+    // 【補足】埋め込み環境ではタイトルではなく件数（1 件だけか）で選択タブを決めることを確認。
     #[test]
     fn embedded_single_page_is_selected_by_cardinality_only() {
         let one = [embedded_cand("only", "Fixture")];
@@ -462,6 +513,7 @@ mod tests {
         assert_eq!(selected_tab_target_id("Fixture", &two, None), None);
     }
 
+    // 【補足】最大化された別々のウィンドウが同じ境界を持つ場合、タイトルが一意なら Exact で区別できることを確認。
     #[test]
     fn unique_title_disambiguates_distinct_maximized_windows_with_shared_bounds() {
         let n = native("Docs - Chrome", B);
@@ -477,6 +529,7 @@ mod tests {
         }
     }
 
+    // 【補足】同じ境界・同じタイトルの別ウィンドウは推測せず Ambiguous にすることを確認。
     #[test]
     fn duplicate_titles_keep_distinct_maximized_windows_ambiguous() {
         let n = native("Docs - Chrome", B);
@@ -488,6 +541,7 @@ mod tests {
         );
     }
 
+    // 【補足】境界が一致してもウィンドウ ID が無ければ Exact にしない（None）ことを確認。
     #[test]
     fn geometry_without_a_cdp_window_id_is_not_exact() {
         let n = native("Docs - Chrome", B);
@@ -496,6 +550,7 @@ mod tests {
         assert_eq!(correlate(&n, &[candidate], 4.0), BindingOutcome::None);
     }
 
+    // 【補足】境界が一致せずタイトルだけ一意に一致する場合は Heuristic（読み取り専用）になることを確認。
     #[test]
     fn no_bounds_match_with_unique_title_is_heuristic() {
         let n = native("Docs - Chrome", B);
@@ -509,6 +564,7 @@ mod tests {
         ));
     }
 
+    // 【補足】ネイティブ・CDP ともウィンドウが 1 枚なら件数で Exact にでき、ネイティブ側が 1 枚と言えなければ None になることを確認。
     #[test]
     fn singleton_native_and_cdp_windows_are_exact_by_cardinality() {
         let candidates = [cand("t1", "Docs", B), cand("t2", "Mail", B)];
@@ -519,6 +575,7 @@ mod tests {
         assert!(cardinality_exact_candidate("Docs - Chrome", &candidates, Some(false)).is_none());
     }
 
+    // 【補足】CDP ウィンドウが複数あれば件数による確定は行わないことを確認。
     #[test]
     fn cardinality_never_picks_between_multiple_cdp_windows() {
         let mut second = cand("t2", "Docs", B);
@@ -531,6 +588,7 @@ mod tests {
         .is_none());
     }
 
+    // 【補足】境界不一致でタイトルだけが複数一致する場合は Ambiguous になることを確認。
     #[test]
     fn duplicate_title_only_matches_are_ambiguous() {
         let n = native("Docs - Chrome", B);
@@ -542,6 +600,7 @@ mod tests {
         );
     }
 
+    // 【補足】OS が座標の正確さを保証しない（geometry_exact=false）場合、境界が一致しても Exact を発行しないことを確認。
     #[test]
     fn unattested_geometry_never_mints_an_exact_binding() {
         let mut n = native("Docs - Chrome", B);
@@ -556,6 +615,7 @@ mod tests {
         ));
     }
 
+    // 【補足】埋め込み向け代替経路は「CDP ページ 1 件」と「ネイティブ 1 枚の証明」の両方が揃ったときだけ使えることを確認。
     #[test]
     fn embedded_fallback_requires_both_singleton_proofs() {
         let one = [embedded_cand("t1", "Fixture")];
@@ -571,6 +631,7 @@ mod tests {
         assert!(embedded_single_page_candidate(&[cand("t1", "Fixture", B)], Some(true)).is_none());
     }
 
+    // 【補足】境界もタイトルも一致しない、または候補が空なら None になることを確認。
     #[test]
     fn no_evidence_at_all_is_none() {
         let n = native("Spreadsheet - Chrome", B);
@@ -579,6 +640,7 @@ mod tests {
         assert_eq!(correlate(&n, &[], 4.0), BindingOutcome::None);
     }
 
+    // 【補足】空タイトルのタブがタイトル照合で誤って選ばれないことを確認。
     #[test]
     fn empty_candidate_titles_never_title_match() {
         // An about:blank tab with an empty title must not win a

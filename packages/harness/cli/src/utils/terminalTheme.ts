@@ -16,13 +16,21 @@ import {
 import type { LoadedSettings } from '../config/settings.js';
 import { type Config, coreEvents, runLogger } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: CLI 起動時に端末の機能（背景色、Kitty キーボードプロトコルなど）を検出し、
+// カラーテーマを読み込んで有効なテーマを決定する。
+// 主な呼び出し元: startup/rootCommandHandler.ts（TUI を描画する前に 1 回呼ばれる）。
+// 設定 ui.theme が 'auto' の場合は、検出した端末の背景色（明/暗）に合うテーマを自動で選ぶ。
+
 /**
  * Detects terminal capabilities, loads themes, and sets the active theme.
  * @param config The application config.
  * @param settings The loaded settings.
  * @returns The detected terminal background color.
  */
+// 端末の機能を検出し、テーマを読み込んで、有効なテーマを設定する。
+// 引数：config：アプリケーションの設定（Config）。
 // 引数：settings：読み込み済みの設定。
+// 戻り値：検出した端末の背景色（検出しなかった場合は undefined）。
 export async function setupTerminalAndTheme(
   config: Config,
   settings: LoadedSettings,
@@ -34,6 +42,8 @@ export async function setupTerminalAndTheme(
   // これにより、端末の機能検出とアプリの初期化を並行して進められる。
   themeManager.loadCustomThemes(settings.merged.ui.customThemes);
 
+  // 【補足】端末への照会は対話モードで、かつ標準入力が端末（TTY）のときだけ行う。
+  // パイプ入力や非対話モードでは応答が返らず、照会自体が無意味なため。
   let terminalBackground: TerminalBackgroundColor = undefined;
   if (config.isInteractive() && process.stdin.isTTY) {
     // Windows cmd/PowerShell/ConPTY can deliver terminal probe responses through
@@ -67,6 +77,7 @@ export async function setupTerminalAndTheme(
     runLogger.warn(`Warning: Theme "${resolvedTheme}" not found.`);
   }
 
+  // 【補足】検出した背景色を Config とテーママネージャーに保存し、以後の自動テーマ追従などで使う。
   config.setTerminalBackground(terminalBackground);
   themeManager.setTerminalBackground(terminalBackground);
 

@@ -12,6 +12,14 @@ import chalk from 'chalk';
 
 import type { ConfirmationRequest } from '../ui/types.js';
 
+// 【補足】このファイルの役割: エージェントスキル（SKILL.md などで定義され、システムプロンプトに指示を注入する拡張）を
+// インストール/リンクする前に、ユーザーの同意を得るための文面生成と Y/n 確認処理を提供する。
+// スキルはエージェントの振る舞いを変えられるため、セキュリティ上、導入前に内容の確認を促す必要がある。
+// 主な呼び出し元: commands/skills/install.ts、commands/skills/link.ts（非対話の CLI サブコマンド）、
+// ui/commands/skillsCommand.tsx（TUI の /skills コマンド）。
+
+// 【補足】同意文面の末尾に付ける警告（chalk.yellow で黄色表示）。
+
 export const SKILLS_WARNING_MESSAGE = chalk.yellow(
   "Agent skills inject specialized instructions and domain-specific knowledge into the agent's system prompt. This can change how the agent interprets your requests and interacts with your environment. Review the skill definitions at the location(s) provided below to ensure they meet your security standards.",
 );
@@ -88,6 +96,8 @@ export async function promptForConsentNonInteractive(
   defaultValue = true,
 ): Promise<boolean> {
   const readline = await import('node:readline');
+  // 【補足】node:readline は使うときだけ動的 import（await import）して起動時の読み込みを軽くしている。
+  // rl.question() はコールバック形式の API なので、new Promise で包んで await できるようにしている。
   const rl = readline.createInterface({
     input: process.stdin,
     output: process.stdout,
@@ -114,6 +124,8 @@ async function promptForConsentInteractive(
   prompt: string,
   setConfirmationRequest: (value: ConfirmationRequest | null) => void,
 ): Promise<boolean> {
+  // 【補足】TUI の確認ダイアログを setConfirmationRequest で表示し、ユーザーが確定/キャンセルしたら
+  // ダイアログを閉じて（null を設定）Promise を解決する。
   return new Promise<boolean>((resolve) => {
     const close = (confirmed: boolean) => {
       setConfirmationRequest(null);
@@ -139,6 +151,7 @@ async function renderSkillsList(skills: SkillDefinition[]): Promise<string[]> {
   const output: string[] = [];
   for (const skill of skills) {
     output.push(`  * ${chalk.bold(skill.name)}: ${skill.description}`);
+    // 【補足】スキル定義ファイルのあるディレクトリのファイル数を表示し、想定外のファイルが含まれていないか確認しやすくする。
     const skillDir = path.dirname(skill.location);
     let fileCountStr = '';
     try {

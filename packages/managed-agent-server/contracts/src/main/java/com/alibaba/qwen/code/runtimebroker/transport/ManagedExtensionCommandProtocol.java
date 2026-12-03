@@ -9,7 +9,13 @@ import com.alibaba.qwen.code.runtimebroker.protocol.ManagedContextProtocol;
 import java.util.Map;
 import java.util.Set;
 
-/** Extension preprocessing retains the ordinary tool Session and its workspace mount. */
+/** Extension preprocessing retains the ordinary tool Session and its workspace mount. （拡張機能の前処理は、通常のツール用 Session とその Workspace マウントをそのまま使う。） */
+// 【補足】このファイルの役割: 拡張機能（extension）がツール（read_file / shell）をコマンドとして実行する際の
+// 制御メッセージ（kind = "extension-command"）の検証と、Runtime からの応答の検証。
+// 主な呼び出し元: runtime-broker の RuntimeBrokerService（validateSession / isRecovery）、
+// persistence の ManagedExtensionCommandVerifier。
+// action は execute（実行）/ status（状態確認）/ cancel（取り消し）。status と cancel は既に始まった操作を
+// 追跡・後始末する「復旧（recovery）」系操作として扱う（isRecovery）。
 public final class ManagedExtensionCommandProtocol {
     public static final String PATH = "/internal/managed-runtime/v3/extensions/commands";
 
@@ -23,6 +29,13 @@ public final class ManagedExtensionCommandProtocol {
         return isOperation(operation) && !"execute".equals(operation.get("action"));
     }
 
+    // 【補足】操作が「いま確保している Session」に属する正当なものかを検証する。主なチェック:
+    // - Session の能力ダイジェストが拡張機能実行を許可するプロファイルであること
+    // - キー集合の完全一致、operationId（512 文字以下）、action / toolName が許可リスト内であること
+    // - revision が 1〜2^53-1 の整数、extensionId が "ext_" + UUID 形式であること
+    // - grant（実行許可）の sessionKey・domain（tool_stage）・ownerId・workspaceGeneration が
+    //   この Session と一致すること（他 Session 向けの許可を流用させない）
+    // 1 つでも外れれば 400 runtime_control_operation_invalid。
     public static void validateSession(RuntimeSession session, Map<String, Object> operation) {
         var scope = session.getScope();
         Long revision = BrokerValues.exactLong(operation.get("revision"));
@@ -43,6 +56,9 @@ public final class ManagedExtensionCommandProtocol {
         }
     }
 
+    // 【補足】Runtime からの応答を検証し、result 部分を不変 Map で返す。
+    // state は settled（完了）/ running（実行中）/ outcome_unknown（結果不明）で、result を持てるのは settled のときだけ。
+    // runtimeSessionId と operationId が要求と一致しない応答（取り違え）は 502 として拒否する。
     public static Map<String, Object> response(byte[] bytes, RuntimeSession session, Map<String, Object> request) {
         var envelope = ManagedContextProtocol.parse(bytes);
         if (!envelope.keySet().equals(Set.of("protocolVersion", "runtimeSessionId", "result"))

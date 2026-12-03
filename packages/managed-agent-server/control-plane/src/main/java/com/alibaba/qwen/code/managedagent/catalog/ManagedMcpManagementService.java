@@ -24,6 +24,15 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.function.Supplier;
 
+// 【補足】このファイルの役割: 実行中セッションの MCP（Model Context Protocol）サーバー構成を管理する
+// （一覧取得・追加/編集/削除/有効化/無効化/再読み込み/再起動・操作状態の照会）サービス。
+// 呼び出し元: server/.../api/ManagedMcpController。
+// 実際の変更はコントロールプレーンでは行わず、HarnessConnector 経由でハーネス（Hosted Harness: エージェント本体の
+// 実行環境）に依頼する。ここでは主に次を担う:
+//   - 権限・機能サポートの確認（SessionPolicyStore.requireMcpManagement()、harness.supportsMcpManagement()）
+//   - 入力の厳密な検証と、冪等性キーから決定的な operationId を生成
+//   - ハーネスから返ったスナップショット（snapshot）の形式を厳密に検証し、不正なら 503 に変換
+// 読み取り専用のカタログ表示は ManagedMcpCatalogService を参照。
 @Service
 public class ManagedMcpManagementService {
     private static final Set<String> ACTIONS = Set.of("add", "edit", "remove", "enable", "disable", "reload", "restart");
@@ -40,6 +49,9 @@ public class ManagedMcpManagementService {
         this.json = json;
     }
 
+    // 【補足】現在の MCP 管理スナップショットを取得する。
+    // 機能非対応（ストアが unsupported_feature を返す、またはハーネス/ツールプロファイルが非対応）の場合は
+    // エラーにせず supported=false の空スナップショットを返す。UI が「この環境では MCP 管理不可」と表示できるようにするため。
     public JsonNode get(String tenantId, String actorId, String sessionId) {
         sessions.requireReadableSession(tenantId, actorId, sessionId);
         SessionRecord session;
@@ -57,6 +69,19 @@ public class ManagedMcpManagementService {
         return invoke(() -> harness.mcpManagement(tenantId, sessionId));
     }
 
+    // 【補足】MCP 管理コマンドを投入する。手順:
+    //   1. 閲覧権限と冪等性キーの形式を確認
+    //   2. コマンド検証（どれかに違反すれば 400）:
+    //      - action が ACTIONS に含まれる / serverId が英数字と ._:- の 1〜128 文字
+    //      - expectedRevision（楽観的ロック用の期待リビジョン）が 0 以上、JS の安全な整数上限未満
+    //      - add/edit のときだけ server（サーバー定義）が必須で、それ以外では指定不可
+    //      - server が指定されたら、その serverId がコマンドの serverId と一致
+    //   3. operationId を UUID.nameUUIDFromBytes()（名前ベースの UUID v3）で生成。
+    //      テナント・操作者・セッション・冪等性キーから決まるので、同じリクエストを再送しても同じ ID になり、
+    //      ハーネス側で二重実行を防げる
+    //   4. ストアで MCP 管理の可否を確認し、ハーネス非対応なら 409
+    //   5. 操作者 ID は SHA-256 ハッシュ（actorKey）にしてからハーネスへ渡す（生の ID を外に出さない）
+    //   6. harness.manageMcp() を invoke() 経由で呼び、結果を検証して返す
     public JsonNode submit(String tenantId, String actorId, String sessionId, String idempotencyKey,
             ManagedMcpManagementCommand command) {
         sessions.requireReadableSession(tenantId, actorId, sessionId);
@@ -90,6 +115,8 @@ public class ManagedMcpManagementService {
         return invoke(() -> harness.manageMcp(tenantId, sessionId, request));
     }
 
+    // 【補足】submit() で投入した操作（operationId）の状態を照会する。
+    // operationId は UUID 形式（バージョン 1〜5、variant 8/9/a/b）であることを正規表現で検証する。
     public JsonNode operation(String tenantId, String actorId, String sessionId, String operationId) {
         sessions.requireReadableSession(tenantId, actorId, sessionId);
         if (operationId == null || !operationId.matches("(?i)[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")) {
@@ -102,6 +129,7 @@ public class ManagedMcpManagementService {
         return invoke(() -> harness.mcpManagementOperation(tenantId, sessionId, operationId));
     }
 
+    // 【補足】MCP 管理が使えない場合に返す空スナップショット（supported=false, revision=0, 空配列）。
     private JsonNode unsupported(String sessionId) {
         var result = json.createObjectNode().put("sessionId", sessionId).put("revision", 0).put("supported", false);
         result.putArray("servers");
@@ -109,6 +137,14 @@ public class ManagedMcpManagementService {
         return result;
     }
 
+    // 【補足】ハーネス呼び出しの共通ラッパー。Supplier（引数なしで値を返す関数、Java 8 の関数型インターフェース）で
+    // 呼び出しを受け取り、例外を API エラーに変換する:
+    //   - 成功: Map を JsonNode に変換し、requireSnapshot() で形式検証。不正なら HarnessFailure → 503
+    //   - HarnessHttpFailure（ハーネスが HTTP エラーで拒否）:
+    //       4xx かつエラーコードが安全な形式（小文字英数字と _）なら、そのステータスとコードを利用者に伝える。
+    //       それ以外（5xx や不明な形式）は「元の操作が成功したか確認できない」として 503
+    //   - その他の HarnessFailure（通信失敗など）も 503
+    // 【補足】catch の順序は重要。HarnessHttpFailure は HarnessFailure のサブクラス【推測】なので先に捕捉している。
     private JsonNode invoke(Supplier<Map<String, Object>> request) {
         try {
             JsonNode result = json.valueToTree(request.get());
@@ -129,6 +165,15 @@ public class ManagedMcpManagementService {
         }
     }
 
+    // 【補足】ハーネスから返ったスナップショットの形式を厳密に検証する（信頼境界をまたぐ入力の防御）。
+    // 期待する形:
+    //   { sessionId, supported, revision, servers[], availableServers[], (operation) }
+    //   ※ フィールド数を厳密に確認（operation があれば 6、なければ 5）し、余計なフィールドも拒否する
+    //   - servers: セッションで選択済みのサーバー。各要素は serverId/serverRevision/definitionDigest/state の 4 項目。
+    //     removed 以外の件数が 32 を超えたら容量超過
+    //   - availableServers: 追加可能な公開サーバー。state の代わりに transport（stdio / streamable-http / sse）を持つ
+    //   - operation: 直近の操作。state は pending / settled / failed / recovery_required、error は code のみ
+    // 1 つでも違反があれば HarnessFailure を投げ、invoke() で 503 に変換される。
     private static void requireSnapshot(JsonNode body) {
         if (!body.isObject() || body.size() != (body.has("operation") ? 6 : 5)
                 || !body.path("sessionId").isTextual() || !body.path("supported").isBoolean()
@@ -173,6 +218,8 @@ public class ManagedMcpManagementService {
         }
     }
 
+    // 【補足】整数カウンター（リビジョン等）の検証: 整数で long に収まり、minimum 以上かつ
+    // JS の安全な整数上限（2^53-1）以下であること。
     private static boolean counter(JsonNode value, long minimum) {
         return value.isIntegralNumber() && value.canConvertToLong()
                 && value.longValue() >= minimum && value.longValue() <= 9_007_199_254_740_991L;

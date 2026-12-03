@@ -32,8 +32,23 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
+// 【補足】このファイルの役割: セッションが現在使っている「リソース」（スキル・コマンド・MCP サーバーと
+// その tools/resources/prompts）を、保存済みの記録から組み立てて診断用（diagnostics）JSON として返すサービス。
+// 呼び出し元:
+//   - server/.../api/ManagedDiagnosticsController（GET /v1/agents/sessions/{sessionId}/resources など）→ get()
+//   - catalog/ManagedSkillCatalogService.get() → installedSkills()（インストール済みスキル一覧の取得）
+// 設計上の特徴:
+//   - 読み出し量（MAX_READ_BYTES = 8MiB）と出力量（MAX_OUTPUT_BYTES = 1MiB）に上限を設け、超えたら
+//     エラーにせず「部分的（partial）」と印を付けて返す（coverage と coverageReasons で欠けた理由を示す）
+//   - 記録が壊れていても（InvalidRecordException）全体を失敗させず、該当部分だけ partial にする
+//   - 1 回の問い合わせの状態は内部クラス Query に閉じ込め、メソッド間で受け渡している
 @Service
 public class ManagedSessionResourcesService {
+    // 【補足】各上限値:
+    //   MAX_CONFIG_RECORDS: 設定インストール履歴をさかのぼる最大件数
+    //   MAX_MCP_RECORDS: 読む MCP 設定記録の最大件数
+    //   MAX_READ_BYTES / MAX_OUTPUT_BYTES: 読み出し合計・出力 JSON サイズの上限
+    //   MAX_REVISION: JS の安全な整数上限（2^53-1）。リビジョン番号の検証に使う
     private static final int MAX_CONFIG_RECORDS = 64;
     private static final int MAX_MCP_RECORDS = 256;
     private static final int MAX_READ_BYTES = 8 * 1024 * 1024;
@@ -56,12 +71,19 @@ public class ManagedSessionResourcesService {
         this.json = json;
     }
 
+    // 【補足】診断用リソース一覧を返す。複数の記録を読み合わせるので、REPEATABLE_READ の読み取り専用
+    // トランザクションで一貫したスナップショットを読む。
     @Transactional(transactionManager = "managedAgentTransactionManager", readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public JsonNode get(String tenant, String actor, String sessionId) {
         SessionRecord session = sessions.requireReadableSession(tenant, actor, sessionId);
         return new Query(tenant, sessionId).get(session);
     }
 
+    // 【補足】インストール済み（拡張パッケージ由来を含む）スキルのうち、ユーザーが呼べるものを返す。
+    // パッケージ private（修飾子なし）なので同じ catalog パッケージの ManagedSkillCatalogService から使う。
+    //   - 設定を完全に読めなかったら 409（不完全な一覧を出さない）
+    //   - 有効な設定リビジョンが 0（まだ設定バンドルが無い）なら Optional.empty()。
+    //     呼び出し側はこの場合、セッション作成時の初期選択からスキル一覧を組み立てる
     Optional<List<WebShellSkill>> installedSkills(SessionRecord session) {
         var query = new Query(session.tenantId(), session.sessionId());
         query.attempt("configCoverage", () -> query.configuration(true));
@@ -85,6 +107,13 @@ public class ManagedSessionResourcesService {
         return Optional.of(visible);
     }
 
+    // 【補足】1 回の問い合わせ専用の作業オブジェクト。結果 JSON（result）を少しずつ組み立てる。
+    // 非 static の内部クラス（inner class）なので外側のフィールド（json, records など）を直接使える。
+    //   selected:   セッションで選択されている MCP サーバー（serverId → ピン情報）
+    //   basePins:   エージェント定義（agent definition）由来の MCP サーバー
+    //   extensions: MCP サーバー ID → それを提供した拡張パッケージ ID
+    //   remaining:  まだ読んでよい残りバイト数（charge() で減らす）
+    // result の初期値はすべて "complete"/"available" で、問題があれば partial() で格下げしていく。
     private final class Query {
         private final String tenant;
         private final String sessionId;
@@ -108,6 +137,18 @@ public class ManagedSessionResourcesService {
             serverItems = result.putArray("servers");
         }
 
+        // 【補足】リソース一覧を組み立てる手順:
+        //   1. 診断用の読み取りリビジョンを記録。ワークスペース無し・READ プロファイルなら "unsupported" で終了
+        //   2. 設定（configCoverage）: 有効スキル一覧、エージェント定義由来の MCP ピン（basePins）、
+        //      設定インストール履歴（configuration()）を読み、selected を確定する
+        //   3. 履歴（historyCoverage）: MCP 設定記録を最大 MAX_MCP_RECORDS 件読み、選択中サーバーごとに
+        //      - attempts: 最新の設定試行（configRevision が最大）
+        //      - published: カタログ公開済みの記録。現在のピンと一致するものを優先し、同条件なら新しい方
+        //   4. 選択中サーバーごとに出力項目を作る。origin は "extension"（拡張由来）/"base"（定義由来）/
+        //      "independent"（ユーザーが個別に追加）。公開カタログがあれば catalog() で機能一覧を埋める
+        //   5. boundOutput() で出力サイズを上限内に収める
+        //   6. 履歴が部分的にしか読めなかった場合は、最新状態が不明なので全サーバーを historical=true にし、
+        //      発見状態も "stale" に落とす
         JsonNode get(SessionRecord session) {
             result.put("readRevision", records.diagnosticReadRevision(tenant, sessionId));
             if (session.workspace() == null || WorkspaceToolProfiles.READ.equals(session.toolProfile())) {
@@ -200,6 +241,13 @@ public class ManagedSessionResourcesService {
             return result;
         }
 
+        // 【補足】最新の設定インストール記録（config install）から、有効な設定バンドルを探して読む。
+        //   - 記録が無ければ、エージェント定義由来のピンだけを選択とする
+        //   - パッケージ形式でない旧形式（hosted-mcp-settings）なら、そのサーバー一覧をそのまま選択とする
+        //   - パッケージ形式なら、phase が "active" の記録が見つかるまで previousRecordRef をたどって履歴をさかのぼる
+        //     （インストール処理中の記録は未確定なので、1 つ前の確定済みバンドルを使う）。
+        //     循環参照（seen で検出）は不正記録、MAX_CONFIG_RECORDS 件を超えたら partial
+        // skillsOnly=true のときはスキルだけ読み、MCP 選択は組み立てない（installedSkills() 用）。
         private void configuration(boolean skillsOnly) {
             var latest = records.diagnosticConfigRef(tenant, sessionId);
             if (latest.isEmpty()) {
@@ -244,6 +292,13 @@ public class ManagedSessionResourcesService {
             }
         }
 
+        // 【補足】設定バンドル（managed-extension-config-bundle）を読み、
+        //   1. activeConfigRevision を記録し、個別選択の MCP サーバー（independentMcpSelections）を選択に入れる
+        //   2. 最大 32 個のパッケージそれぞれについて、貢献物（contributions: パッケージが提供するスキル・コマンド・
+        //      MCP サーバー）のマニフェストを読み、分割パーツの長さ合計が一致するか検証してから本体を読む
+        //   3. スキル・コマンドを skillItems に追加し、MCP サーバー名を "拡張ID:サーバー名" で extensions に記録
+        //   4. バンドルの有効 MCP サーバー一覧のうち、まだ選択に無く拡張由来と確認できるものを選択に追加。
+        //      どの拡張由来か分からないものは partial（extension_attribution_unavailable）
         private void bundle(JsonNode ref, boolean skillsOnly) {
             if (ref == null || ref.isNull()) {
                 selected.putAll(basePins);
@@ -302,6 +357,7 @@ public class ManagedSessionResourcesService {
             }
         }
 
+        // 【補足】MCP 選択一覧を検証して selected に入れる。removed 以外（実際に使われる）は最大 32 件。
         private void select(JsonNode pins) {
             require(pins.isArray() && pins.size() <= ManagedExtensionRecords.MAX_MCP_SELECTION_ENTRIES,
                     "Invalid MCP selections");
@@ -319,6 +375,10 @@ public class ManagedSessionResourcesService {
             }
         }
 
+        // 【補足】スキル/コマンドを出力用の形式で skillItems に追加する。
+        // modelInvocable（モデルが自動で呼べるか）と userInvocable（ユーザーが呼べるか）の既定値が種類で異なる:
+        //   - command: モデルからは既定で呼べない（modelInvocable キー、既定 false）、ユーザーからは常に呼べる
+        //   - skill: model_invocable / user_invocable キー（snake_case）で、どちらも既定 true
         private void appendSkills(JsonNode entries, String kind, String extension) {
             require(entries.isArray(), "Invalid skill catalog");
             for (JsonNode skill : entries) {
@@ -330,6 +390,11 @@ public class ManagedSessionResourcesService {
             }
         }
 
+        // 【補足】公開済み MCP カタログを読み、サーバー項目に tools/resources/prompts を追加する。
+        //   - 記録とカタログ本体の識別情報（serverId, revision 等、定義ダイジェスト）が一致するか検証
+        //   - 現在のピンと違う、最新試行ではない、無効化されている、リリース状態が active でない、のいずれかなら
+        //     historical=true（過去の情報）とし、発見状態を "stale" にする
+        //   - 機能ごとに name/description/uri/mimeType だけを安全にコピー（余計なフィールドを出さない）
         private void catalog(ObjectNode server, JsonNode pin, JsonNode latest, JsonNode published) {
             JsonNode catalog = read(published.get("catalogRef"), "managed-mcp-catalog");
             for (String field : List.of("serverId", "serverRevision", "configRevision", "connectionGeneration", "catalogRevision")) {
@@ -359,6 +424,8 @@ public class ManagedSessionResourcesService {
             }
         }
 
+        // 【補足】記録リソースを 1 件読む共通処理。参照（ref）の形式と種類を検証し、読み出し予算を消費（charge）
+        // してから、コミット済みリソースを読み JSON として解析する。
         private JsonNode read(JsonNode ref, String kind) {
             ManagedExtensionRecords.durableRef(ref, "Diagnostic reference");
             require(kind.equals(ref.path("kind").asText()) && ref.path("schemaVersion").asInt() == 1, "Invalid diagnostic resource kind");
@@ -369,6 +436,8 @@ public class ManagedSessionResourcesService {
             return value;
         }
 
+        // 【補足】読み出し予算から length バイト差し引く。足りなければ残りを 0 にして ReadLimitException を投げ、
+        // attempt() で partial（resource_read_limit）に変換される。
         private void charge(long length) {
             if (length < 0 || length > remaining) {
                 remaining = 0;
@@ -377,6 +446,9 @@ public class ManagedSessionResourcesService {
             remaining -= length;
         }
 
+        // 【補足】読み出し処理を実行し、想定内の失敗を「部分的な結果」に変換する共通ラッパー。
+        //   - 予算超過 → resource_read_limit、不正な記録 → invalid_resource、409（リソース利用不可）→ resource_unavailable
+        //   - それ以外の API 例外（404 など）はそのまま上に投げる
         private void attempt(String coverage, Runnable read) {
             try {
                 read.run();
@@ -392,6 +464,8 @@ public class ManagedSessionResourcesService {
             }
         }
 
+        // 【補足】指定の coverage（configCoverage / historyCoverage）と全体の availability を "partial" にし、
+        // 理由を重複なしで coverageReasons に追加する。
         private void partial(String coverage, String reason) {
             result.put(coverage, "partial").put("availability", "partial");
             for (JsonNode existing : reasons) {
@@ -402,6 +476,8 @@ public class ManagedSessionResourcesService {
             reasons.add(reason);
         }
 
+        // 【補足】出力 JSON が 1MiB を超えたら、末尾から要素を削って（余裕 4KiB を残して）収める。
+        // 先にスキル、次に各 MCP サーバーの機能一覧を削り、削った箇所は partial として示す。
         private void boundOutput() {
             long size = bytes(result);
             if (size <= MAX_OUTPUT_BYTES) {
@@ -425,6 +501,7 @@ public class ManagedSessionResourcesService {
         }
     }
 
+    // 【補足】JSON をシリアライズしたときのバイト数（サイズ制限の計算用）。
     private int bytes(JsonNode node) {
         try {
             return json.writeValueAsBytes(node).length;
@@ -433,33 +510,39 @@ public class ManagedSessionResourcesService {
         }
     }
 
+    // 【補足】MCP ピン（サーバー ID・定義ダイジェスト・サーバーリビジョンの組）の形式を検証する。
     private static void pin(JsonNode pin) {
         require(pin.path("serverId").asText().matches("[A-Za-z0-9._:-]{1,128}")
                 && pin.path("definitionDigest").asText().matches("[a-f0-9]{64}"), "Invalid MCP pin");
         ManagedExtensionRecords.count(pin.get("serverRevision"), 1, MAX_REVISION, "MCP server revision");
     }
 
+    // 【補足】2 つのピンが同一（ID・リビジョン・定義ダイジェストが一致）か。origin が "base" かの判定に使う。
     private static boolean pinMatches(JsonNode left, JsonNode right) {
         return left != null && left.path("serverId").equals(right.path("serverId"))
                 && left.path("serverRevision").asLong() == right.path("serverRevision").asLong()
                 && left.path("definitionDigest").equals(right.path("definitionDigest"));
     }
 
+    // 【補足】ピンと MCP 設定記録（実行時に使われた定義）が同じサーバー定義を指しているか。
     private static boolean samePin(JsonNode pin, JsonNode record) {
         return pin.path("serverRevision").asLong() == record.path("serverRevision").asLong()
                 && pin.path("definitionDigest").equals(record.path("run").path("definition").path("definitionDigest"));
     }
 
+    // 【補足】configRevision が大きい（新しい）方を返す。同じなら左を優先。
     private static JsonNode newer(JsonNode left, JsonNode right) {
         return left.path("configRevision").asLong() >= right.path("configRevision").asLong() ? left : right;
     }
 
+    // 【補足】条件を満たさなければ InvalidRecordException（不正記録）を投げる。attempt() で partial に変換される。
     private static void require(boolean value, String message) {
         if (!value) {
             throw new InvalidRecordException(message);
         }
     }
 
+    // 【補足】読み出し予算超過を表す内部専用の例外（スタック情報は不要な制御フロー用途）。
     private static final class ReadLimitException extends RuntimeException {
         private static final long serialVersionUID = 1L;
     }

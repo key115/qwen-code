@@ -26,6 +26,19 @@
 //! 状態とポリシーの全組み合わせを通常の CI でテストできる。
 //! 設計上の契約は `docs/macos-background-input-v1-plan.md` を参照。
 
+// 【補足】このファイルの役割: macOS で「ウィンドウを前面に出さずに（バックグラウンドで）」
+// クリックやキー入力を送ってよいかを判定する純粋なロジック。macOS の API は一切呼ばず、
+// プラットフォーム層が集めた事実（BackgroundTargetFacts）を受け取って
+// 実行（Execute）か拒否（Refuse）かを返すだけ。
+// 主な呼び出し元: crates/platform-macos/src/input/skylight.rs、tools/paste.rs、
+// tools/type_text_chars.rs、tools/set_value.rs（入力前の判定）、
+// tools/get_window_state.rs（background_input_capability_report で可否一覧を返す）。
+// 背景: macOS のキー入力はプロセス単位で届くため、同じアプリに複数ウィンドウがあると
+// 意図しないウィンドウに入力してしまう危険がある。それを事前に防ぐのが主目的。
+// 用語: pid = プロセス ID、CGWindowID = WindowServer が振るウィンドウ ID、
+// AX = Accessibility API（UI 要素を操作・参照する macOS の仕組み）、
+// Space = macOS の仮想デスクトップ（Mission Control の各デスクトップ）。
+
 use serde_json::{json, Value};
 
 /// The canonical target key: the requested `(pid, CGWindowID)`.
@@ -42,6 +55,9 @@ pub struct ExactWindowTarget {
 ///
 /// 指定された CGWindowID の所有者について、
 /// 判定の直前に WindowServer で確認した結果。
+///
+/// 【補足】Rust の enum はバリアントごとにデータを持てる（ForeignPid { owner_pid } など）。
+/// Java の enum より、sealed interface + record の組み合わせに近い。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WindowServerOwnership {
     /// The window exists and the requested pid owns it.
@@ -102,6 +118,9 @@ pub enum ElementAncestry {
 ///
 /// 不明な事実は不明のままにする。入力経路を
 /// 許可するために値を推測してはならない。
+///
+/// 【補足】Option<bool> の None は「読めなかった」を表す。Java の Boolean の null に近いが、
+/// Rust では None の扱いをコンパイラが強制するため、取り扱い漏れが起きにくい。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BackgroundTargetFacts {
     pub window_server: WindowServerOwnership,
@@ -177,6 +196,7 @@ pub enum BackgroundAction {
 }
 
 impl BackgroundAction {
+    // 【補足】プロセス単位で届くキーボード系の操作（宛先ウィンドウを厳密に指定できない）なら true。
     fn is_pid_keyboard(self) -> bool {
         matches!(
             self,
@@ -190,6 +210,13 @@ impl BackgroundAction {
 ///
 /// 機械で判定できる安定した拒否コード。構造化ツール結果に
 /// 含まれるため、互換性のレビューなしに名前を変えてはならない。
+///
+/// 【補足】各コードの意味: window_not_found = ウィンドウ ID が存在しない／古い、
+/// owner_pid_mismatch = 別プロセスのウィンドウ、off_space_or_ax_unresolved = 別 Space にある
+/// か AX で特定できない、minimized_or_hidden_window = 最小化・非表示（または不明）、
+/// same_pid_keyboard_ambiguity = 同じプロセスに他の入力先候補がありキー入力先が曖昧、
+/// element_outside_target_window = 指定要素が対象ウィンドウに属すると確認できない。
+/// AI エージェント側はこのコードを見て、再取得や別の操作方法を選ぶ。
 pub mod refusal_codes {
     pub const WINDOW_NOT_FOUND: &str = "window_not_found";
     pub const OWNER_PID_MISMATCH: &str = "owner_pid_mismatch";
@@ -254,11 +281,13 @@ pub enum BackgroundInputDecision {
 }
 
 impl BackgroundInputDecision {
+    // 【補足】Execute なら true。`Execute { .. }` の `..` は中のフィールドを無視してマッチする記法。
     pub fn is_execute(&self) -> bool {
         matches!(self, BackgroundInputDecision::Execute { .. })
     }
 }
 
+// 【補足】Refuse の判定値を組み立てる小さなヘルパー。
 fn refuse(
     code: &'static str,
     reason: String,
@@ -296,6 +325,18 @@ fn refuse(
 /// - ウィンドウ指定のポインター入力には表示中の対象が必要。他のウィンドウに覆われていてもよい。
 /// - プロセス単位のキーボード入力には、入力先候補が一つだけであること、またはフォーカス中の
 /// ウィンドウとファーストレスポンダーが要求対象を指すと最新状態で確認できることが必要。
+///
+/// 【補足】検査は次の順で行い、最初に引っかかった理由で拒否する（根本的な問題から先に報告するため）。
+/// 1. WindowServer 上の所有者: 存在しない → window_not_found、別 pid → owner_pid_mismatch
+/// 2. 指定要素の所属: 対象ウィンドウの子孫と証明できなければ element_outside_target_window
+///    （アプリのメニューバー所属の証明 ProvenAppMenu は AxSemantic のときだけ許す）
+/// 3. AXWindows に無い（別 Space など） → off_space_or_ax_unresolved
+/// 4. 操作の種類別:
+///    - AxSemantic: ここまで通れば常に実行可（最小化中でも可）
+///    - WindowPointer: 最小化・非表示でないと証明できなければ拒否
+///    - InsertText / GenericKey: 同上に加え、他の入力先候補があってフォーカスも対象と
+///      一致しなければ same_pid_keyboard_ambiguity
+/// 実行時の verification には対象の window_id を入れ、結果確認をそのウィンドウの証拠に限定する。
 pub fn decide_background_input(
     target: ExactWindowTarget,
     facts: &BackgroundTargetFacts,
@@ -365,6 +406,8 @@ pub fn decide_background_input(
     // ポインターとキーボード入力には、最小化されておらず非表示でも
     // ないという確認が必要。属性を読めない `None` は不明を意味し、入力経路を
     // 許す根拠にならない。意味付きの AX 操作はいずれの場合も使える。
+    // 【補足】変数名は "disproven" だが、意味は「可視であると証明できなかった」。
+    // 両方とも Some(false)（最小化でない・非表示でないと確認済み）のときだけ false になる。
     let visibility_disproven =
         !(facts.target_minimized == Some(false) && facts.app_hidden == Some(false));
     match action {
@@ -408,6 +451,9 @@ pub fn decide_background_input(
                 );
             }
             debug_assert!(action.is_pid_keyboard());
+            // 【補足】他に入力を受け得るウィンドウが 1 つ以上あり、かつフォーカスが対象と一致する
+            // 証明もない場合は、キーが兄弟ウィンドウに届く恐れがあるので拒否する。
+            // 候補が対象だけ（0 件）なら、フォーカス確認なしでも実行してよい。
             if facts.competing_keyboard_destinations > 0 && !facts.keyboard_focus_matches_target {
                 return refuse(
                     refusal_codes::SAME_PID_KEYBOARD_AMBIGUITY,
@@ -460,6 +506,12 @@ fn exact_window_status(facts: &BackgroundTargetFacts) -> &'static str {
 /// 将来の成功を保証するものではなく、各操作はこの報告だけ
 /// に依存せず再検証する。レポートにはウィンドウタイトル、
 /// コントロールの値、非公開シンボルのアドレスを含めない。
+///
+/// 【補足】crates/platform-macos/src/tools/get_window_state.rs から呼ばれ、ウィンドウ状態の応答に
+/// 含められる。3 つの経路（accessibility / window_pointer / pid_keyboard）について
+/// decide_background_input を実際に評価し、"available" か "refused"（+ 拒否コード）を並べる。
+/// pid_keyboard は GenericKey で代表させている。one_shot_capture_available は
+/// 単発キャプチャの可否（None なら "unknown"）。
 pub fn background_input_capability_report(
     target: ExactWindowTarget,
     facts: &BackgroundTargetFacts,
@@ -497,10 +549,16 @@ pub fn background_input_capability_report(
     })
 }
 
+// 【補足】ユニットテスト。純粋関数なので macOS が無い CI でも全組み合わせを検証できる。
+// matched_facts()（すべての条件を満たす基準状態）から 1〜2 項目だけ変えて、
+// 期待どおりの拒否コードや実行判定になるかを確認する方式。
+// `..matched_facts()` は構造体更新構文で、指定以外のフィールドを基準値からコピーする。
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // 【補足】メニューバー所属の証明（ProvenAppMenu）は AxSemantic だけを許し、ポインター・キー入力は
+    // 拒否すること、さらに所有者不一致や AX 未解決があれば AxSemantic でも拒否することを確認する。
     #[test]
     fn app_menu_identity_only_allows_semantic_actions_on_a_live_owned_window() {
         let target = ExactWindowTarget {
@@ -528,6 +586,8 @@ mod tests {
         );
     }
 
+    // 【補足】競合ウィンドウがある場合、フォーカス一致の証明があればキー入力を許すが、
+    // それでも可視性不明や所有者不一致といった他の条件は緩和されないことを確認する。
     #[test]
     fn competing_windows_require_current_target_focus_without_relaxing_ownership() {
         let target = ExactWindowTarget {
@@ -550,6 +610,8 @@ mod tests {
         }
     }
 
+    // 【補足】以下はテスト共通の部品: 対象 TARGET、全条件を満たす基準状態 matched_facts()、
+    // 全操作種別 ALL_ACTIONS、拒否コードを取り出す code_of()（Execute なら panic してテスト失敗）。
     const TARGET: ExactWindowTarget = ExactWindowTarget {
         pid: 42,
         window_id: 700,
@@ -618,6 +680,9 @@ mod tests {
         }
     }
 
+    // 【補足】曖昧さで拒否したときの理由文が、公開されている回復手段（要素指定の操作、
+    // デスクトップを観測してフォーカスする）を案内し、内部用の "delivery_mode" に触れないことを確認する。
+    // `let ... else { ... }` はパターンに合わなければ else 側（ここでは panic）に進む構文。
     #[test]
     fn same_pid_keyboard_recovery_uses_public_actions() {
         let facts = BackgroundTargetFacts {
@@ -649,6 +714,8 @@ mod tests {
         assert!(!verification.accepts_evidence_from(None), "unresolvable");
     }
 
+    // 【補足】次の 2 件: 存在しないウィンドウ ID、別プロセス所有のウィンドウでは、
+    // すべての操作種別が対応する拒否コードで拒否されることを確認する。
     #[test]
     fn stale_window_id_refuses_every_mutation() {
         let facts = BackgroundTargetFacts {
@@ -815,6 +882,7 @@ mod tests {
         }
     }
 
+    // 【補足】要素の所属が証明済みなら、ウィンドウが最小化中でも AxSemantic は実行できることを確認する。
     #[test]
     fn proven_element_ancestry_executes_semantic_ax_even_when_minimized() {
         let facts = BackgroundTargetFacts {
@@ -887,6 +955,8 @@ mod tests {
         );
     }
 
+    // 【補足】最後の 2 件は background_input_capability_report の JSON 形状と、拒否時に
+    // 安定した拒否コードが入ることを確認する（クライアントが依存する出力形式の回帰防止）。
     #[test]
     fn capability_report_shape_is_stable() {
         let report = background_input_capability_report(TARGET, &matched_facts(), Some(true));

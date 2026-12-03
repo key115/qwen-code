@@ -19,6 +19,19 @@ import {
   resolveLiveProviderCredential,
 } from './provider-credentials.js';
 
+// 【補足】このファイルの役割: Live 音声（Realtime API）用の設定読み取りと資格情報（API キー・接続先）解決
+// を検証するテスト。対象は ./provider-credentials.ts。
+// - readLiveVoiceConfiguration(): settings.experimental.liveVoice を既定値付きで読む
+// - resolveLiveProviderCredential(): Live 専用の API キーと WebSocket 接続先を決める。
+//   チャット用モデル/プロバイダー設定には依存しない。apiKey は列挙不可（non-enumerable）で JSON に出ない
+// - modelProviders の realtimeOnly ルート（baseUrl と envKey を持つ）経由の解決と、その優先順位
+// - normalizeLiveRealtimeEndpoint(): https の baseUrl を wss の Realtime URL に変換し、
+//   DashScope 以外・平文 ws・URL 内の資格情報を拒否する（キー漏えい防止の安全策）
+// 主な呼び出し元は Live のセッション起動処理（live-session-coordinator.ts / live-setup-controller.ts 等）。
+
+// 【補足】Live が有効で専用 API キーが設定済みの Settings を作るヘルパー。
+// overrides でトップレベルのキー（experimental, env, model など）を丸ごと差し替えられる。
+
 function settings(overrides: Partial<Settings> = {}): Settings {
   return {
     experimental: {
@@ -32,6 +45,7 @@ function settings(overrides: Partial<Settings> = {}): Settings {
 }
 
 describe('Live provider credentials', () => {
+  // 【補足】設定が空のとき、無効状態＋既定のモデル/接続先/声/ショートカットになること。
   it('applies the documented Live defaults', () => {
     expect(readLiveVoiceConfiguration({} as Settings)).toEqual({
       enabled: false,
@@ -43,6 +57,8 @@ describe('Live provider credentials', () => {
     expect(DEFAULT_LIVE_SHORTCUT).toBe('Command+E');
   });
 
+  // 【補足】ショートカットに空文字を設定したら「オフ」の意味として保持され、既定値（Command+E）に
+  // 置き換わらないこと。空文字を「未設定」と誤認すると、ユーザーが無効化したショートカットが復活してしまう。
   it('preserves an empty shortcut as Off', () => {
     expect(
       readLiveVoiceConfiguration({
@@ -51,6 +67,8 @@ describe('Live provider credentials', () => {
     ).toBe('');
   });
 
+  // 【補足】専用キーが解決されること、かつ apiKey が列挙不可なので JSON.stringify や Object.keys に
+  // 出てこないこと（ログやレスポンスへの秘密情報の混入防止）。
   it('resolves the dedicated Realtime credential', () => {
     const resolved = resolveLiveProviderCredential(settings());
 
@@ -63,6 +81,8 @@ describe('Live provider credentials', () => {
     expect(Object.keys(resolved)).not.toContain('apiKey');
   });
 
+  // 【補足】セットアップ画面で入力された候補キーを、保存前に一度だけ試すケース。
+  // allowDisabled: true なので Live が無効でも解決でき、渡したキーが使われる。
   it('accepts a one-shot key override while validating enablement', () => {
     const resolved = resolveLiveProviderCredential(
       settings({ experimental: { liveVoice: { enabled: false } } }),
@@ -76,6 +96,7 @@ describe('Live provider credentials', () => {
     expect(JSON.stringify(resolved)).not.toContain('candidate-secret');
   });
 
+  // 【補足】チャット用に選択中のモデル名や baseUrl が Live の解決結果に混ざらないこと。
   it('does not consult the selected chat model or provider entries', () => {
     const resolved = resolveLiveProviderCredential(
       settings({
@@ -91,6 +112,7 @@ describe('Live provider credentials', () => {
     expect(JSON.stringify(resolved)).not.toContain('unrelated.example');
   });
 
+  // 【補足】専用キーが空なら、チャット用の DASHSCOPE_API_KEY があっても流用せずエラーにすること。
   it('requires the dedicated key instead of a chat-provider env key', () => {
     const input = settings({
       experimental: { liveVoice: { enabled: true, apiKey: '' } },
@@ -102,6 +124,8 @@ describe('Live provider credentials', () => {
     );
   });
 
+  // 【補足】危険な接続先を拒否するテーブル駆動テスト:
+  // 平文 ws://（盗聴される）、クエリにトークンを含む URL（ログに秘密が残る）、DashScope 以外のホスト（キーを外部へ送ってしまう）。
   it.each([
     [
       'plaintext realtime endpoint',
@@ -128,6 +152,7 @@ describe('Live provider credentials', () => {
     );
   });
 
+  // 【補足】キー未設定のエラーが「not configured」という一般的な文言であることを確認する。
   it('does not expose a missing or configured secret in errors', () => {
     const input = settings({
       experimental: { liveVoice: { enabled: true, apiKey: '' } },
@@ -137,7 +162,11 @@ describe('Live provider credentials', () => {
     );
   });
 
+  // 【補足】modelProviders に登録された realtimeOnly ルート経由の解決を検証するグループ。
+  // ルートは「baseUrl から接続先を導出し、envKey が指す環境変数からキーを読む」方式で、
+  // liveVoice.model がルート ID（または "provider:modelId"）に一致したときに使われる。
   describe('realtimeOnly routes', () => {
+    // 【補足】テスト用の標準ルート定義（openai プロバイダー配下に置く）。
     const route = {
       id: 'qwen3.5-omni-plus-realtime',
       baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
@@ -145,6 +174,8 @@ describe('Live provider credentials', () => {
       realtimeOnly: true,
     };
 
+    // 【補足】ルートを含む Settings を作るヘルパー。liveVoice の model は既定でルート ID。
+    // providers を差し替えるとルート定義の異常系を、extra で env ブロック等を追加できる。
     function routed(
       liveVoice: Record<string, unknown> = {},
       providers: Record<string, unknown[]> = { openai: [route] },
@@ -159,6 +190,8 @@ describe('Live provider credentials', () => {
       } as unknown as Settings;
     }
 
+    // 【補足】基本形: baseUrl（https の compatible-mode）から wss の Realtime URL を導出し、
+    // 渡された env から envKey のキーを読む（前後の空白は trim される）。
     it('takes the endpoint from baseUrl and the key from envKey', () => {
       const credential = resolveLiveProviderCredential(routed(), {
         env: { DASHSCOPE_API_KEY: ' env-secret ' },
@@ -171,6 +204,7 @@ describe('Live provider credentials', () => {
       expect(credential.apiKey).toBe('env-secret');
     });
 
+    // 【補足】ルートが見つかった場合、liveVoice 直下の旧来の apiKey/endpoint より優先されること。
     it('prefers the route over the free-standing endpoint and key', () => {
       const credential = resolveLiveProviderCredential(
         routed(
@@ -186,11 +220,15 @@ describe('Live provider credentials', () => {
       expect(credential.apiKey).toBe('env-secret');
     });
 
+    // 【補足】process.env を一時的に書き換え、env 引数を渡さなければそれが読まれないことを確認する。
+    // finally で元の値に戻し、他のテストへ影響させない。
     it('never reads the process environment on its own', () => {
       const previous = process.env['DASHSCOPE_API_KEY'];
       process.env['DASHSCOPE_API_KEY'] = 'ambient-secret';
       try {
         // No `env` passed: the ambient variable must not be picked up.
+        // `env` を渡していないので、プロセスの環境変数（ambient）は拾われてはならない。
+        // 【補足】環境変数の読み取り元を呼び出し側が明示的に渡す設計で、意図しないキーの流用を防ぐ。
         expect(() => resolveLiveProviderCredential(routed())).toThrow(
           /requires DASHSCOPE_API_KEY/,
         );
@@ -200,6 +238,7 @@ describe('Live provider credentials', () => {
       }
     });
 
+    // 【補足】渡した env にキーが無ければ、settings の env ブロックから読むこと。
     it('falls back to the settings env block for the key', () => {
       const credential = resolveLiveProviderCredential(
         routed({}, undefined, {
@@ -210,6 +249,8 @@ describe('Live provider credentials', () => {
       expect(credential.apiKey).toBe('settings-env-secret');
     });
 
+    // 【補足】ルート使用時にキーが無い場合、旧来の apiKey に黙ってフォールバックせず、
+    // 足りない環境変数名をエラーで示すこと。
     it('names the missing variable instead of using the legacy key', () => {
       expect(() =>
         resolveLiveProviderCredential(routed({ apiKey: 'legacy-secret' }), {
@@ -218,6 +259,8 @@ describe('Live provider credentials', () => {
       ).toThrow(/requires DASHSCOPE_API_KEY/);
     });
 
+    // 【補足】envKey が 'constructor' のような Object.prototype のメンバー名でも、
+    // env['constructor']（= Object 関数）を誤ってキーとして読まないこと（hasOwn で判定している確認）。
     it('does not read an envKey that names an Object.prototype member', () => {
       expect(() =>
         resolveLiveProviderCredential(
@@ -227,6 +270,7 @@ describe('Live provider credentials', () => {
       ).toThrow(/requires constructor/);
     });
 
+    // 【補足】baseUrl から導出した接続先にも DashScope の許可リスト（allow-list）が適用されること。
     it('keeps the DashScope allow-list for a derived endpoint', () => {
       expect(() =>
         resolveLiveProviderCredential(
@@ -240,6 +284,7 @@ describe('Live provider credentials', () => {
         ),
       ).toThrow(/supported secure DashScope WebSocket endpoint/);
       // http would derive ws://, which the allow-list also refuses.
+      // http の baseUrl からは ws:// が導出されるが、これも許可リストで拒否される。
       expect(() =>
         resolveLiveProviderCredential(
           routed(
@@ -258,6 +303,7 @@ describe('Live provider credentials', () => {
       ).toThrow(LiveProviderConfigError);
     });
 
+    // 【補足】ルート定義に baseUrl / envKey が欠けていれば設定エラーになること。
     it('requires baseUrl and envKey on the route', () => {
       expect(() =>
         resolveLiveProviderCredential(
@@ -267,6 +313,7 @@ describe('Live provider credentials', () => {
       ).toThrow(/must declare baseUrl and envKey/);
     });
 
+    // 【補足】ID が同じでも realtimeOnly でないエントリ（通常のチャット用モデル）はルートとみなさないこと。
     it('ignores a same-id entry that is not realtimeOnly', () => {
       const input = routed(
         { apiKey: 'legacy-secret' },
@@ -274,6 +321,7 @@ describe('Live provider credentials', () => {
       );
       expect(listLiveRealtimeRoutes(input)).toEqual([]);
       // Falls through to the unchanged free-standing path.
+      // 従来どおりの liveVoice 直下の設定（free-standing）による解決にフォールスルーする。
       expect(resolveLiveProviderCredential(input, { env: {} }).apiKey).toBe(
         'legacy-secret',
       );
@@ -282,6 +330,9 @@ describe('Live provider credentials', () => {
     it('fails a provider-qualified selector that names no route instead of falling back', () => {
       // Route deleted / flag dropped / typo: the stored legacy key and
       // endpoint must not be picked up silently.
+      // ルートが削除された / realtimeOnly フラグが外れた / タイプミス、のいずれでも、
+      // 保存済みの旧キーと接続先を黙って使ってはいけない。
+      // 【補足】"openai:..." のようにプロバイダーを明示した指定はルート利用の意思表示なので、見つからなければエラーにする。
       const input = routed(
         { model: `openai:${route.id}`, apiKey: 'legacy-secret' },
         { openai: [{ ...route, realtimeOnly: undefined }] },
@@ -291,6 +342,8 @@ describe('Live provider credentials', () => {
       );
     });
 
+    // 【補足】コロンを含んでいても、前半が modelProviders に存在するプロバイダー名でなければ
+    // 単なるモデル ID として扱い、従来の liveVoice 直下のキーで解決すること。
     it('keeps treating an id that merely contains a colon as a bare id', () => {
       const credential = resolveLiveProviderCredential(
         routed({ model: 'vendor:custom-realtime', apiKey: 'legacy-secret' }),
@@ -300,6 +353,8 @@ describe('Live provider credentials', () => {
       expect(credential.apiKey).toBe('legacy-secret');
     });
 
+    // 【補足】ルートが見つからず旧来のキーも無いときは「ルートに一致しない」と分かるエラーにすること
+    // （タイプミスに気づけるようにするため）。
     it('says the route was not found when the free-standing key is missing', () => {
       expect(() =>
         resolveLiveProviderCredential(routed({ model: 'mistyped-id' }), {
@@ -308,6 +363,8 @@ describe('Live provider credentials', () => {
       ).toThrow(/'mistyped-id' matches no realtimeOnly route/);
     });
 
+    // 【補足】同じモデル ID のルートが複数プロバイダーにある場合、ID だけでは曖昧なのでエラー。
+    // "dashscope-intl:<id>" のようにプロバイダーを付ければ一意に解決でき、そのプロバイダーの接続先が使われる。
     it('resolves provider:modelId and refuses an ambiguous bare id', () => {
       const input = routed(
         {},
@@ -338,10 +395,12 @@ describe('Live provider credentials', () => {
         'wss://dashscope-intl.aliyuncs.com/api-ws/v1/realtime',
       );
       // The upstream sees the bare model id, not the selector.
+      // 上流（Realtime API）に送るのは "provider:" を外した素のモデル ID であり、セレクター文字列ではない。
       expect(credential.realtimeModel).toBe(route.id);
     });
   });
 
+  // 【補足】liveVoice.endpoint に https の baseUrl が保存されていても、wss の Realtime URL に変換して使うこと。
   it('connects a stored base URL through its Realtime endpoint', () => {
     const credential = resolveLiveProviderCredential(
       settings({
@@ -359,6 +418,8 @@ describe('Live provider credentials', () => {
     );
   });
 
+  // 【補足】接続先文字列の正規化。受け入れ例: wss はそのまま、https の compatible-mode は
+  // /api-ws/v1/realtime へ変換、前後空白と末尾スラッシュは除去、https の realtime パスは wss 化。
   describe('normalizeLiveRealtimeEndpoint', () => {
     it.each([
       [
@@ -381,6 +442,7 @@ describe('Live provider credentials', () => {
       expect(normalizeLiveRealtimeEndpoint(input)).toBe(expected);
     });
 
+    // 【補足】拒否例: URL でない、DashScope 以外のホスト、平文 http/ws、クエリや user:pass に資格情報を含むもの。
     it.each([
       'not a url',
       'wss://example.com/api-ws/v1/realtime',

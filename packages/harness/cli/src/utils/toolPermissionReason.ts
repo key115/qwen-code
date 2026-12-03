@@ -7,6 +7,13 @@
 
 import type { ToolPermissionReason } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: ツール実行の許可/拒否判定の理由（ToolPermissionReason）を、外部プロトコル
+// （SDK の canUseTool 応答など）向けの文字列形式に変換（シリアライズ）する。
+// 主な呼び出し元: packages/harness/cli/daemon-host.ts（デーモンが権限判定の結果をクライアントへ送る際）。
+// 内部の判定理由の種類（attribution.type）は外部仕様より細かいので、ここで外部の値の集合に丸める。
+
+// 【補足】外部に公開する判定理由の種類（文字列リテラルのユニオン型）。
+
 export type CanUseToolDecisionReasonType =
   | 'rule'
   | 'mode'
@@ -20,6 +27,9 @@ export type CanUseToolDecisionReasonType =
   | 'classifier'
   | 'other';
 
+// 【補足】内部の attribution.type を外部の種類に対応付ける。
+// 例: 'managedRule'（管理者が配布したルール）→ 'rule'、'interaction'（ユーザー操作）→ 'other'。
+// 未知の種類は undefined を返し、外部には理由の種類を送らない。
 export function serializeCanUseToolDecisionReasonType(
   reason: ToolPermissionReason | undefined,
 ): CanUseToolDecisionReasonType | undefined {
@@ -56,6 +66,8 @@ export function getCanUseToolClassifierApprovable(
   return undefined;
 }
 
+// 【補足】判定理由の説明文（自由記述）を返す。ルール/モードは種類名だけで十分なので undefined、
+// 管理ルールはメッセージ、フックは理由文（無ければ「Hook: フック名」）を返す。
 export function serializeCanUseToolDecisionReason(
   reason: ToolPermissionReason | undefined,
 ): string | undefined {

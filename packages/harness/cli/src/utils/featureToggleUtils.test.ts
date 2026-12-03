@@ -18,6 +18,18 @@ import {
 } from '../config/settings.js';
 import { CONFIG_DIR } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: featureToggleUtils.ts の enableFeature() / disableFeature() のテスト。
+// 「ある機能（エージェント、スキル等）を設定ファイル上で有効/無効にする」共通処理で、
+// 機能ごとの差分（どのキーを読むか・書くか）は FeatureToggleStrategy として外から渡す
+// （Java の Strategy パターンそのもの）。agentSettings.ts などがこの共通処理を使う。
+// 共通処理の仕様:
+//   - enable: スコープ未指定なら User / Project の全スコープを調べ、有効化が必要なスコープだけに書く
+//   - disable: 指定した 1 スコープだけを無効にする（Session のような保存先のないスコープはエラー）
+//   - 書き込み不要なら status 'no-op'、書いたら 'success'
+// ここでは Strategy をモックにして、共通処理の振る舞いだけを検証する。
+
+// 【補足】User / Project の 2 スコープ（設定内容と settings.json のパス）を持つ偽の LoadedSettings を作る。
+
 function createMockLoadedSettings(opts: {
   userSettings?: Record<string, unknown>;
   projectSettings?: Record<string, unknown>;
@@ -46,6 +58,8 @@ function createMockLoadedSettings(opts: {
   return mockSettings;
 }
 
+// 【補足】判定関数（needsEnabling / isExplicitlyDisabled）をテストごとに差し替えられる偽の Strategy。
+// 既定は「どのスコープも変更不要」。enable / disable は呼び出し回数の確認用。
 function createMockStrategy(overrides?: {
   needsEnabling?: (
     settings: LoadedSettings,
@@ -119,6 +133,8 @@ describe('featureToggleUtils', () => {
     });
 
     it('should include correct scope paths in the result', () => {
+      // 【補足】結果に各スコープの settings.json のパスが入ること。UI の完了メッセージ
+      // （例: agentUtils.ts の renderAgentActionFeedback）でどのファイルを変えたか表示するのに使う。
       const settings = createMockLoadedSettings({
         userPath: '/custom/user/path',
         workspacePath: '/custom/workspace/path',
@@ -178,6 +194,7 @@ describe('featureToggleUtils', () => {
     });
 
     it('should return error for an invalid  scope', () => {
+      // 【補足】Session スコープはファイルに保存されないため無効化の書き込み先にできず、エラーになる。
       const settings = createMockLoadedSettings({});
       const strategy = createMockStrategy();
 

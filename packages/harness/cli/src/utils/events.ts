@@ -7,6 +7,14 @@
 
 import { EventEmitter } from 'node:events';
 
+// 【補足】このファイルの役割: TUI（Ink/React で描いた端末 UI）内の、コンポーネントをまたぐ
+// アプリ全体のイベントバス appEvents を定義する。React の props で渡しにくい通知
+// （一時メッセージの表示、デバッグコンソールを開く、末尾へスクロール等）をここで発行・購読する。
+// 主な利用箇所: ui/components/InputPrompt.tsx、Composer.tsx、DebugProfiler.tsx、
+// ui/hooks/useLocalTuiSessionOrchestrator.ts。
+
+// 【補足】入力欄付近に短時間だけ表示する「一時メッセージ」の種類。
+
 export enum TransientMessageType {
   Warning = 'warning',
   Hint = 'hint',
@@ -29,6 +37,7 @@ export interface TransientMessagePayload {
   durationMs?: number;
 }
 
+// 【補足】長めに表示したい一時メッセージ用の表示時間（10 秒）。`10_000` の `_` は数値の桁区切り（Java と同じ）。
 export const LONG_TRANSIENT_MESSAGE_DURATION_MS = 10_000;
 
 export enum AppEvent {
@@ -52,6 +61,8 @@ export interface UserScrolledPayload {
   isAtBottom?: boolean;
 }
 
+// 【補足】イベント名 → リスナーが受け取る引数リスト（タプル型）の対応表。EventEmitter<AppEvents> と
+// 型引数に渡すことで、emit/on の引数がイベントごとに型チェックされる。never[] は「引数なし」を表す。
 export interface AppEvents {
   [AppEvent.OpenDebugConsole]: never[];
   [AppEvent.Flicker]: never[];
@@ -61,4 +72,6 @@ export interface AppEvents {
   [AppEvent.UserScrolled]: [UserScrolledPayload?];
 }
 
+// 【補足】プロセス内で共有されるシングルトンのイベントバス（モジュールは 1 度しか評価されないため）。
+// 使い方: appEvents.emit(AppEvent.TransientMessage, {...}) / appEvents.on(AppEvent.Flicker, () => ...)。
 export const appEvents = new EventEmitter<AppEvents>();

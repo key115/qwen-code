@@ -11,6 +11,13 @@ import {
   writeArchivedSessionSort,
 } from './archived-session-sort';
 
+// 【補足】このファイルの役割: archived-session-sort.ts（サイドバーの「アーカイブ済みセッション」一覧の
+// 並び替え・検索・日時表示のヘルパー）の単体テスト。並び順の設定を接続先ホストごとに localStorage へ
+// 保存する処理、デーモン（daemon、バックエンドのサーバープロセス）への sortBy 指定の変換、
+// 4 種類の並び替えモード、検索の一致判定を検証する。jsdom 環境なので localStorage が使える。
+//
+// 【補足】テスト用の DaemonSessionSummary を作るヘルパー。`Partial<...> & { sessionId: string }` は
+// 「全フィールド省略可だが sessionId だけは必須」という交差型（intersection type）。
 function makeSummary(
   overrides: Partial<DaemonSessionSummary> & { sessionId: string },
 ): DaemonSessionSummary {
@@ -22,6 +29,7 @@ function makeSummary(
 }
 
 describe('archived-session-sort', () => {
+  // 【補足】各テスト前に localStorage を空にし、各テスト後に vi.spyOn で差し替えたモックを元に戻す。
   beforeEach(() => {
     localStorage.clear();
   });
@@ -30,6 +38,8 @@ describe('archived-session-sort', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】並び順の設定がホスト（接続先 URL）ごとに独立して保存されること、
+  // 未保存時や不正な値（'bogus'）が保存されている場合は既定値 'updatedAt' に戻ることを確認する。
   it('persists archived sort preferences per host independently', () => {
     expect(readArchivedSessionSort('http://localhost:7777')).toBe('updatedAt');
     writeArchivedSessionSort('http://localhost:7777', 'alphabetical');
@@ -46,6 +56,8 @@ describe('archived-session-sort', () => {
     expect(readArchivedSessionSort('http://localhost:7777')).toBe('updatedAt');
   });
 
+  // 【補足】Storage.prototype の getItem/setItem を例外を投げるモックに差し替え、localStorage が使えない環境
+  // （プライベートブラウジングや埋め込み iframe 等）でも既定値を返し、書き込みで例外が漏れないことを確認する。
   it('handles disabled localStorage gracefully', () => {
     vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
       throw new Error('denied');
@@ -59,6 +71,9 @@ describe('archived-session-sort', () => {
     ).not.toThrow();
   });
 
+  // 【補足】クライアント側の並び順を、デーモンの一覧 API に渡す sortBy に変換する。第 2 引数は
+  // 「デーモンが lastUserPromptAt での並び替えに対応しているか」。非対応なら undefined（サーバーの既定順）、
+  // createdAt/alphabetical はサーバー側に対応する順序が無いので updatedAt で取得してクライアント側で並べ直す。
   it('maps client sort to server sortBy based on daemon capability', () => {
     expect(toServerArchivedSortBy('updatedAt', false)).toBeUndefined();
     expect(toServerArchivedSortBy('lastUserPromptAt', false)).toBeUndefined();
@@ -69,6 +84,8 @@ describe('archived-session-sort', () => {
     expect(toServerArchivedSortBy('alphabetical', true)).toBe('updatedAt');
   });
 
+  // 【補足】並び順の種類に応じて表示する日時（とその種類）を選ぶこと、alphabetical では updatedAt を使うこと、
+  // 日付文字列が不正なら有効な別の日時へフォールバックし、どれも無ければ undefined になることを確認する。
   it('resolves timestamps by sort kind with valid fallbacks', () => {
     const session = makeSummary({
       sessionId: 's1',
@@ -115,6 +132,8 @@ describe('archived-session-sort', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】日時の整形: 不正な値や空文字は空文字列になり、有効な値は言語（en / zh-CN）に応じて整形されることを確認する。
+  // 具体的な書式はタイムゾーンや実行環境のロケールデータで変わるため、年が含まれることだけを検証している。
   it('formats valid timestamps and returns empty string for invalid ones', () => {
     expect(formatArchivedTimestamp('invalid', 'en')).toBe('');
     expect(formatArchivedTimestamp('', 'en')).toBe('');
@@ -128,6 +147,8 @@ describe('archived-session-sort', () => {
     expect(formattedZh).toContain('2026');
   });
 
+  // 【補足】4 つの並び替えモード（更新日時・最終プロンプト日時・作成日時・名前順）すべてで結果が決定的になること、
+  // 日時が欠けたセッション（untitled）は末尾に回り、名前順は大文字小文字を区別しないことを確認する。
   it('sorts archived sessions across all four modes deterministically', () => {
     const a = makeSummary({
       sessionId: 'b-id',
@@ -175,6 +196,8 @@ describe('archived-session-sort', () => {
     ).toEqual(['a-id', 'b-id', 'c-id']);
   });
 
+  // 【補足】検索語が表示名・セッション ID・ブランチ名・PR 番号（# 付きも可）・関連 Issue 番号のいずれかに
+  // 大文字小文字を無視して一致すれば true、空や空白だけの検索語はすべて一致扱いになることを確認する。
   it('matches displayName, sessionId, and git metadata case-insensitively', () => {
     const session = makeSummary({
       sessionId: 'deadbeef-1111-4111-8111-111111111111',

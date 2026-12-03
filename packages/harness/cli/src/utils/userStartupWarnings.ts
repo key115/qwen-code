@@ -23,6 +23,14 @@ import {
   isWorkspaceTrusted,
 } from '../config/trustedFolders.js';
 
+// 【補足】このファイルの役割: CLI 起動時に、作業ディレクトリに関する注意喚起（警告）を集める。
+// - ホームディレクトリで起動した（大量のファイルがコンテキスト対象になり得る）
+// - ルートディレクトリ（/）で起動した（ファイルシステム全体が対象になる）
+// - ネットワーク上のパス（Windows の UNC パスなど）で起動した（資格情報がそのホストへ送られる）
+// - 端末の互換性に関する警告（core の getCompatibilityWarnings）
+// 主な呼び出し元: startup/rootCommandHandler.ts。結果は起動時の画面に警告として表示される。
+
+// 【補足】1 つの警告条件の定義。check() は警告文を返す（問題なければ null）。priority は表示の優先度。
 type WarningCheck = {
   id: string;
   check: (
@@ -136,6 +144,9 @@ const WARNING_CHECKS: readonly WarningCheck[] = [
   networkWorkingDirectoryCheck,
 ];
 
+// 【補足】全ての警告チェックを Promise.all で並行実行し、警告があったものだけを集める。
+// 設定 ui.showCompatibilityWarnings が false でなければ、端末互換性の警告も追加する。
+// options.isAlternateBuffer は TUI が代替画面バッファ（alternate buffer）を使うかどうかで、互換性判定に使われる。
 export async function getUserStartupWarnings(
   settings: Settings,
   workspaceRoot: string = process.cwd(),

@@ -17,6 +17,18 @@
 //! このトレイトが両者の境界のすべてである。プラットフォーム別クレートはコアの内部に
 //! 依存せずに実装でき、コアもプラットフォーム別クレートの内部には立ち入らない。
 
+// 【補足】このファイルの役割: OS 依存部分（macOS / Linux / Windows）とブラウザー操作コアの境界になる
+// トレイト `BrowserPlatform`（Java の interface に相当）と、その引数・戻り値の型を定義する。
+// - 実装: platform-macos/src/browser/platform.rs（MacOsBrowserPlatform）、
+//   platform-linux/src/browser_platform.rs、platform-windows/src/browser_platform.rs。
+//   テストでは tools.rs の MockPlatform、v2_tests.rs の FixturePlatform が実装する。
+// - 利用: engine.rs の `BrowserEngine::new(Arc<dyn BrowserPlatform>)` が保持し、バインディング解決・
+//   変更前の再検証・`browser_prepare`（prepare.rs）などで呼び出す。
+// - 「準備（prepare）」とは、ブラウザーに CDP（DevTools）接続口を用意すること。既存の本人プロファイルに
+//   繋ぐ方式と、ドライバー専用の分離プロファイルでブラウザーを新規起動する方式がある。
+// `#[derive(Serialize, Deserialize)]` は serde による JSON 変換の自動実装（Java の Jackson アノテーションに近い）。
+// `#[serde(rename_all = "snake_case")]` で enum 値は `isolated_new` のようなスネークケース文字列になる。
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
@@ -25,6 +37,8 @@ use super::types::{
     BrowserClassification, BrowserProduct, NativeWindowInfo, OwnedEndpoint, ProcessFingerprint,
 };
 
+// 【補足】ドライバー専用の分離プロファイルの使い方。IsolatedNew = 毎回新しい使い捨てプロファイル、
+// IsolatedNamed = 名前付きで再利用するプロファイル（`PrepareProfile.name` で指定）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PrepareProfileMode {
@@ -136,6 +150,9 @@ pub struct PrepareOutcome {
     pub attachment: Option<PrepareAttachment>,
 }
 
+// 【補足】既存プロファイルに接続した場合に結果へ付く情報。
+// capabilities_invalidated が true なら、以前に発行したタブ ID や参照が無効になったことを示し、
+// next_action でエージェントが次に行うべき操作（例: 状態の取り直し）を案内する【推測】。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrepareAttachment {
     pub kind: PrepareAttachmentKind,
@@ -150,6 +167,8 @@ pub enum PrepareAttachmentKind {
     ExistingProfile,
 }
 
+// 【補足】ブラウザーが表示する「リモートデバッグ接続を許可しますか」等の同意プロンプトを処理する要求。
+// attempt は何回目の試行かを表す。handle_existing_profile_consent() に渡される。
 #[derive(Debug, Clone)]
 pub struct BrowserConsentRequest {
     pub pid: i64,
@@ -178,6 +197,9 @@ pub struct ExistingProfileSetupRequest {
 ///
 /// 範囲を限定した、既存プロファイルの1回の
 /// セットアップで利用者に見えると宣言されている影響。
+// 【補足】各 bool は「セットアップ中に実際に起きたこと」の申告。設定ページを開いた/閉じた、リモートデバッグを
+// 有効化した、ピクセル座標による操作に頼った、ウィンドウを前面に出した、グローバル入力を注入した等。
+// ユーザーの画面に影響する副作用を隠さず結果として報告するために使う（PrepareSideEffects に反映される【推測】）。
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ExistingProfileSetupOutcome {
     pub opened_setup_page: bool,
@@ -231,6 +253,8 @@ pub enum BrowserVisualActionKind {
     Drag,
 }
 
+// 【補足】visualize_browser_action() に渡す「エージェントのカーソル表示」用の情報。
+// どのセッションのどのウィンドウ・タブで、画面上のどこに、どの種類の操作をするかを伝える。
 #[derive(Debug, Clone)]
 pub struct BrowserVisualAction {
     pub session: String,
@@ -261,6 +285,9 @@ pub struct BrowserVisualAction {
     pub kind: BrowserVisualActionKind,
 }
 
+// 【補足】browser_prepare がユーザー環境に与えた副作用の一覧（ブラウザーを起動/再起動した、プロファイルを作った、
+// 設定を変えた、同意画面を出した等）。PrepareOutcome.side_effects としてツール結果に含まれ、
+// エージェントや利用者が「何が変わったか」を把握できるようにする。`Default` で全 false から始める。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PrepareSideEffects {
     pub launched_browser: bool,
@@ -295,6 +322,10 @@ pub struct PrepareSideEffects {
 /// 失敗を示す規約。呼び出し元エージェントに構造化した拒否として
 /// 知らせるべき状態では、`Err(BrowserRefusal)` を返す。基盤の
 /// 障害も含み、その場合は `browser_route_unavailable` が対応する。
+// 【補足】`#[async_trait]` はトレイトに async fn を書けるようにするマクロ（動的ディスパッチ `dyn BrowserPlatform`
+// で使うため）。`Send + Sync` はスレッド間で共有可能であることの要求。
+// 本体を持つメソッド（例: visualize_browser_action）は既定実装付きで、Java の interface の default メソッドに相当する。
+// 本体のないメソッド（classify_browser、native_window など）は各 OS 実装が必ず実装する必要がある。
 #[async_trait]
 pub trait BrowserPlatform: Send + Sync {
     /// Explain why a trusted CDP Input route cannot preserve background
@@ -386,6 +417,8 @@ pub trait BrowserPlatform: Send + Sync {
         pid: i64,
         expected_ws_url: &str,
     ) -> Result<Option<OwnedEndpoint>, BrowserRefusal> {
+        // 【補足】既定実装: 通常の検出結果のうち、起動時に期待した WebSocket URL と一致するものだけを採用する。
+        // `filter` は Option の中身が条件を満たさなければ None にする。
         Ok(self
             .discover_owned_endpoint(pid)
             .await?
@@ -438,6 +471,7 @@ pub trait BrowserPlatform: Send + Sync {
         &self,
         _request: ExistingProfileSetupRequest,
     ) -> Result<ExistingProfileSetupOutcome, BrowserRefusal> {
+        // 【補足】既定は「このプラットフォームでは自動セットアップ未対応」として拒否する（安全側の既定値）。
         Err(BrowserRefusal::new(
             super::refusal::BrowserRefusalCode::BrowserRequiresSetup,
             "automatic existing-profile endpoint setup is not proven on this platform",
@@ -483,6 +517,7 @@ pub trait BrowserPlatform: Send + Sync {
         &self,
         _request: BrowserConsentRequest,
     ) -> Result<BrowserConsentOutcome, BrowserRefusal> {
+        // 【補足】既定は未対応として拒否。同意プロンプトの自動操作は、確実に特定できる OS 実装だけが上書きする。
         Err(BrowserRefusal::new(
             super::refusal::BrowserRefusalCode::BrowserRouteUnavailable,
             "prompt-assisted existing-profile attachment is not proven on this platform",

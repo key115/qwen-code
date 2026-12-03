@@ -21,6 +21,20 @@ import {
   setPreferredGeneration,
 } from './modelPreference.js';
 
+// 【補足】このファイルの役割: セッション再開（--resume / /resume）時に、保存済みトランスクリプトに
+// 記録されていた実行時設定（モデル、生成パラメータ generation、推論強度 reasoningEffort、
+// コンテキストウィンドウ contextWindow）を現在の Config に復元する。
+// 主な呼び出し元: startup/rootCommandHandler.ts、headless/headlessSession.ts、
+// ui/hooks/useSessionResume.ts、thread-manager/thread-session/threadSession.ts。
+// 共通方針:
+//   1. CLI 引数（--model、--reasoning-effort など）で明示された値はトランスクリプトより優先し、復元しない。
+//   2. 復元値が不正・未対応なら runLogger にスキップ理由を記録して何もしない（例外にしない）。
+//   3. await の前後でモデル・リクエスト識別子・セッション ID が変わっていないかを毎回確認し、
+//      途中でユーザーが別モデルへ切り替えた等の競合（race condition）があれば復元を中断する。
+// 値の意味: undefined = 「復元しなかった/記録なし」、null = 「明示的に未設定だった」（Java の Optional と違い
+// TypeScript では undefined と null を別の状態として使い分けている）。
+
+// 【補足】restoreRuntimeConfigFromResumeData() の戻り値。実際に復元できた項目だけが入る。
 export interface ResumeRuntimeConfigRestoreResult {
   model?: string;
   reasoningEffort?: string | null;
@@ -28,6 +42,9 @@ export interface ResumeRuntimeConfigRestoreResult {
   generation?: LlmGenerationConfig | null;
 }
 
+// 【補足】実行時設定の一括復元の入口。モデル → generation → 推論強度 → コンテキストウィンドウの順に
+// 復元する。モデルを先に戻すのは、後続の設定がモデル単位の preference として保存されるため。
+// 各ステップの間で stillCurrent() を確認し、状態が変わっていたらその時点までの結果を返して打ち切る。
 export async function restoreRuntimeConfigFromResumeData(
   config: Config,
   resumedData: SessionResumeData,
@@ -37,6 +54,8 @@ export async function restoreRuntimeConfigFromResumeData(
   const initialModel = config.getModel();
   const model = await restoreModelFromResumeData(config, resumedData);
   const resumeModel = resumedData.model?.trim();
+  // 【補足】トランスクリプトのモデルに切り替えられなかった（無効化・未登録など）のに、現在のモデルが
+  // それと異なる場合、別モデル向けの generation 等を当ててしまわないよう残りの復元をスキップする。
   if (resumeModel && model === undefined && config.getModel() !== resumeModel) {
     runLogger.log(
       '[session.resume] runtime_config.restore_skipped',
@@ -48,6 +67,9 @@ export async function restoreRuntimeConfigFromResumeData(
     return { model };
   }
   const cliModel = config.getCliModel?.()?.trim();
+  // 【補足】トランスクリプトにモデル記録がなく、CLI で --model が指定されている場合も、
+  // どのモデル用の設定か分からないため復元しない。
+  // `getCliModel?.()` はメソッド自体が存在しない場合（古い Config 実装やモック）に undefined を返すオプショナル呼び出し。
   if (cliModel && !resumeModel) {
     runLogger.log(
       '[session.resume] runtime_config.restore_skipped',
@@ -60,6 +82,9 @@ export async function restoreRuntimeConfigFromResumeData(
   }
 
   const targetModel = config.getModel();
+  // 【補足】非同期処理の合間に状態が変わっていないかを確認するクロージャ。
+  // モデル・リクエスト識別子・セッション ID のどれかが変わっていれば false。
+  // また、モデル復元をしていない（model === undefined）なら、開始時のモデルのままであることも要求する。
   const stillCurrent = () =>
     config.getModel() === targetModel &&
     (model !== undefined || targetModel === initialModel) &&
@@ -80,6 +105,8 @@ export async function restoreRuntimeConfigFromResumeData(
   return { model, reasoningEffort, contextWindow, generation };
 }
 
+// 【補足】生成パラメータ（temperature 等のサンプリング設定や reasoning ブロック）を復元する。
+// resumedData.generation が undefined なら記録なし、null なら「未設定だった」ことを表し設定を消す。
 async function restoreGenerationFromResumeData(
   config: Config,
   resumedData: SessionResumeData,
@@ -105,6 +132,7 @@ async function restoreGenerationFromResumeData(
   const identity = config.getModelRequestIdentity();
   const sessionId = config.getSessionId();
   const listed = await config.getModelProviderManager().getModel(modelKey);
+  // 【補足】await の間にモデルやセッションが切り替わっていたら、古い前提で書き込まないよう中断する。
   if (
     modelKey !== config.getModel() ||
     identity !== config.getModelRequestIdentity() ||
@@ -128,6 +156,7 @@ async function restoreGenerationFromResumeData(
     });
   }
 
+  // 【補足】現在値と復元値を JSON 文字列化して比較し、差分があるときだけ保存する（不要な書き込みとログを避ける）。
   if (
     JSON.stringify(getPreferredGeneration(config, listed) ?? null) !==
     JSON.stringify(next ?? null)
@@ -143,6 +172,14 @@ async function restoreGenerationFromResumeData(
   return resumedData.generation === null ? null : next;
 }
 
+// 【補足】トランスクリプトに記録されたモデルへ切り替える。切り替えた（または既に同じだった）場合は
+// そのモデル名を、復元しなかった場合は undefined を返す。
+// 手順:
+//   1. CLI で --model が指定されていれば復元しない。
+//   2. モデル一覧が取得できる場合、そのモデルが存在し有効（enabled）かを確認する。
+//   3. CLI の推論強度指定があれば、切り替え前の推論設定を退避する。
+//   4. config.setModel() で切り替え、退避した推論設定を新モデルに再適用する。
+// 各 await の後で状態変化（競合）を確認し、変わっていれば undefined を返す。
 export async function restoreModelFromResumeData(
   config: Config,
   resumedData: SessionResumeData,
@@ -167,6 +204,7 @@ export async function restoreModelFromResumeData(
   const identity = config.getModelRequestIdentity();
   const sessionId = config.getSessionId();
   const models = await manager.listModels();
+  // 【補足】一覧が空（プロバイダーが一覧を提供しない等）の場合は存在確認ができないので、そのまま切り替えを試みる。
   const hasListedModels = models.length > 0;
   const modelEntry = hasListedModels
     ? await manager.getModel(model)
@@ -249,6 +287,8 @@ export async function restoreModelFromResumeData(
   return model;
 }
 
+// 【補足】推論強度（reasoning effort、例: low/medium/high）を復元する。
+// CLI の --reasoning-effort が指定されていれば復元しない。null は「推論強度なし」に戻すことを意味する。
 async function restoreReasoningEffortFromResumeData(
   config: Config,
   resumedData: SessionResumeData,
@@ -318,6 +358,9 @@ async function restoreReasoningEffortFromResumeData(
   return resumedData.reasoningEffort;
 }
 
+// 【補足】コンテキストウィンドウ（モデルに渡せる最大トークン数）の選択を復元する。
+// CLI 指定があれば復元しない。値は正の整数で、かつモデルが対応する候補
+// （getAvailableContextWindows）に含まれる場合のみ適用する。null なら設定を消して既定値に戻す。
 async function restoreContextWindowFromResumeData(
   config: Config,
   resumedData: SessionResumeData,

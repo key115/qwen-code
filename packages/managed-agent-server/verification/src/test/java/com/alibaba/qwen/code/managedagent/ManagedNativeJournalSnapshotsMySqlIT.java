@@ -1,4 +1,13 @@
 package com.alibaba.qwen.code.managedagent;
+// 【補足】このファイルの役割: ネイティブジャーナルスナップショット（ManagedNativeJournalSnapshots。Session ジャーナルの
+// コミット済み部分を、Harness が再生（replay）に使える不変イメージ＝マニフェスト＋複数ページとして公開する仕組み）を、
+// 本物の MySQL（InnoDB）で検証する結合テスト。
+// - 親クラス ManagedNativeJournalSnapshotsTest の H2 向けテストをすべて継承して MySQL で再実行し、さらに
+//   InnoDB 固有の行ロック・ネクストキーロック（next-key lock）・デッドロックが絡む並行公開のケースを追加している。
+// - 親クラスの FaultJdbc（jdbc フィールド）に用意されたフック（afterPage / afterClaim / afterClaimLock）で、
+//   処理の途中にラッチやバリアを差し込み、実行順序を強制して競合を再現する。
+// - snapshotPins(): スナップショットが保持するリソース参照（owner_kind='NATIVE_SNAPSHOT'）の件数。公開成功で 2（マニフェスト＋ページ）。
+// 実行には -Dmysql.url / -Dmysql.user が必要（IsolatedManagedSchemaMySqlTestDatabase がテストごとに専用 DB を作る）。
 
 import com.alibaba.qwen.code.managedagent.contracts.persistence.ManagedSessionStoreModels;
 import com.alibaba.qwen.code.managedagent.persistence.IsolatedManagedSchemaMySqlTestDatabase;
@@ -17,6 +26,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class ManagedNativeJournalSnapshotsMySqlIT extends ManagedNativeJournalSnapshotsTest {
     private IsolatedManagedSchemaMySqlTestDatabase database;
 
+    // 【補足】スナップショット構築（ページ読み出し）を 1 ページ目の後で一時停止させ、その間に
+    // (1) Writer のリース更新（renewWriter）、(2) 別 Session のジャーナル作成、(3) 同じ Session への新しいコミット が
+    // ブロックされずに完了することを確認する（長時間ロックを握らない設計）。
+    // 再開後、構築中にジャーナルの先頭（head）が進んでいたので公開は ManagedAgentException で拒否され、参照も残らない。
     @Test
     void buildingAPrefixDoesNotBlockRenewalOrOtherCommitsAndRejectsAChangedHead() throws Exception {
         commitMonitor();
@@ -56,6 +69,8 @@ class ManagedNativeJournalSnapshotsMySqlIT extends ManagedNativeJournalSnapshots
         assertThat(snapshotPins()).isZero();
     }
 
+    // 【補足】CyclicBarrier で 2 スレッドを同時に走らせ、同じスナップショットを同時に公開する。
+    // 片方は新規公開（replayed=false）、もう片方は再生（replayed=true）となり、参照は 2 件だけ（二重に作られない）。
     @Test
     void concurrentPublicationOfTheSameIdentityCommitsOnce() throws Exception {
         var request = request("concurrent");
@@ -74,6 +89,8 @@ class ManagedNativeJournalSnapshotsMySqlIT extends ManagedNativeJournalSnapshots
         assertThat(snapshotPins()).isEqualTo(2);
     }
 
+    // 【補足】1 件目がマニフェスト行を取得（claim）した直後に 2 件目が届くケース（lateSecondPublication 参照）。
+    // 公開は 1 回だけで、ページがマニフェスト ID の直下に並ぶ前提（requirePagesJustBelowTheManifest）も確認する。
     @Test
     void aSecondPublicationWaitsForTheFirstWithoutLosingADeadlock() throws Exception {
         lateSecondPublication(request("concurrent"));
@@ -88,6 +105,11 @@ class ManagedNativeJournalSnapshotsMySqlIT extends ManagedNativeJournalSnapshots
         // retries. These page keys differ from run to run, so this case shows
         // the realistic shape; the single-page cases are the deterministic
         // witnesses of the cycle.
+        // 最初の Build がマニフェストの直下の隙間（gap）にページを挿入するたびに、待機中の upsert がまたロールバック
+        // されてしまい、その回数は publish の再試行回数を超えることも多い。ページのキーは実行ごとに変わるので、
+        // このケースは現実的な形を示すものであり、この循環を決定的に再現する証拠は 1 ページのケースの方である。
+        // 【補足】監視レコードを 30 件コミットして長いジャーナル（ページ多数）を作り、遅れて届いた 2 件目の公開が
+        // ロールバックされ続けずに完了することを確認する。
         commitMonitors(30);
         lateSecondPublication(request("long-journal"));
     }
@@ -100,6 +122,10 @@ class ManagedNativeJournalSnapshotsMySqlIT extends ManagedNativeJournalSnapshots
      * 最初の公開がマニフェスト行の処理権を取得してからページを書き込むまでの間に、2 番目の公開が
      * 届く。一方が公開し、もう一方は行を upsert せず再生する。どちらの処理権取得もロールバック
      * しない。
+     *
+     * 【補足】手順: (1) afterClaim フックで 1 件目を claim 直後に停止し、その時点の分離レベルを記録する。
+     * (2) 2 件目を開始し、performance_schema でマニフェスト行のロック待ちに入ったことを確認する。
+     * (3) 1 件目を再開 → 1 件目は新規公開、2 件目は再生。デッドロック 0 回、ロック付き読み取り 2 回、upsert 1 回。
      */
     private void lateSecondPublication(ManagedNativeJournalSnapshots.PublishRequest request) throws Exception {
         var claimed = new java.util.concurrent.CountDownLatch(1);
@@ -133,6 +159,8 @@ class ManagedNativeJournalSnapshotsMySqlIT extends ManagedNativeJournalSnapshots
         assertThat(jdbc.claimUpserts).as("claim upserts").hasValue(1);
     }
 
+    // 【補足】1 件目が claim 直後にクラッシュ（SimulatedCrash）しても、待っていた 2 件目が自分で claim して公開する
+    // （replayed=false）。1 件目の失敗に巻き込まれて公開が失われないことの確認。upsert は計 2 回、デッドロック 0 回。
     @Test
     void aPublicationQueuedOnAClaimThatRollsBackPublishesTheSnapshotItself() throws Exception {
         // The first publication fails right after its claim while the second
@@ -173,6 +201,11 @@ class ManagedNativeJournalSnapshotsMySqlIT extends ManagedNativeJournalSnapshots
         // first to upsert waits after its claim until the other queues behind
         // it with a next-key lock; its page insert then closes the cycle, and
         // the retried loser waits on the row instead.
+        // どちらの行もまだ存在しないうちに、両方が処理権取得のロック付き読み取りを通過する。先に upsert した方は、
+        // 処理権取得の後、もう一方がネクストキーロックでその後ろに並ぶまで待つ。続くページ挿入で待ちの循環
+        // （デッドロック）が閉じ、負けた方は再試行で今度は行の解放を待つ。
+        // 【補足】InnoDB はデッドロックを検出すると片方のトランザクションをロールバックする。
+        // 実装はそれを捕まえて再試行するので、最終的に「1 件公開・1 件再生」に収まることを確認する。
         var request = request("concurrent");
         var together = new CyclicBarrier(2);
         jdbc.afterClaim = () -> {
@@ -201,6 +234,9 @@ class ManagedNativeJournalSnapshotsMySqlIT extends ManagedNativeJournalSnapshots
         // without the page in the manifest's gap, this case is a plain race
         // and the counts below mean nothing. Then only the retried loser's
         // read found the row and skipped the upsert.
+        // 最初にこれを確認する。両方の最初の読み取りにバリアのフックが掛かっていないか、マニフェストの隙間に
+        // ページが無ければ、このケースはただの競争になり、以下の件数は意味を持たない。そのうえで、再試行した
+        // 負けた側の読み取りだけが行を見つけ、upsert を省略したことを確認する。
         assertThat(jdbc.claimReads.get()).as("claim locking reads").isGreaterThanOrEqualTo(2);
         requirePagesJustBelowTheManifest(1);
         assertThat(jdbc.claimReads).as("claim locking reads").hasValue(3);
@@ -214,6 +250,11 @@ class ManagedNativeJournalSnapshotsMySqlIT extends ManagedNativeJournalSnapshots
      * in uk_ma_resource_id: those are the inserts a queued next-key
      * lock blocks. The ids are digests of fixed content, so a change to the
      * fixture or the snapshot id can move them apart.
+     *
+     * これらのケースは、uk_ma_resource_id 上でページがマニフェスト ID のすぐ下の隙間に入ることを前提にしている。
+     * 待機中のネクストキーロックがブロックするのはまさにその挿入である。ID は固定内容のダイジェストなので、
+     * フィクスチャやスナップショット ID を変えると両者の位置が離れることがある。
+     * 【補足】resource_id 順に並べたとき、マニフェストの直前 count 件がすべてページであることを確認する。
      */
     private void requirePagesJustBelowTheManifest(int count) {
         var kinds = jdbc.queryForList("SELECT kind FROM ma_resource ORDER BY resource_id", String.class);
@@ -227,6 +268,10 @@ class ManagedNativeJournalSnapshotsMySqlIT extends ManagedNativeJournalSnapshots
      * Waits until a transaction of this schema queues for a record of the
      * manifest's index, read live from performance_schema rather than from
      * INNODB_TRX, which InnoDB refreshes only every ~100 ms.
+     *
+     * このスキーマのトランザクションが、マニフェストのインデックス上のレコードを待つ列に並ぶまで待機する。
+     * 状態は performance_schema からリアルタイムに読む（INNODB_TRX は約 100ms ごとにしか更新されないため）。
+     * 【補足】20ms 間隔でポーリングし、10 秒で諦めて MySqlLockProbe のロック待ち情報付きで失敗させる。
      */
     private void awaitAClaimQueued(String what) throws InterruptedException {
         long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
@@ -243,6 +288,7 @@ class ManagedNativeJournalSnapshotsMySqlIT extends ManagedNativeJournalSnapshots
         }
     }
 
+    // 【補足】トランザクション内で公開し、再生扱い（既に公開済み）だったかを返す補助メソッド。
     private boolean publish(ManagedNativeJournalSnapshots.PublishRequest request) {
         return tx.execute(status -> snapshots.publish("snapshot-tenant", "snapshot-session",
                 "extension-writer-token-0123456789", request)).replayed();
@@ -259,6 +305,7 @@ class ManagedNativeJournalSnapshotsMySqlIT extends ManagedNativeJournalSnapshots
         }
     }
 
+    // 【補足】親クラスの DB フックを上書きして、テストごとの使い捨て MySQL データベースを使う。終了後は cleanup() で DROP する。
     @Override
     protected DataSource dataSource() {
         database = new IsolatedManagedSchemaMySqlTestDatabase();

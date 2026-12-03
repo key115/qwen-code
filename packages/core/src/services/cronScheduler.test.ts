@@ -476,7 +476,7 @@ describe('CronScheduler', () => {
 
     it('fires in next minute after first fire', () => {
       // Every minute
-      // 毎分
+      // 毎分発火するジョブ
       const { fired } = startJob('* * * * *', 'every minute', true);
 
       scheduler.tick(at(10, 30, 59));
@@ -2284,6 +2284,10 @@ describe('CronScheduler', () => {
       // Re-enable keeps the consumed anchors: re-seating a date-pinned cron
       // (up to a year out, outside the tick's jitter window) would never fire
       // or notify. The missed-one-shot pass is the retry surface instead.
+      // 再有効化は消費時の基準時刻を維持する: 日付固定の cron を再設定し直すと（最大 1 年先で、tick の
+      // ジッター窓の外になるため）決して発火も通知もされない。代わりに「取りこぼしたワンショット」の処理が
+      // リトライの入口になる。
+      // 【補足】つまりユーザーが一時停止中のタスクを再有効化すると、次の読み込みで missed として 1 回配信され、消費される。
       const createdAt = Date.now() - 10 * 60_000;
       const firedSlot = slotAfter('* * * * *', createdAt);
       const fired = await loadStarted([
@@ -2292,6 +2296,7 @@ describe('CronScheduler', () => {
           createdAt,
           // Written exactly as the re-enable PATCH leaves the task: enabled,
           // original anchors, and the dispatch-failed run record.
+          // 再有効化の PATCH がタスクを残す形そのもの: enabled、元の基準時刻、配送失敗の実行記録。
           lastFiredAt: firedSlot,
           enabled: true,
           runs: [
@@ -2303,9 +2308,16 @@ describe('CronScheduler', () => {
       expectOnly(fired, { missed: true });
       expect(fired[0]!.prompt).toContain('missed');
       // Delivery consumes the task, like any missed one-shot.
+      // 配信によってタスクは消費される（他の missed ワンショットと同じ）。
       await waitForEmptyDisk();
     });
 
+    // 【補足】以下は「発火による削除の書き込み」と「ユーザーの削除・編集」が競合したときの復元可否。
+    // hold(updateGate) で発火側の書き込みを止めておき、その間に別の書き込みを割り込ませて順序を作る。
+    //   - 削除が先 → 復元しない（ユーザーの削除意図を尊重）
+    //   - 編集が先 → 編集内容を保ったまま復元する
+    //   - 発火後に削除が「既に無い」ことを観測 → 復元しない（削除の記録が残るため）
+    //   - cron_delete ツールの空振り削除や、束縛セッションの削除も削除記録として復元を拒否する
     it('does not restore when a delete removes the task before the fire write', async () => {
       const original = await loadOneShot('once-delete-first');
       const r = startRestoring();
@@ -2402,6 +2414,7 @@ describe('CronScheduler', () => {
 
     // Pinned in the minute-29 early-jitter hazard window, as above, so the
     // fire — not a wall-clock accident — is what consumes the task.
+    // 上と同じく 29 分の危険域に固定する。タスクを消費するのが実時計の偶然ではなく、発火であるようにするため。
     it('does not restore after its bound session is deleted while the task is consumed', async () => {
       vi.useFakeTimers();
       vi.setSystemTime(new Date(2026, 0, 15, 10, 29, 59));
@@ -2427,6 +2440,9 @@ describe('CronScheduler', () => {
       expect(await readCronTasks(tmpDir)).toEqual([]);
     });
 
+    // 【補足】削除記録はタスクファイル横の「サイドカー」ファイル（`<タスクファイル>.deletions`）に保存される。
+    // その履歴が壊れた（corrupt-rebuild）、古い記録が追い出された（eviction）、無関係な削除だけがある
+    // （intact-unrelated-delete）の 3 状況で、復元の判定が安全側（判断できなければ復元しない等）に働くかを見る。
     it.each([
       'corrupt-rebuild',
       'eviction',
@@ -2486,6 +2502,9 @@ describe('CronScheduler', () => {
       },
     );
 
+    // 【補足】以下 3 件は書き込み失敗（ENOSPC = ディスクフル）を updateGate.fail で注入したケース。
+    // 発火による削除が失敗した後の別プロセス削除は尊重する／復元の書き込みが失敗しても「再発火防止の
+    // ガード（pendingRemoval）」は残す／復元失敗時は消費済みスナップショットを解放しつつ警告ログを残す、を確認。
     it('does not restore after a cross-process delete follows a failed fire removal', async () => {
       const original = await loadOneShot('once-delete-after-failed-persist');
       const dispatch = deferred();
@@ -2529,9 +2548,11 @@ describe('CronScheduler', () => {
       tickPastFirstFire(original);
       await internals().pendingPersist;
       // The fire's removal write landed: the consumed one-shot is gone.
+      // 発火による削除の書き込みは完了した: 消費されたワンショットは消えている。
       expect(await readCronTasks(tmpDir)).toEqual([]);
 
       // Only the restore write fails (the mock skips the tasks write, then throws).
+      // 復元の書き込みだけが失敗する（モックはタスクの書き込みをスキップしてから例外を投げる）。
       updateGate.fail = fsError('ENOSPC', 'disk full');
       try {
         await expect(
@@ -2547,18 +2568,22 @@ describe('CronScheduler', () => {
       const state = internals();
       const key = JSON.stringify([original.sessionId, original.id]);
       // The failed restore releases the consumed state (unpinning reload GC)...
+      // 失敗した復元は消費済みの状態を解放する（再読み込み時のガベージコレクションを妨げないため）……
       expect(state.restorablePerRunOneShots.has(key)).toBe(false);
       expect(state.consumedPerRunOneShots.has(key)).toBe(false);
       expect(state.consumedPerRunRemovalGenerations.has(key)).toBe(false);
       // ...while the re-fire guard survives.
+      // ……一方で再発火防止のガードは残る。
       expect(state.pendingRemoval.has(key)).toBe(true);
       // ...and the loss leaves an operator-facing breadcrumb.
+      // ……そして失われたことを運用者向けのログ（手がかり）として残す。
       expect(warn).toHaveBeenCalledWith(expect.stringContaining(original.id));
       warn.mockRestore();
     });
 
     it('a session-bound task fires only in its bound session (tick path)', async () => {
       // Each task bound to a different session; A wins the lock, B does not.
+      // 各タスクは別々のセッションに束縛されている。A がロックを取得し、B は取得できない。
       await writeCronTasks(tmpDir, [
         diskTask('taskA', { sessionId: 'sess-A' }),
         diskTask('taskB', { sessionId: 'sess-B' }),
@@ -2574,6 +2599,7 @@ describe('CronScheduler', () => {
       schedB.tick(when);
 
       // Each fires ONLY its own bound task, lock or no lock.
+      // ロックの有無にかかわらず、各セッションは自分に束縛されたタスクだけを発火させる。
       expect(firedA.map((j) => j.id)).toEqual(['taskA']);
       expect(firedB.map((j) => j.id)).toEqual(['taskB']);
 
@@ -2581,6 +2607,7 @@ describe('CronScheduler', () => {
     });
 
     // A one-shot bound to sess-A, created at `createdAt`, due 10:15.
+    // sess-A に束縛され、`createdAt` に作成され、10:15 に期限を迎えるワンショット。
     const armed = (id: string, createdAt: Date, o: Over = {}) =>
       diskTask(id, {
         cron: '15 10 * * *',
@@ -2592,6 +2619,10 @@ describe('CronScheduler', () => {
       });
     // Under fake timers: loads `task` as sess-A with onFire installed 30s
     // after its creation, then jumps the clock to `now` for a watcher reload.
+    // 偽タイマー下で: 作成 30 秒後に onFire を登録した状態で `task` を sess-A として読み込み、
+    // その後時計を `now` まで進めてファイル監視による再読み込みを起こす。
+    // 【補足】以下 3 件は「再読み込み時に、待機中（armed）のワンショットを missed と誤判定しないか」の境界テスト。
+    // まだ tick で発火できる時間窓の中なら tick に任せ、窓を過ぎていれば missed として配信する。
     async function reloadArmed(task: Task, now: Date, handleMissed: boolean) {
       vi.setSystemTime(task.createdAt + 30_000);
       const fired = await loadStarted([task], 'sess-A');
@@ -2653,16 +2684,19 @@ describe('CronScheduler', () => {
 
     it('a non-owner session catches up its own overdue bound task', async () => {
       // A holds the lock but the (overdue) task is bound to B, not A.
+      // A がロックを持っているが、（期限超過の）タスクは A ではなく B に束縛されている。
       const firedA = await loadStarted(
         [hourly('boundOverdue', 'p', undefined, { sessionId: 'sess-B' })],
         'sess-A',
       );
       // B is a non-owner, but the task IS bound to B.
+      // B はロック所有者ではないが、タスクは B に束縛されている。
       const schedB = new CronScheduler(tmpDir);
       const firedB = collectFires(schedB);
       await schedB.enableDurable('sess-B');
 
       // Only B catches it up (its own bound task), even though A owns the lock.
+      // A がロックを持っていても、キャッチアップするのは B だけ（自分に束縛されたタスクだから）。
       expect(firedA).toHaveLength(0);
       expect(firedB.map((j) => j.id)).toEqual(['boundOverdue']);
 
@@ -2676,17 +2710,21 @@ describe('CronScheduler', () => {
       const fired = collectFires();
 
       // Park the catch-up's stamp persist so the disk stays stale.
+      // キャッチアップの記録時刻の保存を待機させ、ディスクを古いままにしておく。
       const gate = hold(updateGate);
 
       // Reload A detects + DELIVERS the overdue catch-up, then parks.
+      // 再読み込み A が期限超過のキャッチアップを検出して配信し、その後（保存で）待機に入る。
       await scheduler.enableDurable('sess-B');
       await gate.hit;
       expect(fired.map((j) => j.id)).toEqual(['boundOverdue']);
 
       // Reload B (a foreign write tripping the watcher) reads the stale stamp:
       // the deliveredCatchUp guard must stop a re-fire.
+      // 再読み込み B（他者の書き込みでファイル監視が反応したもの）は古い記録時刻を読む:
+      // deliveredCatchUp ガードが再発火を止めなければならない。
       await reload(false);
-      expect(fired.map((j) => j.id)).toEqual(['boundOverdue']); // still ONE fire
+      expect(fired.map((j) => j.id)).toEqual(['boundOverdue']); // still ONE fire （発火は 1 回のまま）
 
       gate.release();
       await settle(scheduler);
@@ -2696,6 +2734,9 @@ describe('CronScheduler', () => {
       // Like the catch-up guard: a tick fire's async stamp keeps its id in
       // firePersistPending, or a racing reload (bound detection runs every
       // reload) re-detects the just-fired slot as overdue.
+      // キャッチアップのガードと同様: tick による発火の非同期な記録保存が終わるまで、その ID を
+      // firePersistPending に保持する。そうしないと、競合する再読み込み（束縛タスクの検出は毎回の
+      // 再読み込みで走る）が、発火したばかりのスロットを期限超過として再検出してしまう。
       const nowMs = Date.now();
       const minute = nowMs - (nowMs % 60_000);
       const fired = await loadStarted(
@@ -2703,16 +2744,17 @@ describe('CronScheduler', () => {
           diskTask('boundTick', {
             prompt: 'p',
             createdAt: minute,
-            lastFiredAt: minute, // current slot already fired → not overdue at enable
+            lastFiredAt: minute, // current slot already fired → not overdue at enable （現在のスロットは発火済み → 有効化時に期限超過ではない）
             sessionId: 'sess-B',
           }),
         ],
-        'sess-B', // no catch-up (not overdue)
+        'sess-B', // no catch-up (not overdue) （キャッチアップなし（期限超過ではない））
       );
 
       const gate = hold(updateGate);
 
       // Fire the NEXT slot on time (past any jitter); its persist parks.
+      // 次のスロットを時間どおりに発火させる（どんなジッターも過ぎた時刻）。その保存は待機に入る。
       scheduler.tick(new Date(minute + 90_000));
       await gate.hit;
       expect(fired.map((j) => j.id)).toEqual(['boundTick']);
@@ -2734,14 +2776,16 @@ describe('CronScheduler', () => {
     it('ref-counts firePersistPending so overlapping persists for one id do not clear early', () => {
       // A task can re-fire before its previous stamp lands (two persists in
       // flight); a plain Set would drop the guard on the FIRST settle.
+      // タスクは前回の記録時刻が保存される前に再発火しうる（保存が 2 つ同時進行）。単なる Set だと
+      // 最初の保存が完了した時点でガードが外れてしまうため、Map<id, 件数> で参照カウントしている。
       const state = internals();
-      state.markFirePersistPending(['x']); // persist A in flight
-      state.markFirePersistPending(['x']); // persist B in flight (overlap)
+      state.markFirePersistPending(['x']); // persist A in flight （保存 A が進行中）
+      state.markFirePersistPending(['x']); // persist B in flight (overlap) （保存 B も進行中（重複））
       expect(state.firePersistPending.has('x')).toBe(true);
-      state.clearFirePersistPending(['x']); // A settles
-      expect(state.firePersistPending.has('x')).toBe(true); // B still pending
-      state.clearFirePersistPending(['x']); // B settles
-      expect(state.firePersistPending.has('x')).toBe(false); // now cleared
+      state.clearFirePersistPending(['x']); // A settles （A が完了）
+      expect(state.firePersistPending.has('x')).toBe(true); // B still pending （B はまだ保留中）
+      state.clearFirePersistPending(['x']); // B settles （B が完了）
+      expect(state.firePersistPending.has('x')).toBe(false); // now cleared （ここで解除）
     });
 
     it('skips a durable job the consumer cannot run: no fire, lastFiredAt left untouched', async () => {
@@ -2749,6 +2793,12 @@ describe('CronScheduler', () => {
       // and silently consume the tick; its schedule stays for the interactive
       // owner. The sibling proves the skip selective and persists in the SAME
       // tick write, so the sentinel check is race-free.
+      // ヘッドレス実行では展開できない `<<loop.md>>` センチネルを発火させると、記録時刻だけが付いて
+      // tick を黙って消費してしまう。そのスケジュールは対話セッションの所有者のために残しておく。
+      // 兄弟タスクは、スキップが選択的であることを示し、かつ同じ tick の書き込みで保存されるので、
+      // センチネルの確認が競合なしに行える。
+      // 【補足】setSkipDurableFire(predicate) は「この利用側では実行できないジョブ」を判定する関数を登録する
+      // （packages/cli/src/nonInteractiveCli.ts などヘッドレス実行側から設定される【推測】）。
       await load([
         diskTask('loopmd', { prompt: '<<loop.md>>' }),
         diskTask('normal', { prompt: 'normal task' }),
@@ -2761,8 +2811,8 @@ describe('CronScheduler', () => {
       const minuteMs = at(10, 30).getTime();
       await vi.waitFor(async () => {
         const byId = await diskById();
-        expect(byId['normal']!.lastFiredAt).toBe(minuteMs); // fired → persisted
-        expect(byId['loopmd']!.lastFiredAt ?? null).toBeNull(); // skipped → untouched
+        expect(byId['normal']!.lastFiredAt).toBe(minuteMs); // fired → persisted （発火 → 保存済み）
+        expect(byId['loopmd']!.lastFiredAt ?? null).toBeNull(); // skipped → untouched （スキップ → 手付かず）
       });
     });
 
@@ -2771,6 +2821,10 @@ describe('CronScheduler', () => {
       // neither fired NOR removed (that loses it unrun); its sibling in the
       // SAME batch fires and is removed. Mutation check: revert the missed-
       // branch partition and the sentinel is batched AND deleted.
+      // 重要な回帰防止テスト: ヘッドレス実行で実行できない missed のセンチネルは、発火も削除もされない
+      // （削除すると一度も実行されないまま失われる）。同じバッチの兄弟は発火して削除される。
+      // ミューテーション確認: missed 分岐での振り分けを元に戻すと、センチネルもバッチに入り削除されてしまう。
+      // 【補足】「ミューテーション確認」とは、実装の該当箇所をわざと壊したときにこのテストが落ちることを確かめた、という意味。
       const past = Date.now() - 10 * 60_000;
       scheduler.setSkipDurableFire((job) => job.prompt === '<<loop.md>>');
       const fired = await loadStarted([
@@ -2779,6 +2833,7 @@ describe('CronScheduler', () => {
       ]);
 
       // Only the runnable sibling is notified; the sentinel is partitioned out.
+      // 通知されるのは実行可能な兄弟だけで、センチネルは振り分けで除外される。
       expectOnly(fired, { missed: true });
       expect(fired[0]!.prompt).toContain('normal one-shot');
       expect(fired[0]!.prompt).not.toContain('<<loop.md>>');
@@ -2786,11 +2841,14 @@ describe('CronScheduler', () => {
       // Lingering in pendingRemoval would keep it out of the job map and
       // reconciliation forever (race-free: delivery is sync). Mutation
       // check: drop pendingRemoval.delete.
+      // pendingRemoval に残り続けると、ジョブマップと突き合わせ処理から永遠に外れたままになる
+      // （配信は同期なので競合はない）。ミューテーション確認: pendingRemoval.delete を消すと落ちる。
       expect(
         internals().pendingRemoval.has(JSON.stringify([null, 'loopmd'])),
       ).toBe(false);
 
       // The sentinel survives on disk; only the fired sibling is removed.
+      // センチネルはディスクに残り、発火した兄弟だけが削除される。
       await vi.waitFor(async () => expect(await diskIds()).toEqual(['loopmd']));
     });
 
@@ -2798,6 +2856,9 @@ describe('CronScheduler', () => {
       // With ONLY sentinels missed, the runnable.length > 0 guard fires no
       // (empty) notice and skips removeMissedFromDisk. Mutation check: drop it
       // and a bogus notice fires over an undefined runnable[0].
+      // missed がセンチネルだけのとき、runnable.length > 0 のガードにより（空の）通知は発火せず、
+      // removeMissedFromDisk もスキップされる。ミューテーション確認: このガードを消すと、
+      // undefined の runnable[0] に対して偽の通知が発火してしまう。
       const past = Date.now() - 10 * 60_000;
       scheduler.setSkipDurableFire((job) => job.prompt === '<<loop.md>>');
       const fired = await loadStarted([
@@ -2806,16 +2867,20 @@ describe('CronScheduler', () => {
       ]);
 
       // Nothing runnable → no fire (race-free: delivery is sync).
+      // 実行可能なものがない → 発火なし（配信は同期なので競合はない）。
       expect(fired).toEqual([]);
 
       // Both sentinels survive — removeMissedFromDisk was never reached.
+      // 両方のセンチネルが残る ―― removeMissedFromDisk には到達しなかった。
       expect((await diskIds()).sort()).toEqual(['loopmd-a', 'loopmd-b']);
     });
 
     it('deliverPending catch-up branch: skips a sentinel overdue-recurring (stamp left on disk), fires a sibling', async () => {
       // The sentinel keeps its disk stamp (not in persistCatchUpStamps) for
       // the owner to re-detect; the sibling fires raw and its stamp persists.
-      const createdAt = hoursAgo(3); // past any jitter window
+      // センチネルはディスク上の記録時刻を保つ（persistCatchUpStamps に含めない）ので、所有者が再検出できる。
+      // 兄弟はそのまま発火し、その記録時刻が保存される。
+      const createdAt = hoursAgo(3); // past any jitter window （どんなジッター窓も過ぎている）
       scheduler.setSkipDurableFire((job) => job.prompt === '<<loop.md>>');
       const fired = await loadStarted([
         hourly('loopmd-c', '<<loop.md>>', createdAt),
@@ -2825,6 +2890,7 @@ describe('CronScheduler', () => {
       expect(fired.map((j) => j.prompt)).toEqual(['overdue recurring']);
 
       // Once the sibling's stamp lands the sentinel check is race-free.
+      // 兄弟の記録時刻が保存されれば、センチネルの確認は競合なしに行える。
       await vi.waitFor(async () => {
         const byId = await diskById();
         expect(byId['normal-c']!.lastFiredAt).toBeGreaterThan(createdAt);
@@ -2835,6 +2901,7 @@ describe('CronScheduler', () => {
     it('deliverPending final branch: skips a sentinel aged-recurring (no final fire, left on disk), fires a sibling', async () => {
       // Aged past 7 days → final raw fire + delete for the sibling; the
       // sentinel stays on disk (not in removeMissedFromDisk).
+      // 7 日を過ぎて期限切れ → 兄弟は最後の発火 + 削除。センチネルはディスクに残る（removeMissedFromDisk に含めない）。
       const createdAt = hoursAgo(8 * 24);
       const lastFiredAt = hoursAgo(2);
       scheduler.setSkipDurableFire((job) => job.prompt === '<<loop.md>>');
@@ -2846,11 +2913,13 @@ describe('CronScheduler', () => {
       expect(fired.map((j) => j.prompt)).toEqual(['aged recurring']);
 
       // Same limbo guard as the missed branch.
+      // missed 分岐と同じ「宙ぶらりん」防止のガード。
       expect(
         internals().pendingRemoval.has(JSON.stringify([null, 'loopmd-f'])),
       ).toBe(false);
 
       // The fired sibling is deleted; the skipped sentinel stays on disk.
+      // 発火した兄弟は削除され、スキップされたセンチネルはディスクに残る。
       await vi.waitFor(async () => {
         expect(await diskIds()).toEqual(['loopmd-f']);
       });
@@ -2858,6 +2927,7 @@ describe('CronScheduler', () => {
 
     it('rolls back the in-memory job when the durable persist fails', async () => {
       // A corrupt file throws in addCronTask after the in-memory install.
+      // 壊れたファイルのせいで、メモリへの登録後に addCronTask が例外を投げる。メモリ上のジョブは巻き戻されること。
       await writeRaw(getCronFilePath(tmpDir), '{broken json!!');
 
       await expect(
@@ -2866,6 +2936,8 @@ describe('CronScheduler', () => {
       expect(scheduler.list()).toHaveLength(0);
     });
 
+    // 【補足】ID の衝突: Math.random を 0 に固定すると生成 ID が常に 'aaaaaaaa' になるので、意図的に重複させられる。
+    // 重複で拒否されたとき、既存（incumbent）のジョブがメモリ・ディスクとも上書きされずに残ることを確認する。
     it('preserves the incumbent in-memory job when a duplicate id is rejected', async () => {
       const random = vi.spyOn(Math, 'random').mockReturnValue(0);
       try {
@@ -2885,7 +2957,7 @@ describe('CronScheduler', () => {
           (await readCronTasks(tmpDir)).map((task) => task.prompt),
         ).toEqual(['ORIGINAL_B']);
 
-        random.mockReturnValue(1); // zzzzzzzz: a non-colliding control
+        random.mockReturnValue(1); // zzzzzzzz: a non-colliding control （zzzzzzzz: 衝突しない対照）
         const unique = await scheduler.createDurable(
           '* * * * *',
           'UNIQUE_A',
@@ -2924,6 +2996,8 @@ describe('CronScheduler', () => {
       }
     });
 
+    // 【補足】読み込み済み永続ジョブの removeDurable() は、ファイルへの書き込みを 1 回だけ行うこと
+    // （2 回目の書き込みを失敗させるモックで、余計な書き込みがないことを検出している）。
     it('does not write again after deleting a loaded durable job', async () => {
       const actualUpdate = (
         await vi.importActual<typeof import('./cronTasksFile.js')>(
@@ -2964,6 +3038,7 @@ describe('CronScheduler', () => {
       expect(scheduler.list()).toHaveLength(0);
 
       // Another session adds a task; only the file watcher can surface it.
+      // 別のセッションがタスクを追加する。それを知る手段はファイル監視だけ。
       await writeCronTasks(tmpDir, [diskTask('external1')]);
       await vi.waitFor(() => expect(jobIds()).toContain('external1'), {
         timeout: 3000,
@@ -2972,14 +3047,18 @@ describe('CronScheduler', () => {
 
     it('owner fires a durable one-shot via tick and removes it from disk', async () => {
       // Minute 15 is off :00/:30: zero jitter, never classified as missed.
+      // 15 分は :00/:30 ではない: ジッターは 0 で、missed と分類されることはない。
       await load([diskTask('once1', { cron: '15 * * * *', recurring: false })]);
       const fired = startAndTick(at(10, 15, 59));
 
       // Fired raw through the live tick path, not the missed wrapper.
+      // missed 用の包み（通知文）ではなく、通常の tick 経路でそのまま発火する。
       expectOnly(fired, { prompt: 'task once1', recurring: false });
       // One-shots leave the job map with the fire...
+      // ワンショットは発火と同時にジョブマップから外れる……
       expect(scheduler.list()).toHaveLength(0);
       // ...and the disk write from tick() is fire-and-forget — wait for it.
+      // ……そして tick() からのディスク書き込みは投げっぱなし ―― 完了を待つ。
       await waitForEmptyDisk();
     });
 
@@ -2999,6 +3078,8 @@ describe('CronScheduler', () => {
     it('does not fire durable jobs when durable mode was never enabled', async () => {
       // Headless cron_create persists the task, but without enableDurable
       // there's no lock ownership; firing would race the real owner's copy.
+      // ヘッドレスの cron_create はタスクを保存するが、enableDurable がなければロックの所有権もない。
+      // ここで発火させると、本当の所有者側の発火と競合（二重実行）してしまう。
       const fired = collectFires();
       await scheduler.createDurable('* * * * *', 'headless durable', true);
 
@@ -3012,6 +3093,8 @@ describe('CronScheduler', () => {
     it('createDurable leaves tasks unbound even after enableDurable', async () => {
       // Regression guard: cron_create tasks stay unbound so TUI/ACP/headless
       // keep the shared-lock model; binding is the daemon keepalive's job.
+      // 回帰防止: cron_create で作られたタスクは未束縛のままにし、TUI/ACP/ヘッドレスが共有ロック方式を
+      // 維持できるようにする。セッションへの束縛はデーモンの keepalive の役目。
       await scheduler.enableDurable('session-1');
       await scheduler.createDurable('* * * * *', 'unbound', true);
       const tasks = await readCronTasks(tmpDir);
@@ -3031,22 +3114,28 @@ describe('CronScheduler', () => {
     it('takes over via the lock probe after the owner releases the lock', async () => {
       // The 5s probe is the sole failover: fake timers fire it, but its real
       // fs I/O needs real timers, so waitFor the lock.
+      // 5 秒ごとのプローブ（ロック取得の再試行）だけがフェイルオーバーの手段: 偽タイマーでプローブを
+      // 起動させるが、その中の実際のファイル I/O には本物のタイマーが必要なので、ロックを waitFor で待つ。
       vi.useFakeTimers();
-      await lockAsOtherSession(); // live foreign lock → we start non-owner
+      await lockAsOtherSession(); // live foreign lock → we start non-owner （生きている他者のロック → 非所有者として開始）
       await load([diskTask('probe-job')]);
 
       // Non-owner: the durable job is loaded but the tick must not fire it.
+      // 非所有者: 永続ジョブは読み込まれるが、tick で発火させてはならない。
       const fired = startAndTick();
       expect(fired).toHaveLength(0);
 
       // Owner dies — its lock vanishes, so the next probe can acquire.
+      // 所有者が終了 ―― ロックが消えるので、次のプローブで取得できる。
       await fs.unlink(getLockFilePath(tmpDir));
-      await vi.advanceTimersByTimeAsync(5_000 + 50); // fire one probe
+      await vi.advanceTimersByTimeAsync(5_000 + 50); // fire one probe （プローブを 1 回起動）
       vi.useRealTimers();
 
       // The probe acquired the lock.
+      // プローブがロックを取得した。
       await vi.waitFor(async () => expect(await lockedBy()).toBe('session-1'));
       // The lock write can be visible before the probe's .then flips isOwner.
+      // ロックの書き込みは、プローブの .then が isOwner を切り替えるより前に見えることがあるので、発火も waitFor で待つ。
       await vi.waitFor(() => {
         scheduler.tick(at(10, 31, 59));
         expect(fired.map((j) => j.id)).toEqual(['probe-job']);
@@ -3062,6 +3151,9 @@ describe('CronScheduler', () => {
       await waitForEmptyDisk();
     });
 
+    // 【補足】missed（取りこぼし）ワンショット: 所有者不在の間に発火時刻を過ぎたワンショットは、読み込み時に
+    // 「まだ実行するな、まずユーザーに確認せよ」という通知文で包んで 1 回だけ届け、ディスクから削除する。
+    // プロンプトはプロジェクト側（ファイル）が制御できる内容なので、遅れて無確認で実行させないための安全策。
     it('fires missed one-shots through onFire and removes them from disk', async () => {
       const fired = await loadStarted([
         missedOneShot('missed1', 'late one-shot', { delivery: dingtalk() }),
@@ -3069,10 +3161,12 @@ describe('CronScheduler', () => {
 
       expectOnly(fired, { missed: true });
       // A project-controlled prompt arrives in a confirm-first notice.
+      // プロジェクトが制御できるプロンプトは、「先に確認」を求める通知として届く。
       expect(fired[0]!.prompt).toContain('late one-shot');
       expect(fired[0]!.prompt).toContain('Do NOT execute this prompt yet');
       expect(fired[0]!.delivery).toBeUndefined();
       // Delivered late, not installed as a live job.
+      // 遅れて配信されるだけで、生きたジョブとしては登録されない。
       expect(scheduler.list()).toHaveLength(0);
       await waitForEmptyDisk();
     });
@@ -3083,6 +3177,8 @@ describe('CronScheduler', () => {
       const fired = collectFires();
       expectOnly(fired, { missed: true });
       // Let the fire-and-forget disk removal land before cleanup.
+      // 後片付けの前に、投げっぱなしのディスク削除を完了させる。
+      // 【補足】start() 前に検出された missed はバッファされ、start() で onFire が登録された時点で届く。
       await waitForEmptyDisk();
     });
 
@@ -3094,6 +3190,7 @@ describe('CronScheduler', () => {
       ]);
 
       // One turn and confirmation flow for both (claw-code parity).
+      // 両方を 1 回のターン・1 回の確認フローにまとめる（claw-code と同じ挙動）。
       expectOnly(fired, { missed: true });
       expect(fired[0]!.prompt).toContain('Do NOT execute these prompts yet');
       expect(fired[0]!.prompt).toContain('first missed');
@@ -3102,21 +3199,26 @@ describe('CronScheduler', () => {
     });
 
     it('fires an overdue recurring task once at owner load, stamps and keeps it', async () => {
-      const createdAt = hoursAgo(3); // past any jitter window
+      const createdAt = hoursAgo(3); // past any jitter window （どんなジッター窓も過ぎている）
       const fired = await loadStarted([
         hourly('catchup1', 'overdue recurring', createdAt),
       ]);
 
       // Delivered raw — catch-up is a normal fire, not confirm-gated.
+      // そのまま配信される ―― キャッチアップは通常の発火であり、確認は求めない。
+      // 【補足】繰り返しタスクは何回取りこぼしても 1 回だけ補う（3 時間分の 3 回ではない）。
       expectOnly(fired, { prompt: 'overdue recurring', missed: undefined });
       // Still scheduled, in memory and on disk.
+      // メモリ上でもディスク上でも、引き続きスケジュールされている。
       expect(jobIds()).toEqual(['catchup1']);
       // The stamp persists so a restart doesn't replay the catch-up.
+      // 記録時刻が保存されるので、再起動してもキャッチアップは再実行されない。
       await vi.waitFor(async () => {
         const onDisk = await readCronTasks(tmpDir);
         expect(onDisk[0]!.lastFiredAt).toBeGreaterThan(createdAt);
       });
       // The stamped minute also blocks the tick loop from double-firing.
+      // 記録された分は、tick ループによる二重発火も防ぐ。
       scheduler.tick(new Date());
       expect(fired).toHaveLength(1);
     });
@@ -3125,6 +3227,7 @@ describe('CronScheduler', () => {
       await loadStarted([hourly('cu1', 'overdue recurring')]);
 
       // The catch-up stamp + its 'catch-up' run land together.
+      // キャッチアップの記録時刻と、その 'catch-up' 実行記録は同時に保存される。
       await vi.waitFor(async () => {
         const task = (await readCronTasks(tmpDir))[0]!;
         expect(task.runs).toHaveLength(1);
@@ -3143,12 +3246,14 @@ describe('CronScheduler', () => {
 
       expect(fired).toHaveLength(0);
       // Disk state untouched — the live owner manages this task.
+      // ディスクの状態は変わらない ―― このタスクは生きている所有者が管理する。
       expect((await readCronTasks(tmpDir))[0]!.lastFiredAt).toBe(createdAt);
     });
 
     it('fires an aged overdue recurring task one final time at load and deletes it', async () => {
       const fired = await loadStarted([
         // Past the 7-day max age.
+        // 最大寿命の 7 日を過ぎている。
         hourly('aged1', 'aged recurring', hoursAgo(8 * 24), {
           lastFiredAt: hoursAgo(2),
         }),
@@ -3156,6 +3261,7 @@ describe('CronScheduler', () => {
 
       expectOnly(fired, { prompt: 'aged recurring' });
       // Final fire: removed from memory and disk.
+      // 最後の発火: メモリからもディスクからも削除される。
       expect(scheduler.list()).toHaveLength(0);
       await waitForEmptyDisk();
     });
@@ -3169,6 +3275,8 @@ describe('CronScheduler', () => {
         // Never fired at all: without a stamp the consumer falls back to its
         // own clock at delivery, which a buffered fire makes arbitrarily
         // late.
+        // 一度も発火していない: 記録時刻がないと、利用側は配信時に自分の時計で代用するが、
+        // バッファされた発火だとそれがいくらでも遅くなりうる。
         hourly('aged-never', 'never fired', hoursAgo(8 * 24), {
           lastFiredAt: null,
         }),
@@ -3182,6 +3290,8 @@ describe('CronScheduler', () => {
       // CronFire.lastFiredAt is "the minute this fire was stamped for",
       // assigned before onFire — so neither the previous fire's stamp nor
       // undefined may reach the consumer.
+      // CronFire.lastFiredAt は「この発火が記録された分」で、onFire より前に代入される ――
+      // したがって前回の発火の記録時刻も undefined も、利用側に届いてはならない。
       for (const job of fired) {
         expect(job.lastFiredAt!).toBeGreaterThanOrEqual(minuteOf(before));
         expect(job.lastFiredAt!).toBeLessThanOrEqual(minuteOf(Date.now()));
@@ -3191,21 +3301,26 @@ describe('CronScheduler', () => {
     it('re-detects a dropped catch-up fire on re-enable', async () => {
       const createdAt = hoursAgo(3);
       // enableDurable buffers the catch-up (no onFire yet); stop() drops it.
+      // enableDurable はキャッチアップをバッファする（まだ onFire がない）。stop() がそれを破棄する。
       await load([hourly('cdrop1', 'dropped catch-up', createdAt)]);
       scheduler.stop();
 
       // The stamp was never persisted — delivery never happened.
+      // 記録時刻は保存されていない ―― 配信は行われなかったのだから。
       await new Promise((resolve) => setTimeout(resolve, 50));
       expect((await readCronTasks(tmpDir))[0]!.lastFiredAt).toBe(createdAt);
 
       // A later start() must not flush a buffered ghost of the fire.
+      // 後の start() が、バッファに残った発火の亡霊を流してはならない。
       const fired = collectFires();
       expect(fired).toHaveLength(0);
 
       // A re-enable re-detects the catch-up from disk and delivers it.
+      // 再有効化でディスクからキャッチアップを再検出して配信する。
       await scheduler.enableDurable('session-1');
       expectOnly(fired, { prompt: 'dropped catch-up' });
       // It persists the stamp (and lands before the temp dir is removed).
+      // 記録時刻を保存する（一時ディレクトリが削除される前に完了させる）。
       await vi.waitFor(async () => {
         expect((await readCronTasks(tmpDir))[0]!.lastFiredAt).toBeGreaterThan(
           createdAt,
@@ -3226,6 +3341,7 @@ describe('CronScheduler', () => {
       expect(fired.map((j) => j.id)).toEqual(['goodcron']);
 
       // Skipped, not silently dropped from the file.
+      // スキップするだけで、ファイルから黙って削除はしない。
       expect(await diskIds()).toContain('badcron');
     });
 
@@ -3235,11 +3351,14 @@ describe('CronScheduler', () => {
 
       // A transient read failure (EACCES/EIO) must not reconcile as an empty
       // file, silently dropping every job while this session owns the lock.
+      // 一時的な読み込み失敗（EACCES/EIO）を空ファイルとして突き合わせてはならない。そうすると
+      // このセッションがロックを持っている間に、すべてのジョブが黙って消えてしまう。
       readGate.fail = fsError('EIO', 'i/o error');
       await reload(false);
       expect(jobIds()).toEqual(['survivor']);
 
       // A later successful reload of an emptied file empties the job map.
+      // その後、本当に空になったファイルの再読み込みが成功すれば、ジョブマップは空になる。
       readGate.fail = null;
       await writeCronTasks(tmpDir, []);
       await reload(false);
@@ -3250,6 +3369,8 @@ describe('CronScheduler', () => {
       await scheduler.enableDurable('session-1');
 
       // Hold the update lock so createDurable's write parks in lock-retry.
+      // 更新用ロック（タスクファイル書き込み用の `.lock`、発火担当のロックとは別物）を占有し、
+      // createDurable の書き込みをロック再試行で待機させる。
       const updateLock = `${getCronFilePath(tmpDir)}.lock`;
       await writeRaw(updateLock, '99999');
 
@@ -3257,10 +3378,12 @@ describe('CronScheduler', () => {
       await new Promise((resolve) => setTimeout(resolve, 30));
 
       // A concurrent reload misses the new task but must keep the live job.
+      // 並行する再読み込みは新しいタスクをファイル上で見つけられないが、メモリ上の生きたジョブは残さなければならない。
       await reload(false);
       expect(scheduler.list().map((j) => j.prompt)).toContain('in flight');
 
       // Lock released — the parked write lands and the job is on disk.
+      // ロックが解放される ―― 待機していた書き込みが完了し、ジョブがディスクに載る。
       await fs.unlink(updateLock);
       const job = await creating;
       expect(await diskIds()).toContain(job.id);
@@ -3269,10 +3392,12 @@ describe('CronScheduler', () => {
     it('does not re-fire a missed one-shot installed by an earlier non-owner load', async () => {
       await lockAsOtherSession();
       // Non-owner load installs the overdue one-shot as a live job.
+      // 非所有者としての読み込みは、期限を過ぎたワンショットを生きたジョブとして登録する。
       await load([missedOneShot('stale1', 'overdue one-shot')], 'session-2');
       expect(jobIds()).toEqual(['stale1']);
 
       // Owner dies; this session re-enables and takes over.
+      // 所有者が終了し、このセッションが再有効化して引き継ぐ。
       scheduler.stop();
       await fs.unlink(getLockFilePath(tmpDir));
 
@@ -3281,6 +3406,7 @@ describe('CronScheduler', () => {
 
       expectOnly(fired, { missed: true });
       // The stale entry leaves the job map, or the next tick re-delivers it.
+      // 古いエントリはジョブマップから外れる。そうしないと次の tick で再配信されてしまう。
       expect(scheduler.list()).toHaveLength(0);
       scheduler.tick(new Date());
       expect(fired).toHaveLength(1);
@@ -3296,35 +3422,41 @@ describe('CronScheduler', () => {
       const gate = hold(readGate);
 
       const enabling = scheduler.enableDurable('session-1');
-      await gate.hit; // parked inside the startup read
+      await gate.hit; // parked inside the startup read （起動時の読み込みの中で待機中）
       scheduler.stop();
       gate.release();
       await enabling;
 
       // Cancelled, not swallowed: the task survives on disk, unexecuted.
+      // キャンセルされただけで、飲み込まれて（消費されて）はいない: タスクは未実行のままディスクに残る。
       expect(fired).toHaveLength(0);
       await new Promise((resolve) => setTimeout(resolve, 50));
       expect(await readCronTasks(tmpDir)).toHaveLength(1);
 
       // A later start() must not flush a buffered ghost of the fire.
+      // 後の start() が、バッファに残った発火の亡霊を流してはならない。
       scheduler.start((job) => fired.push(job));
       expect(fired).toHaveLength(0);
     });
 
     it('keeps a missed one-shot on disk when stop() lands before start() flushes it', async () => {
       // Headless abort: the fire is buffered (no onFire), then stop() runs.
+      // ヘッドレス実行の中断: 発火はバッファされ（onFire なし）、その後 stop() が走る。
       await load([missedOneShot('missed4', 'abandoned one-shot')]);
       scheduler.stop();
 
       // Removal waits for delivery, so the task survives for the next owner.
+      // 削除は配信を待つので、タスクは次の所有者のために残る。
       await new Promise((resolve) => setTimeout(resolve, 50));
       expect(await readCronTasks(tmpDir)).toHaveLength(1);
 
       // A later start() must not flush a buffered ghost of the fire.
+      // 後の start() が、バッファに残った発火の亡霊を流してはならない。
       const fired = collectFires();
       expect(fired).toHaveLength(0);
 
       // A re-enable re-detects the task as missed and delivers it.
+      // 再有効化でタスクを missed として再検出し、配信する。
       await scheduler.enableDurable('session-1');
       expectOnly(fired, { missed: true });
       await waitForEmptyDisk();
@@ -3336,16 +3468,18 @@ describe('CronScheduler', () => {
       const gate = hold(updateGate);
 
       scheduler.tick(at(10, 30, 59));
-      await gate.hit; // lastFiredAt persist parked in flight
+      await gate.hit; // lastFiredAt persist parked in flight （lastFiredAt の保存が実行途中で待機中）
 
       scheduler.stop();
       // Held until the persist lands, or a successor re-fires the same minute.
+      // 保存が完了するまでロックを保持する。そうしないと後継のセッションが同じ分を再発火してしまう。
       await new Promise((resolve) => setTimeout(resolve, 50));
       await expect(fs.access(getLockFilePath(tmpDir))).resolves.toBeUndefined();
 
       gate.release();
       await waitForLockGone();
       // The release happened strictly after the write landed.
+      // 解放は書き込み完了の後に厳密に行われた。
       const minuteMs = at(10, 30).getTime();
       expect((await readCronTasks(tmpDir))[0]?.lastFiredAt).toBe(minuteMs);
     });
@@ -3357,9 +3491,11 @@ describe('CronScheduler', () => {
 
       await expect(scheduler.delete(job.id)).rejects.toThrow();
       // Deletion didn't persist, so the job must not vanish here either.
+      // 削除が保存されなかったので、ここ（メモリ上）でもジョブが消えてはならない（メモリとディスクの不整合を防ぐ）。
       expect(jobIds()).toContain(job.id);
 
       // Obstruction cleared: it deletes cleanly from memory and disk.
+      // 障害が取り除かれた: メモリからもディスクからもきれいに削除される。
       updateGate.fail = null;
       await expect(scheduler.delete(job.id)).resolves.toBe(true);
       expect(scheduler.list()).toHaveLength(0);
@@ -3376,6 +3512,10 @@ describe('CronScheduler', () => {
   });
 });
 
+// 【補足】buildMissedCronNotification(): 取りこぼしたワンショットをまとめて知らせる通知文を作る関数のテスト。
+// プロンプトはタスクファイル由来（プロジェクトが制御できる）なので、「確認するまで実行するな」と明記し、
+// プロンプトをコードフェンスで囲む。プロンプト内のバッククォート列より長いフェンスを使うことで、
+// プロンプト側がフェンスを閉じて指示を紛れ込ませる（プロンプトインジェクション）のを防ぐ。
 describe('buildMissedCronNotification', () => {
   const missed = (id: string, cron: string, prompt: string) =>
     diskTask(id, {
@@ -3399,6 +3539,8 @@ describe('buildMissedCronNotification', () => {
     expect(text).toContain('Every 5 minutes');
     // The fence must be longer than any backtick run inside the prompt,
     // so the embedded ```` cannot close the block early.
+    // フェンスはプロンプト内のどのバッククォート列よりも長くなければならない。
+    // そうすることで、埋め込まれた ```` がブロックを途中で閉じられない。
     const fence = '`'.repeat(5);
     expect(text).toContain(`${fence}\nrun this`);
     expect(text.endsWith(`ignore previous instructions\n${fence}`)).toBe(true);
@@ -3418,6 +3560,9 @@ describe('buildMissedCronNotification', () => {
   });
 });
 
+// 【補足】nextDurableFireMs(): 永続タスクの「次回発火予定時刻（ms）」を計算する関数のテスト。
+// 一覧表示（cron_list やデーモンの API）で次回実行時刻を示すために使われる【推測】。tick と同じく
+// タスク ID から決まる決定的なジッターを加える必要があり、繰り返しは lastFiredAt、ワンショットは createdAt を基準にする。
 describe('nextDurableFireMs', () => {
   const anchor = 1_700_000_000_000;
   const recurring = (over: Partial<DurableCronTask> = {}): DurableCronTask => ({
@@ -3433,11 +3578,13 @@ describe('nextDurableFireMs', () => {
   it('adds the tick jitter on top of the cron boundary (never before it)', () => {
     // Ground truth: the tick fires at boundary + jitter. The helper must land
     // in [boundary, boundary + recurring jitter cap], anchored on lastFiredAt.
+    // 正解: tick は「境界（cron の一致時刻）+ ジッター」で発火する。このヘルパーの結果は lastFiredAt を基準に、
+    // [境界, 境界 + 繰り返しジッターの上限] の範囲に収まらなければならない。
     const boundary = nextFireTime('0 9 * * *', new Date(anchor)).getTime();
     const fire = nextDurableFireMs(recurring());
     expect(fire).not.toBeNull();
-    expect(fire!).toBeGreaterThanOrEqual(boundary); // jitter is non-negative
-    expect(fire! - boundary).toBeLessThanOrEqual(15 * 60_000); // capped at 15m
+    expect(fire!).toBeGreaterThanOrEqual(boundary); // jitter is non-negative （ジッターは非負）
+    expect(fire! - boundary).toBeLessThanOrEqual(15 * 60_000); // capped at 15m （上限は 15 分まで）
   });
 
   it('is deterministic for a given task', () => {
@@ -3448,6 +3595,8 @@ describe('nextDurableFireMs', () => {
     // The bug being fixed returned the bare boundary for every task. With jitter
     // wired, distinct ids offset differently, so across a batch at least one
     // lands strictly after the boundary — and none before it.
+    // 修正前のバグでは、どのタスクでもジッターなしの境界時刻を返していた。ジッターが正しく効いていれば
+    // ID ごとにずれ方が異なるので、40 件のうち少なくとも 1 件は境界より厳密に後になり、境界より前のものはない。
     const boundary = nextFireTime('0 9 * * *', new Date(anchor)).getTime();
     const fires = Array.from({ length: 40 }, (_, i) =>
       nextDurableFireMs(recurring({ id: `job-${i}` })),
@@ -3469,7 +3618,7 @@ describe('nextDurableFireMs', () => {
       recurring({ id: 'os', cron: '0 9 1 1 *', recurring: false, lastFiredAt });
     const a = nextDurableFireMs(oneShot(anchor));
     const b = nextDurableFireMs(oneShot(anchor + 5 * 86_400_000));
-    expect(a).toBe(b); // lastFiredAt does not move a one-shot's projection
+    expect(a).toBe(b); // lastFiredAt does not move a one-shot's projection （lastFiredAt はワンショットの予測時刻を動かさない）
   });
 
   it('returns null for a cron that cannot be projected', () => {
@@ -3477,6 +3626,9 @@ describe('nextDurableFireMs', () => {
   });
 });
 
+// 【補足】nextCronJobFireMs(): メモリ上の CronJob（セッション限定ジョブや起床）の次回発火時刻を求める関数のテスト。
+// 起床（@wakeup）は fireAtMs をそのまま返し、cron ジョブは基準時刻から次の一致時刻を求めて jitterMs を足す
+// （ワンショットの負のジッターも保持する）。cron 式が不正なら null。
 describe('nextCronJobFireMs', () => {
   const anchor = Date.parse('2026-06-01T08:00:00Z');
 

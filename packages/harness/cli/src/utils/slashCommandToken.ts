@@ -7,6 +7,12 @@
 
 import { existsSync } from 'node:fs';
 
+// 【補足】このファイルの役割: ユーザー入力が `/help` や `?help` のようなスラッシュコマンドかどうかを判定し、
+// コマンド名部分（トークン）を取り出す。`/etc/hosts を読んで` のようにパスで始まる通常の質問を
+// コマンドと誤認しないための判定が中心。
+// 主な呼び出し元: ui/hooks/slashCommandProcessor.ts、ui/AppContainer.tsx、nonInteractiveCliCommands.ts。
+
+// 【補足】コマンド名として許可する文字（英数字・コロン・アンダースコア・ハイフン）。例: `skills:list`。
 const COMMAND_NAME_RE = /^[a-zA-Z0-9:_-]+$/;
 
 /**
@@ -29,6 +35,7 @@ function commandNameFromBody(body: string): string | null {
     return null;
   }
 
+  // 【補足】例: `/tmp` のようにルート直下に実在するパスなら、コマンドではなくパス付きの文章とみなす。
   return existsSync(`/${firstToken}`) ? null : firstToken;
 }
 
@@ -48,6 +55,7 @@ export function extractPotentialCommandStyleToken(
   if (!trimmed.startsWith('/') && !trimmed.startsWith('?')) {
     return null;
   }
+  // 【補足】`//` や `/*` はコードのコメントを貼り付けた入力とみなし、コマンド扱いしない。
   if (trimmed.startsWith('//') || trimmed.startsWith('/*')) {
     return null;
   }

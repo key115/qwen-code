@@ -13,6 +13,9 @@
 // メインセッションの独立した Plan Mode 状態を SDK から操作し、
 // イベントとして配信する。従来の `set_permission_mode: plan`
 // アダプターもここに委譲し、新旧の通信経路で同じ状態遷移を使う。
+// 【補足】Plan Mode は「読み取り系ツールだけで調査し、変更は計画として提示して承認を得る」モード。
+// 権限モード（default / auto-edit / yolo など）とは独立した状態として管理されている。
+// 主な呼び出し元: session/permissionMode.ts、thread-manager/thread-session/handlers/modeHandlers.ts。
 
 import { randomUUID } from 'node:crypto';
 import {
@@ -27,6 +30,7 @@ import {
 
 /** Return the authoritative main-session Plan Mode snapshot. */
 // メインセッションが保持する正式な Plan Mode のスナップショットを返す。
+// 【補足】現状は active フラグだけだが、SDK とのやり取りをオブジェクト形式にしておくことで将来の項目追加に備えている【推測】。
 export function buildPlanModeSnapshot(config: Config): SDKPlanModeSnapshot {
   return { active: config.isPlanMode() };
 }
@@ -37,6 +41,9 @@ export function buildPlanModeSnapshot(config: Config): SDKPlanModeSnapshot {
  */
 // 元の権限モードを変えずに Plan Mode を開始または終了する。
 // 同じ要求を繰り返しても状態は変わらず、現在のスナップショットを返す。
+// 【補足】開始時のチェック: 設定で Plan 機能が無効なら例外、現在の権限モードが Plan と両立しない
+// （isPlanStateBlockedByMode）なら例外。開始時は事前承認済みプロンプトをリセットし、状態変更を通知する
+// （notifyPlanStateChanged() が coreEvents の PlanStateChanged を発火し、下のブリッジ経由で SDK に届く）。
 export function setSdkPlanMode(
   config: Config,
   active: boolean,
@@ -56,6 +63,7 @@ export function setSdkPlanMode(
     return buildPlanModeSnapshot(config);
   }
 
+  // 【補足】終了要求: Plan Mode 中のときだけ抜けて通知する。既に通常モードなら何もしない（冪等）。
   if (config.isPlanMode()) {
     config.planStateManager.exit();
     config.notifyPlanStateChanged();
@@ -69,6 +77,8 @@ export function setSdkPlanMode(
  */
 // メインセッションでのすべての Plan 遷移を SDK の NDJSON イベントストリームに伝える。
 // イベントには差分の代わりに、全体を置き換えるスナップショットを載せる。
+// 【補足】戻り値は購読解除関数。セッション終了時に呼んでリスナーを外す。
+// 【推測】現時点ではこのファイル以外からの呼び出しが見当たらない（grep で確認）。
 export function installPlanModeEventBridge(deps: {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   writeNdjson: (msg: any) => void;

@@ -14,6 +14,15 @@ import {
 import { enableAgent, disableAgent } from './agentSettings.js';
 import { CONFIG_DIR } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: agentSettings.ts の enableAgent() / disableAgent() のテスト。
+// サブエージェント（agent）の有効/無効は settings.json の `agents.overrides.<名前>.enabled` に保存され、
+// UI の ui/components/AgentBrowser.tsx などから切り替えられる。実際のスコープ横断の処理は
+// featureToggleUtils.ts の enableFeature / disableFeature に共通化されており、ここでは
+// agent 用の戦略（agentStrategy: 「有効化が必要か」「明示的に無効か」の判定と書き込み先）を検証する。
+
+// 【補足】User / Project の 2 スコープ分の設定を持つ LoadedSettings の偽物を作るヘルパー。
+// setValue は書き込みが何回・どのスコープに行われたかを数えるための vi.fn()。
+
 function createMockLoadedSettings(opts: {
   userSettings?: Record<string, unknown>;
   projectSettings?: Record<string, unknown>;
@@ -50,6 +59,7 @@ describe('agentSettings', () => {
   describe('agentStrategy (via enableAgent / disableAgent)', () => {
     describe('enableAgent', () => {
       it('should return no-op when the agent is already enabled in both scopes', () => {
+        // 【補足】両スコープですでに enabled: true なら何も書き込まず 'no-op'（変更なし）を返す。
         const settings = createMockLoadedSettings({
           userSettings: {
             agents: { overrides: { 'my-agent': { enabled: true } } },
@@ -69,6 +79,8 @@ describe('agentSettings', () => {
       });
 
       it('should enable the agent when not present in any scope', () => {
+        // 【補足】スコープ未指定の enableAgent は、有効になっていない全スコープ（ここでは 2 つ）に書き込む。
+        // Project が User を上書きするので、片方だけ有効にしても効かない場合があるため。
         const settings = createMockLoadedSettings({
           userSettings: {},
           projectSettings: {},
@@ -84,6 +96,8 @@ describe('agentSettings', () => {
       });
 
       it('should enable the agent only in the scope where it is not enabled', () => {
+        // 【補足】User は有効済み、Project は無効 → Project だけに書き込み、User は
+        // alreadyInStateScopes（すでに目的の状態だったスコープ）として報告される。
         const settings = createMockLoadedSettings({
           userSettings: {
             agents: { overrides: { 'my-agent': { enabled: true } } },
@@ -106,6 +120,7 @@ describe('agentSettings', () => {
 
     describe('disableAgent', () => {
       it('should return no-op when agent is already explicitly disabled', () => {
+        // 【補足】disableAgent はスコープ指定が必須。指定スコープですでに enabled: false なら 'no-op'。
         const settings = createMockLoadedSettings({
           userSettings: {
             agents: { overrides: { 'my-agent': { enabled: false } } },
@@ -137,6 +152,8 @@ describe('agentSettings', () => {
       });
 
       it('should return error for an invalid scope', () => {
+        // 【補足】Session スコープ（実行中だけの一時設定でファイルに保存されない）は書き込み先として
+        // 不正なので、例外ではなく status: 'error' の結果を返す。
         const settings = createMockLoadedSettings({});
 
         const result = disableAgent(settings, 'my-agent', SettingScope.Session);

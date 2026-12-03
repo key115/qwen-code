@@ -20,11 +20,22 @@ import {
 } from '../ui/utils/toolDisplayProjection.js';
 import type { IndividualToolCallDisplay } from '../ui/types.js';
 
+// 【補足】このファイルの役割: サブエージェントのトランスクリプト（Message の配列）を、TUI 表示用の
+// 「アクティビティ項目（SubagentActivityItem）」や「ツール呼び出し表示（IndividualToolCallDisplay）」に変換（projection）する。
+// 仕組み: アシスタントメッセージ内の tool_use ブロック（LLM が要求したツール呼び出し）と、
+// ユーザーメッセージ内の tool_result ブロック（その実行結果）を tool_use_id で突き合わせる。
+// 主な呼び出し元: utils/subagentResume.ts、utils/sessionUtils.ts、
+// ui/components/messages/SubagentGroupDisplay.tsx・SubagentHistoryMessage.tsx。
+
+// 【補足】アクティビティ状態のうちツール呼び出しに使う 4 種だけを抜き出した型。
+
 export type SubagentToolActivityStatus = Extract<
   SubagentActivityItem['status'],
   'running' | 'completed' | 'error' | 'cancelled'
 >;
 
+// 【補足】CodeMode（コードセル内から複数ツールをまとめて呼び出す機能）の実行結果の受領記録。
+// calls にセル内で行われたツール呼び出しが入る。callsMode が 'delta' なら差分のみ、それ以外は累計。【推測】
 interface CodeModeReceipt {
   type: typeof CODE_MODE_RESULT_TYPE;
   cellId: string;
@@ -32,6 +43,7 @@ interface CodeModeReceipt {
   callsMode?: string;
 }
 
+// 【補足】`value is CodeModeReceipt` はユーザー定義型ガード。true を返した後のコードでは value が CodeModeReceipt 型として扱われる。
 function isCodeModeReceipt(value: unknown): value is CodeModeReceipt {
   if (!isRecord(value)) return false;
   const receipt = value as Partial<CodeModeReceipt>;
@@ -42,6 +54,9 @@ function isCodeModeReceipt(value: unknown): value is CodeModeReceipt {
   );
 }
 
+// 【補足】全メッセージから tool_result を集め、tool_use_id → 結果 の Map を作る。
+// 1 メッセージに結果が 1 つなら toolUseResult（構造化結果）をそのまま対応付け、
+// 複数ある場合は toolUseResult 配列の同じ位置（インデックス）の要素を対応付ける。
 export function collectSubagentToolResults(
   messages: readonly Message[],
 ): Map<string, ToolResultDisplaySource> {
@@ -112,6 +127,9 @@ export function collectSubagentToolResults(
   return resultsByToolUseId;
 }
 
+// 【補足】メッセージ列をアクティビティ項目の配列に変換する。
+// - アシスタントの tool_use ごとに 'tool_call' 項目（結果が無ければ実行中扱い）
+// - 会話圧縮（compact_boundary）のシステムメッセージは 'compact' 項目（圧縮前後のトークン数付き）
 export function projectSubagentRecentActivity(
   messages: readonly Message[],
   options: { targetDir?: string } = {},
@@ -155,6 +173,8 @@ export function projectSubagentRecentActivity(
   return activity;
 }
 
+// 【補足】1 件のツール呼び出しをアクティビティ項目に変換する。表示名・説明は共通の
+// projectToolCallDisplay()（ui/utils/toolDisplayProjection.ts）で求め、メイン会話と表示を揃えている。
 export function projectSubagentToolActivity(args: {
   id: string;
   name: string;
@@ -198,6 +218,8 @@ export function projectSubagentToolActivity(args: {
   };
 }
 
+// 【補足】1 つのアシスタントメッセージに含まれる tool_use をツール呼び出し表示の配列にする。
+// flatMap で tool_use 以外のブロックは空配列にして除外している。
 export function projectSubagentToolCalls(
   message: Extract<Message, { type: 'assistant' }>,
   toolResults: ReadonlyMap<string, ToolResultDisplaySource>,
@@ -224,6 +246,7 @@ export function projectSubagentToolCalls(
   });
 }
 
+// 【補足】結果がまだ無ければ 'running'、エラー結果なら 'error'、それ以外は 'completed'。
 export function getActivityStatus(
   toolResult: ToolResultDisplaySource | undefined,
 ): SubagentToolActivityStatus {
@@ -245,6 +268,7 @@ function toCoreToolCallStatus(
       return CoreToolCallStatus.Error;
     case 'cancelled':
       return CoreToolCallStatus.Cancelled;
+    // 【補足】checkExhaustive は網羅性チェック。ユニオン型に新しい値が追加されて case が漏れるとコンパイルエラーになる。
     default:
       return checkExhaustive(status);
   }

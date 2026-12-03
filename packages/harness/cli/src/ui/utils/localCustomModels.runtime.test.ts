@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: localCustomModels.ts の「実行中のセッションでの動作」を確かめる結合寄りのテスト。
+// /model 画面からユーザー独自のプロバイダー（BYOK = Bring Your Own Key: 自前の API キーとエンドポイントで使う
+// OpenAI 互換モデル）を追加・編集・削除したとき、CLI を再起動しなくても、同じセッションの次のリクエストから
+// その変更が反映されることを確認する。
+// 本物の Config、CustomProviderManager、ModelProviderManager、Chat Completions 形式の通信処理を使い、
+// モックにするのは「設定ファイルの読み書き（メモリ上の変数で代替）」と「HTTP 送信（HttpTransport.invoke）」だけ。
+// 同じ機能の単体テストは localCustomModels.test.ts にある。
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import React, { act } from 'react';
 import {
@@ -34,12 +41,16 @@ import {
   updateLocalModelFromTui,
 } from './localCustomModels.js';
 
+// 【補足】テストで使う OpenAI 互換プロバイダー設定の例。プロバイダー ID "gateway" と組み合わせると、
+// モデルのキーは "gateway/main"（プロバイダー ID/モデル名）になる。contextWindow はコンテキストウィンドウのトークン数。
 const gateway = {
   baseUrl: 'https://original.example/v1',
   apiKey: 'original-secret',
   model: 'main',
   models: [{ model: 'main', contextWindow: 128000 }],
 };
+// 【補足】作った Config を記録し、afterEach でまとめて dispose（後始末）する。splice(0) は配列を空にしつつ中身を取り出す書き方。
+// vi.unstubAllEnvs は vi.stubEnv で差し替えた環境変数を戻す。
 const configs: Config[] = [];
 
 afterEach(async () => {
@@ -50,6 +61,16 @@ afterEach(async () => {
 
 /** Keep persistence in memory; exercise the real Config, CRUD, providers and SSE path. */
 // 永続化の部分はメモリ内に保ち、Config、作成・取得・更新・削除、プロバイダー、SSE の経路には実際のものを使う。
+// 【補足】テスト環境を組み立てるヘルパー。引数はユーザー設定・プロジェクト設定・ローカル設定の初期値。
+// 1. ログ出力（runLogger）を黙らせる。
+// 2. ユーザー設定ファイルを変数 disk で代替する。read で JSON を返し、mutate で変更関数が true を返したら置き換える。
+//    structuredClone は深いコピーを作る標準関数で、呼び出し側のオブジェクトを書き換えないようにする。
+// 3. SettingsService の読み書き元をこの偽の source に差し替える。
+// 4. 読み込み済み設定（LoadedSettings）を作り、reload で disk の内容（環境変数を展開済み）を反映する。
+//    merged（マージ済み設定）では providers を「ユーザー < プロジェクト < ローカル」の順に上書きする。
+// 5. 本物の Config を作り、プロバイダーの生成関数として createCustomModelProviders を渡す。
+// 6. HttpTransport.prototype.invoke を spyOn し、実際に通信する代わりに SSE（Server-Sent Events: "data: ..." 形式の
+//    ストリーミング応答）で "hello" を返す。送られたリクエスト（URL、ヘッダー、本文）は wire.mock.calls で検査できる。
 async function setup(
   initial: Settings = {},
   projectSettings: Settings = {},
@@ -150,6 +171,9 @@ async function setup(
   return { config, wire, disk: () => disk, project, local };
 }
 
+// 【補足】メインモデルを選んで推論を 1 回実行し、ストリーミングのイベントを最後まで読み切るヘルパー。
+// `for await` は非同期イテレーターを 1 件ずつ待ちながら回す構文。応答本文が "hello" で、
+// 完了イベント（message_complete）が届くことを確認し、選ばれたモデル情報（resolution）を返す。
 async function infer(config: Config) {
   const manager = config.getModelProviderManager();
   const resolution = await manager.select({ purpose: 'main' });
@@ -169,6 +193,9 @@ async function infer(config: Config) {
 }
 
 describe('local Custom Provider save in the running session', () => {
+  // 【補足】プロバイダーが 1 つもない状態から追加した場合。
+  // 保存時には通信しない（wire 未呼び出し）、設定ファイルに書き込まれる、ModelProviderManager は作り直されず同じインスタンスのまま、
+  // そしてすぐに "gateway/main" を選んで推論でき、設定どおりの URL と Authorization ヘッダー（Bearer + API キー）で送信されることを確認する。
   it('adds the first BYOK and immediately selects and infers through the same manager', async () => {
     const { config, wire, disk } = await setup();
     const manager = config.getModelProviderManager();
@@ -193,6 +220,9 @@ describe('local Custom Provider save in the running session', () => {
     );
   });
 
+  // 【補足】モデルを編集した場合。エンドポイント・API キー・コンテキストウィンドウの変更が次のリクエストに反映される一方、
+  // セッション内で設定したサンプリング設定（temperature 0.3）は失われずに引き継がれることを確認する。
+  // `!` は非 null アサーション（null でないと TypeScript に伝える記号）。
   it('uses the edited endpoint, key and capacity on the next request while retaining session preferences', async () => {
     const { config, wire } = await setup({ providers: { gateway } });
     const manager = config.getModelProviderManager();
@@ -222,6 +252,8 @@ describe('local Custom Provider save in the running session', () => {
     });
   });
 
+  // 【補足】使用中のモデルを削除した場合。推論の候補からは消えるが、メインモデルの設定を勝手に別のモデルへ切り替えない
+  // （ユーザーの知らないうちに別モデルで課金・応答されるのを防ぐ）。そのため次の選択は失敗する。
   it('removes a deleted BYOK from inference without silently switching the main model', async () => {
     const { config } = await setup({ providers: { gateway } });
     await config.setModel('gateway/main');
@@ -236,6 +268,13 @@ describe('local Custom Provider save in the running session', () => {
     ).rejects.toThrow();
   });
 
+  // 【補足】/model ダイアログを実際に描画（renderWithProviders）し、キー入力で操作する画面テスト。
+  // 手順: 1) Custom (2) の一覧が出るまで待つ。2) 下矢印（\u001b[B）2 回で削除対象のモデルを選ぶ。
+  // 3) 'd' で削除確認を開き、下矢印 + Enter（\r）で削除する。
+  // 期待: 一覧が Custom (1) になり、残ったモデル（Context: 128K）が表示され、ダイアログは閉じない
+  // （removeComponent が呼ばれない）。メインモデルも変わらない。最後に ESC（\u001b）で閉じたときだけ removeComponent が呼ばれる。
+  // 削除したモデルが推論の強さ（effort）やコンテキスト設定を持っていても画面が壊れないことの回帰テスト。
+  // act() は React の状態更新を確定させてから次に進むためのラッパー。
   it('keeps /model open after deleting a vision model with effort and context settings', async () => {
     const key = 'remove/reasoning';
     const { config, disk } = await setup({
@@ -311,6 +350,8 @@ describe('local Custom Provider save in the running session', () => {
     }
   });
 
+  // 【補足】プロバイダーがプロジェクト設定とローカル設定にだけある（ユーザー設定にはない）場合でも認識され、
+  // 再読み込み後も「ローカル設定 > プロジェクト設定」の優先順位が保たれて、ローカル側の URL に送信されることを確認する。
   it('recognizes project-only BYOK and keeps project/local precedence after refresh', async () => {
     const { config, wire } = await setup(
       {},

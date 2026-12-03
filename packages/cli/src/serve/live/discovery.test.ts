@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: discovery.ts のユニットテスト。Live 機能（音声/画面共有のリアルタイム対話）の
+// ネイティブ Host アプリが接続先デーモンを見つけるための discovery ファイル（`<runtime>/live/daemon.json`、
+// URL・トークン・PID・nonce を含む）を、安全に公開・引き継ぎ・削除・所有者確認できるかを、実際の一時
+// ディレクトリ上で検証する。主な観点:
+// - 所有者（pid + instanceNonce）が一致しないと削除・上書き・確認が通らないこと（他デーモンのファイルを壊さない）。
+// - パーミッション（ファイル 0600 / ディレクトリ 0700）、シンボリックリンク拒否、壊れたレコードを上書きしないこと。
+// - 同時公開で勝者が 1 つだけ、死んだ旧所有者は handoff（引き継ぎ）経由でのみ回収できること。
+// トークンを含むファイルなので、少しでも怪しい状態なら「何も変更せずに失敗する」のが一貫した方針。
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -20,6 +28,7 @@ import {
 } from './discovery.js';
 import { LIVE_HOST_PROTOCOL_VERSION } from './types.js';
 
+// 【補足】テストごとに作った一時ディレクトリの一覧。afterEach でまとめて削除する。
 const temporaryDirectories: string[] = [];
 
 async function temporaryRuntime(): Promise<string> {
@@ -28,6 +37,9 @@ async function temporaryRuntime(): Promise<string> {
   return directory;
 }
 
+// 【補足】テスト用の discovery レコードを作る。既定の pid は自プロセス（必ず生きている PID）。
+// nonce はデーモン起動ごとに変わる識別子で、同じ PID が再利用されても別インスタンスと区別するために使う。
+// 書式は 16〜256 文字の英数字・`_`・`-` に限られる（そのため 'short' は不正値として扱われる）。
 function record(instanceNonce: string, pid = process.pid): LiveDiscoveryRecord {
   return {
     url: 'http://127.0.0.1:3210',
@@ -48,6 +60,12 @@ afterEach(async () => {
 });
 
 describe('Live discovery file', () => {
+  // 【補足】assertLiveDiscoveryPublisher()（Live セッション開始前の所有者確認）の判定表を一通り確認する:
+  // 1. ファイルが無い → 'conversation_runtime_unavailable'。確認だけなのでディレクトリも作らない。
+  // 2. 自分（pid と nonce が完全一致）→ 成功。
+  // 3. pid か nonce が違う → 'conversation_runtime_in_use'（再試行可能）。ファイル内容は変更しない。
+  // 4. プロトコル版が異なる/JSON として壊れている → 'conversation_runtime_ownership_compromised'
+  //    （再試行不可。状態が信用できないため）。
   it('admits only the exact current publisher without modifying the locator', async () => {
     const runtime = await temporaryRuntime();
     const current = record('daemon_instance_nonce_admission');
@@ -93,6 +111,8 @@ describe('Live discovery file', () => {
     });
   });
 
+  // 【補足】旧プロトコル版で別の nonce を持つレコード（古いデーモンが公開したもの）は、「壊れている」ではなく
+  // 「他者が使用中」（再試行可能）と分類する。旧版デーモンとの共存時に誤って compromised 扱いしないため。
   it('classifies a foreign legacy publisher as retryable without changing its record', async () => {
     const runtime = await temporaryRuntime();
     const current = record('daemon_instance_nonce_admission');
@@ -113,6 +133,11 @@ describe('Live discovery file', () => {
     await expect(fs.readFile(file, 'utf8')).resolves.toBe(bytes);
   });
 
+  // 【補足】判定エラー（in_use）とロック解放エラー（EACCES）が同時に起きた場合、どちらも失わずに
+  // cause チェーン（Error.cause）の中の AggregateError に両方残すことを確認する。
+  // vi.spyOn で proper-lockfile の lock を 1 回だけ差し替え、本物のロックを取った上で「解放関数が
+  // 解放後に例外を投げる」ように細工している。解放に失敗した状態は信用できないので最終的には
+  // compromised（再試行不可）になる。障害調査で原因を追えるようにするための検証。
   it('retains both admission and lock release failures in the cause chain', async () => {
     const runtime = await temporaryRuntime();
     const current = record('daemon_instance_nonce_admission');
@@ -157,6 +182,8 @@ describe('Live discovery file', () => {
     await expect(fs.readFile(file, 'utf8')).resolves.toBe(originalBytes);
   });
 
+  // 【補足】正常系の公開: 決められたパスに書かれ、内容が一致し、パーミッションが 0600（本人のみ読み書き）、
+  // 原子的書き込みに使った一時ファイル（*.tmp）が残っていないことを確認する。
   it('publishes an atomic mode-0600 record below the runtime directory', async () => {
     const runtime = await temporaryRuntime();
     const expected = record('daemon_instance_nonce_0001');
@@ -169,6 +196,10 @@ describe('Live discovery file', () => {
     );
     // Windows has no POSIX permission bits; the read side already skips
     // the mode check there (see discovery.ts).
+    //
+    // 日本語
+    // Windows には POSIX のパーミッションビットが無い。読み取り側でもそこではモード検査を
+    // 省略している（discovery.ts 参照）。
     if (process.platform !== 'win32') {
       expect((await fs.stat(writtenPath)).mode & 0o777).toBe(0o600);
     }
@@ -179,6 +210,8 @@ describe('Live discovery file', () => {
     ).toEqual([]);
   });
 
+  // 【補足】ランタイムディレクトリが深い階層まで存在しなくても作成して公開でき、
+  // live ディレクトリが 0700（本人のみアクセス可）で作られることを確認する。
   it('safely creates a missing nested runtime directory tree', async () => {
     const parent = await temporaryRuntime();
     const runtime = path.join(parent, 'nested', 'runtime', 'base');
@@ -198,6 +231,9 @@ describe('Live discovery file', () => {
     }
   });
 
+  // 【補足】ランタイムディレクトリがシンボリックリンクなら拒否し、リンク先に何も書かない。
+  // 攻撃者がリンクを仕込んでトークン入りファイルを別の場所に書かせる攻撃を防ぐため。
+  // （Windows ではシンボリックリンク作成に権限が要るため、テスト自体を省略する）
   it('rejects a symlinked runtime base without publishing through it', async () => {
     if (process.platform === 'win32') return;
     const parent = await temporaryRuntime();
@@ -215,6 +251,8 @@ describe('Live discovery file', () => {
     await expect(fs.readdir(target)).resolves.toEqual([]);
   });
 
+  // 【補足】ロック用パス（.daemon.lock）が想定と違う形（proper-lockfile はディレクトリを作るが、
+  // ここでは通常ファイル）になっていたら、勝手に消したり置き換えたりせず失敗し、discovery も公開しない。
   it('rejects an unsafe discovery lock shape without replacing it', async () => {
     const runtime = await temporaryRuntime();
     const discoveryDirectory = path.dirname(getLiveDiscoveryPath(runtime));
@@ -235,6 +273,8 @@ describe('Live discovery file', () => {
     });
   });
 
+  // 【補足】削除は pid と nonce の両方が一致したときだけ。古い nonce や別 PID での削除要求は失敗し、
+  // ファイルは残る。デーモン終了時に、後から起動した別デーモンのファイルを消してしまう事故を防ぐ。
   it('only removes a record owned by the matching daemon pid and nonce', async () => {
     const runtime = await temporaryRuntime();
     const current = record('daemon_instance_nonce_0002');
@@ -262,6 +302,9 @@ describe('Live discovery file', () => {
     });
   });
 
+  // 【補足】2 つの公開を同時に走らせる（Promise.allSettled は全 Promise の成否をまとめて待つ）。
+  // ロックにより片方だけが成功し、もう片方は OwnerActiveError になる。どちらが勝つかは不定なので、
+  // 公開された nonce が 2 つのどちらかであることだけを確認する。
   it('allows only one concurrent healthy owner', async () => {
     const runtime = await temporaryRuntime();
     const first = record('daemon_instance_nonce_0003');
@@ -288,6 +331,8 @@ describe('Live discovery file', () => {
     );
   });
 
+  // 【補足】前の所有者のプロセスが既に死んでいても（isProcessAlive が false）、writeLiveDiscoveryFile() は
+  // 上書きしない。死んだ所有者の回収は handoffLiveDiscoveryOwner() だけが担う、という役割分担の確認。
   it('does not publish over a stale foreign owner without a handoff', async () => {
     const runtime = await temporaryRuntime();
     const previous = record('daemon_instance_nonce_0005', 999_999);
@@ -307,6 +352,7 @@ describe('Live discovery file', () => {
     ).toEqual(previous);
   });
 
+  // 【補足】上と同じ確認を旧プロトコル版（protocolVersion=2）のレコードで行う。内容もパーミッションも変えない。
   it('does not publish over a stale legacy-protocol owner without a handoff', async () => {
     const runtime = await temporaryRuntime();
     const discoveryPath = getLiveDiscoveryPath(runtime);
@@ -345,6 +391,10 @@ describe('Live discovery file', () => {
   ])(
     'reclaims a valid stale %s-protocol owner during handoff',
     async (_label, protocolVersion, pid) => {
+      // 【補足】handoff（引き継ぎ）では、死んだ旧所有者（現行版・旧版どちらでも）のファイルを回収できる。
+      // 1. commitOwner コールバック（呼び出し側の所有確定処理）が実行される。
+      // 2. 旧ファイルが削除され、{ reclaimed: true } が返る。
+      // 3. 回収後は猶予時間（handoffGraceMs=37）だけ 1 回待つ。wait をモックして実際には待たない。
       const runtime = await temporaryRuntime();
       const discoveryPath = getLiveDiscoveryPath(runtime);
       const previous = {
@@ -388,6 +438,8 @@ describe('Live discovery file', () => {
     },
   );
 
+  // 【補足】旧プロトコル版でも所有者プロセスが生きていれば置き換えない（OwnerActiveError）。
+  // バージョンが古いことは、稼働中のデーモンから所有権を奪う理由にならない。
   it('does not replace a live owner only because its protocol is legacy', async () => {
     const runtime = await temporaryRuntime();
     const discoveryPath = getLiveDiscoveryPath(runtime);
@@ -420,6 +472,7 @@ describe('Live discovery file', () => {
     );
   });
 
+  // 【補足】既存ファイルが壊れた JSON の場合、所有者を判定できないので上書きせずエラーにする。
   it('does not overwrite an invalid existing record', async () => {
     const runtime = await temporaryRuntime();
     const discoveryPath = getLiveDiscoveryPath(runtime);
@@ -432,6 +485,8 @@ describe('Live discovery file', () => {
     await expect(fs.readFile(discoveryPath, 'utf8')).resolves.toBe('{broken');
   });
 
+  // 【補足】レコード自体の検証: URL はループバック（自マシン内）だけ許可し、外部ホストは拒否する。
+  // Host アプリがトークンを外部サーバーへ送ってしまうのを防ぐため。書式に合わない nonce も拒否する。
   it('rejects non-loopback URLs and malformed nonces', async () => {
     const runtime = await temporaryRuntime();
     await expect(
@@ -445,6 +500,7 @@ describe('Live discovery file', () => {
     ).rejects.toThrow(/invalid/);
   });
 
+  // 【補足】127.0.0.1 だけでなく 127.0.0.0/8 の範囲（例: 127.12.34.56）もループバックとして受け入れる。
   it('accepts concrete IPv4 loopback addresses in 127/8', async () => {
     const runtime = await temporaryRuntime();
     await expect(

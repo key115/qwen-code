@@ -9,8 +9,18 @@ import { describe, it, expect } from 'vitest';
 import { parseSlashCommand } from './commands.js';
 import { CommandKind, type SlashCommand } from '../ui/commands/types.js';
 
+// 【補足】このファイルの役割: commands.ts の parseSlashCommand() のテスト。ユーザーが入力した
+// 「/memory add some data」のようなスラッシュコマンド文字列を、登録済みコマンドの木構造
+// （親コマンド → subCommands）と照合し、次の 3 つを返す関数:
+//   - commandToExecute: 実行すべきコマンド（見つからなければ undefined）
+//   - args: コマンド部分を除いた残りの引数文字列
+//   - canonicalPath: 別名（altNames）を正式名に直したコマンドのパス（例: ['memory', 'add']）
+// isAlias は別名で呼ばれたかどうか。入力の解釈を誤ると、意図しないコマンドが実行されたり、
+// 引数がコマンド名として食われたりする。
+
 // Mock command structure for testing
 // テスト用の模擬コマンド構造。
+// 【補足】help（組み込み）、commit（スキル）、memory（別名 mem。サブコマンド add / clear(別名 c) を持つ）の 3 つ。
 const mockCommands: readonly SlashCommand[] = [
   {
     name: 'help',
@@ -49,6 +59,7 @@ const mockCommands: readonly SlashCommand[] = [
 
 describe('parseSlashCommand', () => {
   it('preserves the question-mark command prefix', () => {
+    // 【補足】'/' だけでなく '?' で始まる入力（例: ?help）もコマンドとして解釈されることを確認。
     const result = parseSlashCommand('?help', mockCommands);
     expect(result.commandToExecute?.name).toBe('help');
     expect(result.args).toBe('');
@@ -108,6 +119,7 @@ describe('parseSlashCommand', () => {
   });
 
   it('should return undefined for an unknown command', () => {
+    // 【補足】未知のコマンドでは実行対象なし。args には '/' を除いた入力全体が残る。
     const result = parseSlashCommand('/unknown', mockCommands);
     expect(result.commandToExecute).toBeUndefined();
     expect(result.args).toBe('unknown');
@@ -116,6 +128,7 @@ describe('parseSlashCommand', () => {
   });
 
   it('should return the parent command if subcommand is unknown', () => {
+    // 【補足】サブコマンドとして一致しない語は、親コマンド（memory）への引数として扱う。
     const result = parseSlashCommand(
       '/memory unknownsub some args',
       mockCommands,
@@ -153,6 +166,10 @@ describe('parseSlashCommand', () => {
   });
 
   describe('backtracking', () => {
+    // 【補足】「バックトラック」= いったんサブコマンドと一致しても、そのサブコマンドが引数を取らない
+    // （takesArgs: false）のに引数が付いていたら、親コマンドに戻って「サブコマンド名 + 引数」全体を
+    // 親への引数として扱う仕組み。例: /plan copy foo で、copy が引数を取らないなら
+    // /plan に 'copy foo' を渡す。ただし親に action（実行処理）が無ければ戻れないのでサブコマンドのまま。
     const backtrackingCommands: readonly SlashCommand[] = [
       {
         name: 'parent',
@@ -256,6 +273,9 @@ describe('parseSlashCommand', () => {
   });
 
   describe('MCP prompt marker', () => {
+    // 【補足】MCP サーバーが提供するプロンプトは、補完候補に「server:prompt (MCP)」のような表示名で出る。
+    // ユーザーがその表示名をそのまま入力しても、空白を含む「(MCP)」をコマンド名の一部として結合し、
+    // 内部名 mcp__server__prompt のコマンドに一致させることを確認する。
     const mcpCommands: readonly SlashCommand[] = [
       ...mockCommands,
       {

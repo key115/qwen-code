@@ -20,6 +20,22 @@ import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import tls from 'node:tls';
 
+// 【補足】このファイルの役割: npm に公開済みの「トランスクリプト（会話記録）レンダラー」の
+// JS/CSS ファイルを、統合テストのために安全に取得するローダー。
+// 取得の優先順位:
+//   1. ローカルキャッシュ（~/.cache/qwen-code/published-renderer-cache/<version> など）。
+//   2. CDN（unpkg.com など、spec.url）から各ファイルを並列取得。
+//   3. npm レジストリから .tgz（tarball）を取得し、tar コマンドで目的のファイルを取り出す
+//      （npm_config_registry 等のミラーを先に、最後に registry.npmjs.org）。
+// どの経路でも、サイズと SHA-384 の完全性ハッシュ（integrity、SRI 形式 "sha384-..."）を検証し、
+// 改ざん・破損したファイルは使わない。社内ネットワーク等のために HTTP(S)_PROXY / NO_PROXY を
+// 自前で解釈し、HTTPS は CONNECT トンネル経由で接続する（Node 標準の http/https は環境変数の
+// プロキシを自動では使わないため）。
+// 主な利用元: integration-tests/chat-transcript-document.test.ts の loadPublishedRendererAssets()。
+// 単体テスト: scripts/tests/published-renderer-assets.test.ts。
+
+// 【補足】既定値: npm 公式レジストリの URL、各経路のタイムアウト（ミリ秒）、リダイレクト上限、
+// リダイレクトとして扱う HTTP ステータス。
 const DEFAULT_REGISTRY_URL = 'https://registry.npmjs.org';
 const DEFAULT_CDN_TIMEOUT_MS = 15_000;
 const DEFAULT_MIRROR_REGISTRY_TIMEOUT_MS = 60_000;
@@ -28,6 +44,9 @@ const DEFAULT_FALLBACK_REGISTRY_TIMEOUT_MS = 150_000;
 const DEFAULT_MAX_REDIRECTS = 5;
 const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
 
+// 【補足】取得したい 1 ファイル分の仕様。file はパッケージ内のファイル名、url は CDN 上の URL、
+// integrity は期待する SRI ハッシュ（"sha384-<base64>"）、bytes は期待するファイルサイズ。
+// `readonly` はプロパティを再代入不可にする（Java の final フィールドに近い）。
 export interface PublishedRendererAssetSpec {
   readonly file: string;
   readonly url: string;
@@ -43,6 +62,9 @@ export interface FetchBufferWithEnvProxyOptions {
   readonly tlsOptions?: tls.ConnectionOptions;
 }
 
+// 【補足】loadPublishedRendererAssets のオプション。
+// cacheDir: undefined なら既定のキャッシュ場所、null ならキャッシュを使わない、文字列ならその場所。
+// fetchBytes / extractFromTarball: 通信や tar 展開を差し替えるための注入口（単体テストでモックに使う）。
 export interface LoadPublishedRendererAssetsOptions {
   readonly packageName: string;
   readonly version: string;
@@ -70,6 +92,8 @@ function stripIpv6Brackets(host: string): string {
   return host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
 }
 
+// 【補足】ホスト名を比較用に正規化する: 小文字化、IPv6 の角括弧除去、末尾のドット除去
+// （"example.com." は "example.com" と同じ）。IPv6 は URL クラスに通して省略表記などを統一する。
 function normalizeHostForComparison(rawHost: string): string {
   const unbracketed = stripIpv6Brackets(rawHost.trim().toLowerCase()).replace(
     /\.+$/,
@@ -91,6 +115,14 @@ function readNoProxy(env: NodeJS.ProcessEnv): string {
   return env['NO_PROXY']?.trim() ?? '';
 }
 
+// 【補足】NO_PROXY（または no_proxy。小文字を優先）の設定に基づき、接続先 URL がプロキシを
+// 経由すべきでないかを判定する。カンマ区切りの各エントリについて:
+//   - '*' なら常にバイパス。
+//   - "[IPv6]:port"、"host:port"、"host"、裸の IPv6（"::1"）の形式を解釈する。
+//   - ポート指定があれば、接続先ポートと一致する場合だけ対象。
+//   - IP アドレス同士は完全一致のみ。ホスト名は完全一致か、サブドメイン一致
+//     （エントリ "example.com" は "api.example.com" にも一致。先頭のドットは無視）。
+// 例: NO_PROXY="localhost,.internal:8080" なら http://a.internal:8080 はバイパス、:80 は対象外。
 export function shouldBypassProxy(
   targetUrl: URL,
   env: NodeJS.ProcessEnv,
@@ -127,6 +159,7 @@ export function shouldBypassProxy(
         entryPort = portCandidate;
       } else {
         // Bare IPv6 literal without port (e.g. `::1`).
+        // ポート無しの裸の IPv6 アドレス（例: `::1`）。コロンが複数あるのでポート区切りとはみなさない。
         entryHost = entry;
       }
     }
@@ -154,6 +187,8 @@ export function shouldBypassProxy(
   return false;
 }
 
+// 【補足】プロキシ環境変数の値を URL として解析する。スキーム省略時（"proxy:3128"）は http:// を補う。
+// http/https 以外や不正な値は undefined（＝そのプロキシ設定は無視）。
 function parseHttpProxyUrl(raw: string | undefined): URL | undefined {
   const trimmed = raw?.trim();
   if (!trimmed) return undefined;
@@ -172,6 +207,9 @@ function parseHttpProxyUrl(raw: string | undefined): URL | undefined {
   return undefined;
 }
 
+// 【補足】接続先に使うプロキシ URL を決める。NO_PROXY に該当すれば undefined（直接接続）。
+// https の接続先なら https_proxy → HTTPS_PROXY → all_proxy → ALL_PROXY、http なら http_proxy 系の順に
+// 探し、最初に有効なものを使う（小文字の変数を優先するのは curl などの慣習に合わせたもの【推測】）。
 export function resolveProxyUrlForTarget(
   targetUrl: URL,
   env: NodeJS.ProcessEnv,
@@ -203,6 +241,8 @@ export function resolveProxyUrlForTarget(
   return undefined;
 }
 
+// 【補足】プロキシ URL に埋め込まれたユーザー名・パスワード（http://user:pass@proxy）から、
+// Proxy-Authorization ヘッダー用の Basic 認証文字列を作る。URL エンコードされていれば復号する。
 function formatProxyAuthorization(proxyUrl: URL): string | undefined {
   if (!proxyUrl.username && !proxyUrl.password) return undefined;
   const decodePart = (value: string): string => {
@@ -222,6 +262,8 @@ function formatConnectAuthority(targetUrl: URL): string {
   return `${targetUrl.hostname}:${port}`;
 }
 
+// 【補足】HTTP リクエスト 1 回分（リダイレクトを追わない）の結果。リダイレクトや非 2xx の場合、
+// body は空で、location にリダイレクト先が入る。
 interface SingleHopResult {
   readonly statusCode: number;
   readonly location?: string;
@@ -235,6 +277,17 @@ function normalizeLocationHeader(
   return header;
 }
 
+// 【補足】GET リクエストを 1 回だけ実行する低レベル関数。接続方法は 3 通り:
+//   A. プロキシ無し: http.request / https.request で直接接続。
+//   B. http の接続先 + プロキシ: プロキシに対して絶対 URL（path に targetUrl.href）で GET を送る
+//      （HTTP プロキシの標準的な使い方）。
+//   C. https の接続先 + プロキシ: プロキシに CONNECT を送ってトンネル（生の TCP 中継）を確立し、
+//      その上で TLS を張ってから GET を送る。
+// 状態管理:
+//   - settled: resolve/reject を一度だけにするフラグ。
+//   - cleanups: 作成したリクエスト・ソケットを破棄する関数のスタック。失敗時に逆順で実行する。
+//   - signal（AbortSignal）: タイムアウトや外部からの中断で abort されたら即座に reject する。
+// 呼び出し元: fetchBufferWithEnvProxy（リダイレクト追跡はそちらが担当）。
 function executeHttpRequest(
   targetUrl: URL,
   proxyUrl: URL | undefined,
@@ -252,6 +305,7 @@ function executeHttpRequest(
           fn();
         } catch {
           // Best-effort resource cleanup.
+          // ベストエフォートのリソース解放（失敗しても無視する）。
         }
       }
     };
@@ -286,6 +340,10 @@ function executeHttpRequest(
     }
     signal.addEventListener('abort', onAbort, { once: true });
 
+    // 【補足】レスポンス共通の処理。リダイレクト（3xx + Location）と非 2xx は本文を読まずに
+    // （res.resume() でデータを捨てて）結果を返す。2xx は本文をすべて集めて Buffer にする。
+    // 途中で接続が切れて本文が不完全（res.complete が false）ならエラー。
+    // extraCleanup はレスポンス処理後にリクエストやソケットを閉じるための後処理。
     const attachResponseHandlers = (
       res: http.IncomingMessage,
       extraCleanup?: () => void,
@@ -341,6 +399,7 @@ function executeHttpRequest(
 
     const proxyAuth = proxyUrl ? formatProxyAuthorization(proxyUrl) : undefined;
 
+    // 【補足】経路 A: プロキシ無しの直接接続。agent: false で接続プールを使わず、毎回新しい接続にする。
     if (!proxyUrl) {
       const requestFn =
         targetUrl.protocol === 'https:' ? https.request : http.request;
@@ -364,6 +423,7 @@ function executeHttpRequest(
       return;
     }
 
+    // 【補足】経路 B: http の接続先をプロキシ経由で取得。
     if (targetUrl.protocol === 'http:') {
       const proxyRequestFn =
         proxyUrl.protocol === 'https:' ? https.request : http.request;
@@ -393,6 +453,13 @@ function executeHttpRequest(
     }
 
     // HTTPS target through HTTP/HTTPS proxy via CONNECT tunnel.
+    // 経路 C: https の接続先を、HTTP/HTTPS プロキシの CONNECT トンネル経由で取得する。
+    // 【補足】手順:
+    //   1. プロキシに「CONNECT host:port」を送る。
+    //   2. 'connect' イベントでステータス 200 ならトンネル確立。tunnelSocket は接続先への生の TCP。
+    //      head はトンネル確立時に既に受信済みのデータで、unshift でソケットに戻す。
+    //   3. createConnection でトンネル上に TLS 接続を作り、その上で GET を送る。
+    //      servername は TLS の SNI（接続先ホスト名の通知）で、IP アドレスのときは付けない。
     const authority = formatConnectAuthority(targetUrl);
     const connectHeaders: http.OutgoingHttpHeaders = { Host: authority };
     if (proxyAuth) connectHeaders['Proxy-Authorization'] = proxyAuth;
@@ -442,6 +509,12 @@ function executeHttpRequest(
       // which bypasses `createConnection` and dials the target directly.
       // Leaving `agent` undefined with `createConnection` skips pooling and
       // sends the request exclusively over the upgraded tunnel socket.
+      //
+      // 日本語
+      // `createConnection` と一緒に `agent: false` を渡してはならない。Node の ClientRequest は
+      // `agent: false` のとき新しい既定 Agent を生成し、それが `createConnection` を無視して
+      // 接続先に直接つなぎに行ってしまう。`createConnection` を指定して `agent` を未指定のままにすれば、
+      // 接続プールを使わず、リクエストは確立済みのトンネルソケットだけを通って送られる。
       const tunneledReq = https.request(
         {
           protocol: 'https:',
@@ -477,6 +550,14 @@ function executeHttpRequest(
   });
 }
 
+// 【補足】環境変数のプロキシ設定に従って URL の内容を Buffer として取得する（リダイレクト追跡付き）。
+// 手順:
+//   1. 内部用の AbortController を作り、外部の signal が中断されたら内部も中断する（中断の連鎖）。
+//   2. timeoutMs 後に内部を中断するタイマーを設定。unref() でこのタイマーが Node の終了を妨げないようにする。
+//   3. 最大 maxRedirects 回まで、executeHttpRequest → リダイレクトなら Location（相対 URL も可）へ移動、
+//      を繰り返す。2xx なら本文を返し、それ以外のステータスは例外。
+//   4. finally でタイマーと外部 signal のリスナーを必ず解除する。
+// タイムアウトはリダイレクトを含めた全体に対してかかる点に注意。
 export async function fetchBufferWithEnvProxy(
   url: string,
   options: FetchBufferWithEnvProxyOptions,
@@ -545,6 +626,9 @@ export async function fetchBufferWithEnvProxy(
   }
 }
 
+// 【補足】試す npm レジストリの一覧を優先順に返す: npm_config_registry → NPM_CONFIG_REGISTRY →
+// 公式（registry.npmjs.org）。末尾スラッシュを除いて正規化し、重複は除く。クエリやハッシュ付き・
+// http(s) 以外・不正な URL は無視する。社内ミラーがあればそれを先に使い、公式は最後の手段になる。
 export function resolveRegistryUrls(env: NodeJS.ProcessEnv): string[] {
   const urls: string[] = [];
   const seen = new Set<string>();
@@ -566,6 +650,7 @@ export function resolveRegistryUrls(env: NodeJS.ProcessEnv): string[] {
       }
     } catch {
       // Ignore malformed registry overrides and fall back to npmjs.
+      // 不正なレジストリ指定は無視し、npmjs（公式）にフォールバックする。
     }
   };
 
@@ -575,6 +660,10 @@ export function resolveRegistryUrls(env: NodeJS.ProcessEnv): string[] {
   return urls;
 }
 
+// 【補足】npm レジストリ上の tarball の URL を組み立てる。npm の慣習で、スコープ付きパッケージでも
+// ファイル名部分はスコープを除いた名前になる。
+// 例: ("https://registry.npmjs.org", "@qwen-code/qwen-code", "1.2.3")
+//   → "https://registry.npmjs.org/@qwen-code/qwen-code/-/qwen-code-1.2.3.tgz"
 export function buildPackageTarballUrl(
   registryUrl: string,
   packageName: string,
@@ -587,6 +676,9 @@ export function buildPackageTarballUrl(
   return `${base}/${packageName}/-/${unscoped}-${version}.tgz`;
 }
 
+// 【補足】パスの 1 要素として安全か（ディレクトリ区切り・"."・".."・NUL 文字を含まないか）を判定する。
+// バージョン文字列やファイル名をパスに連結する前に確認し、"../../etc" のような
+// パストラバーサル（意図しない場所への読み書き）を防ぐ。
 function isSafePathSegment(segment: string): boolean {
   return (
     segment.length > 0 &&
@@ -599,6 +691,10 @@ function isSafePathSegment(segment: string): boolean {
   );
 }
 
+// 【補足】キャッシュディレクトリを決める（末尾にバージョンのサブディレクトリを付ける）。優先順:
+//   QWEN_TRANSCRIPT_RENDERER_CACHE_DIR（明示指定）→ XDG_CACHE_HOME（Linux の慣習）→ HOME/.cache
+//   → LOCALAPPDATA（Windows）→ USERPROFILE/.cache → os.homedir()/.cache。
+// バージョンが不正（パスとして危険）なら undefined を返し、キャッシュを使わない。
 export function resolvePublishedRendererCacheDir(
   env: NodeJS.ProcessEnv,
   version: string,
@@ -658,6 +754,10 @@ export function resolvePublishedRendererCacheDir(
   return undefined;
 }
 
+// 【補足】取得したバイト列がサイズと SHA-384 ハッシュ（SRI 形式）の両方で期待値と一致するか検証し、
+// 不一致なら取得元（sourceLabel）とファイル名を含むエラーを投げる。CDN・npm・キャッシュの
+// どの経路でも必ず通すことで、改ざんや破損したファイルをテストに使わないようにする。
+// `Pick<T, K>` は型 T から指定したプロパティだけを取り出した型を作るユーティリティ型。
 export function verifyPublishedAssetBytes(
   asset: Buffer,
   spec: Pick<PublishedRendererAssetSpec, 'file' | 'bytes' | 'integrity'>,
@@ -676,6 +776,8 @@ export function verifyPublishedAssetBytes(
   }
 }
 
+// 【補足】キャッシュ上のファイル名。integrity のハッシュ先頭 16 桁を付けるので、期待ハッシュが
+// 変われば別ファイル名になり、古いキャッシュを誤って使わない。
 function cacheEntryFilename(spec: PublishedRendererAssetSpec): string {
   const hashTag = createHash('sha256')
     .update(spec.integrity)
@@ -684,6 +786,8 @@ function cacheEntryFilename(spec: PublishedRendererAssetSpec): string {
   return `${spec.file}.${hashTag}`;
 }
 
+// 【補足】キャッシュから全ファイルを読み、すべて検証に通った場合だけ返す。1 つでも欠けていたり
+// 不一致だったりすれば undefined（＝ネットワークから取り直す）。
 function readVerifiedCache(
   cacheDir: string,
   assets: readonly PublishedRendererAssetSpec[],
@@ -703,6 +807,9 @@ function readVerifiedCache(
   }
 }
 
+// 【補足】検証済みのバイト列をキャッシュに書く。一意な一時ファイルに書いてから rename で置き換える
+// （アトミックな書き込み）ので、並行して動く別のテストプロセスが書きかけのファイルを読むことはない。
+// finally の rmSync は rename 失敗時に一時ファイルを残さないため（rename 成功後は既に存在しない）。
 function writeVerifiedCache(
   cacheDir: string,
   assets: readonly PublishedRendererAssetSpec[],
@@ -728,9 +835,14 @@ function writeVerifiedCache(
   } catch {
     // Caching is an optimization; read-only or contended cache directories must
     // never fail a test that already holds verified bytes in memory.
+    // キャッシュは最適化にすぎない。読み取り専用や競合中のキャッシュディレクトリのせいで、
+    // 検証済みのバイト列をすでにメモリに持っているテストを失敗させてはならない。
   }
 }
 
+// 【補足】tar コマンドで tarball（gzip 圧縮）から package/<file> だけを標準出力に取り出す
+// （-x 展開、-O 標準出力へ、-z gzip、-f - 標準入力から）。npm の tarball は中身が package/ 配下にある。
+// maxBuffer を期待サイズ + 1 にして、想定より大きいファイルはエラーにする。
 function defaultExtractFromTarball(
   tarball: Buffer,
   file: string,
@@ -746,6 +858,8 @@ function defaultExtractFromTarball(
   });
 }
 
+// 【補足】エラーメッセージに cause（原因となった下位のエラー、例: ECONNRESET）を付け足して 1 行にする。
+// 最終的な失敗メッセージで、各経路がなぜ失敗したのかを読み取れるようにするため。
 function formatErrorDetail(error: unknown): string {
   if (!(error instanceof Error)) return String(error);
   const parts = [error.message || error.name];
@@ -760,6 +874,14 @@ function formatErrorDetail(error: unknown): string {
   return parts.join(' (') + (parts.length > 1 ? ')' : '');
 }
 
+// 【補足】公開済みレンダラーのファイル群を取得するエントリポイント。手順:
+//   1. キャッシュに検証済みの全ファイルがあればそれを返す。
+//   2. CDN から全ファイルを並列取得（Promise.all）。1 つでも失敗したら cdnAbort で残りの取得も
+//      中断し、失敗を記録して次の経路へ進む。成功したらキャッシュに書いて返す。
+//   3. レジストリ（ミラー → 公式）を順に試し、tarball から各ファイルを取り出して検証する。
+//      タイムアウトは、ミラーには 60 秒をミラー数で割った値、公式にはミラーがあれば 150 秒、
+//      無ければ 180 秒を使う（ミラーで時間を使い切って公式を試せなくなることを防ぐ配分）。
+//   4. すべて失敗したら、各経路の失敗理由を列挙した AggregateError（複数エラーをまとめる例外）を投げる。
 export async function loadPublishedRendererAssets(
   options: LoadPublishedRendererAssetsOptions,
 ): Promise<Buffer[]> {

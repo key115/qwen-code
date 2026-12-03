@@ -42,6 +42,19 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 
+// 【補足】このファイルの役割: Runtime ブローカーとワーカー（ツールを実際に実行するプロセス）の間の通信
+// （RuntimeTransport）を包むデコレーター。実際の HTTP 通信は delegate（WorkspacePhysicalTransport）が行い、
+// このクラスは「Workspace ストレージを使うセッション」について、送信の直前に必ず次を確認する:
+// - そのセッション・ワーカー割り当て（バインディング）・リースが DB の記録と一致しているか（context()）
+// - そのセッションが今 Workspace ストレージの使用権（ownership / holder）を持っているか（assertHeld()）
+// 確認に失敗したら workspace_unavailable 等で拒否し、古いワーカーや別セッションのワーカーへ
+// ツール実行・ファイル操作を送ってしまう事故を防ぐ。
+// 生成元: server の config/runtime/EmbeddedRuntimeBroker.java（Workspace Runtime がある構成のみ）。
+// 用語:
+// - managed(session): Workspace 実行用の機能指紋（capabilityDigest）を持つセッション。そうでなければ大半はそのまま委譲。
+// - external(context): 外部 Workspace（他のプロバイダーが管理するワーカー）。使用権の確認方法が異なる。
+// - v3 / v4: ワーカーとのツール実行プロトコルの版（実行結果の「キャプチャ」= 出力の確実な記録に対応した版）。
+// - ownership（WorkspaceExecutionStore）: どのセッションがストレージを使用中かを DB で管理するストア。
 public final class WorkspaceRuntimeTransport implements RuntimeTransport {
     private final WorkspacePhysicalTransport delegate;
     private final WorkspaceRuntimeResolver resolver;
@@ -59,6 +72,10 @@ public final class WorkspaceRuntimeTransport implements RuntimeTransport {
     // し、Broker の再起動で失われた後はワーカー自身の存続期間に委ねる。
     private final Set<String> detachOwed = ConcurrentHashMap.newKeySet();
 
+    // 【補足】コンストラクタは 3 種類。
+    // 1. 下の 6 引数版の簡略形: 外部 Workspace の取得確認は常に失敗（外部 Workspace を使わない構成・テスト用）。
+    // 2. 6 引数版（本番の EmbeddedRuntimeBroker が使う）: verifyExternalAcquisition に外部ワーカーの検証処理を渡す。
+    // 3. resolver なし版: 保存済みのバインディングだけで動く（authorize=true の確認は使えない）【推測】保守コマンド・テスト用。
     public WorkspaceRuntimeTransport(WorkspacePhysicalTransport delegate, WorkspaceRuntimeResolver resolver,
             WorkspaceExecutionStore ownership, RuntimeBindingRepository bindings,
             RuntimeSessionRepository sessions) {
@@ -102,6 +119,9 @@ public final class WorkspaceRuntimeTransport implements RuntimeTransport {
         return delegate.reclaimMcp(lease, session);
     }
 
+    // 【補足】ワーカーから MCP サーバーの定義一覧を取得する。渡されたバインディングが DB の最新と完全に一致し
+    // （同じ世代・要求・シード・リース、READY、ドレイン要求なし）、ローカルプロセス（または拡張対応の SSH）で
+    // Workspace 実行用であるときだけ許可する。
     @Override
     public CompletionStage<List<Map<String, Object>>> mcpDefinitions(RuntimeBindingRecord runtime) {
         RuntimeBindingRecord current = bindings.findById(runtime.getBindingId());
@@ -120,6 +140,9 @@ public final class WorkspaceRuntimeTransport implements RuntimeTransport {
         return delegate.mcpDefinitions(current);
     }
 
+    // 【補足】拡張パッケージの操作（インストール等）をワーカーへ送る。外部 Workspace は非対応。
+    // バインディングが最新・リース一致・READY であること（回復操作なら DRAINING も可）、
+    // 保存済みの Workspace 情報（tenant・Workspace・世代・ストレージ）と一致し、このセッション専用であることを確認する。
     @Override
     public CompletionStage<Map<String, Object>> extensionControl(RuntimeBindingRecord runtime,
             String harnessSessionId, Map<String, Object> operation) {
@@ -147,6 +170,14 @@ public final class WorkspaceRuntimeTransport implements RuntimeTransport {
         return delegate.extensionControl(current, harnessSessionId, saved, operation);
     }
 
+    // 【補足】セッションがワーカーを使い始める（取得する）ときの処理。Workspace セッションでは:
+    // - 外部 Workspace: 外部実行の許可を確認 → 外部ワーカーを検証 → ストレージの使用権を取得 →
+    //   ワーカーにコンテキストをインストール → Workspace を有効化 → 再度検証 → 使用権が残っていることを確認。
+    // - ローカル/SSH: 作業ディレクトリが存在する（SSH ならインストール可能）ことを先に確認 → 使用権を取得 →
+    //   コンテキストのインストールと有効化 → 使用権の再確認。
+    // 使用権を取った後に失敗した場合は 503 runtime_session_acquire_failed（acquireUncertain）とし、使用権は解放しない
+    // （ワーカー側で何が起きたか分からないため、安全側に倒して後の回復処理に任せる）。
+    // UUID.nameUUIDFromBytes はランタイムセッション ID から決定的な UUID を作る（再試行しても同じ ID になる）。
     @Override
     public CompletionStage<Void> acquire(RuntimeLease lease, RuntimeSession session) {
         if (!managed(session)) {
@@ -219,6 +250,13 @@ public final class WorkspaceRuntimeTransport implements RuntimeTransport {
                 "Workspace acquisition failed after storage was claimed.", false, cause);
     }
 
+    // 【補足】ツール実行をワーカーへ送る。reference は実行内容（toolName、input、promptId 等）を表す Map。
+    // 1. Workspace セッションなら、送信前に一致確認・外部 Workspace で許されるツールか・使用権を確認する。
+    //    ここで失敗した場合は例外にせず「not_started（未開始）」の結果を返す（まだ何も実行していないことが確実なので、
+    //    呼び出し側は安全にエラーとして扱える）。
+    // 2. v3 プロトコル（runtimeProtocol=3）は run_shell_command 専用で、出力の完全なキャプチャを要求する
+    //    capture 情報を付けて executeV3 で送る。応答が settled（確定）でなければ使用不可とする。
+    // 3. それ以外は従来の execute にそのまま委譲。
     @Override
     public CompletionStage<Map<String, Object>> execute(RuntimeLease lease, RuntimeSession session,
             Map<String, Object> reference) {
@@ -285,6 +323,7 @@ public final class WorkspaceRuntimeTransport implements RuntimeTransport {
         return delegate.installPublication(lease, session, grant);
     }
 
+    // 【補足】v3 プロトコルでの直接実行。使用権の確認に失敗したら、settled + not_started の結果を返す（例外にしない）。
     @Override
     public CompletionStage<Map<String, Object>> executeV3(RuntimeLease lease,
             RuntimeSession session, Map<String, Object> reference,
@@ -303,6 +342,9 @@ public final class WorkspaceRuntimeTransport implements RuntimeTransport {
         return delegate.executeV3(lease, session, reference, payload, capture);
     }
 
+    // 【補足】以下の statusV3 / cancelV3 / acknowledge* / *V4 は、既に開始した実行の状態取得・取消・受領確認。
+    // 開始後の操作なので、使用権までは要求せず「元のワーカー割り当てと一致するか」（requireOriginalRuntime）だけを確認する
+    // （ストレージの使用権が既に返却されていても、実行結果の回収はできる必要があるため）。
     @Override
     public CompletionStage<Map<String, Object>> statusV3(RuntimeLease lease,
             RuntimeSession session, Map<String, Object> reference,
@@ -331,6 +373,7 @@ public final class WorkspaceRuntimeTransport implements RuntimeTransport {
         return delegate.acknowledgeV2(lease, session, reference);
     }
 
+    // 【補足】v4 プロトコルでの実行。使用権を確認し、capture 未指定で v3 形式の参照なら executeV3 と同じ capture 情報を補う。
     @Override
     public CompletionStage<Map<String, Object>> executeV4(
             RuntimeLease lease,
@@ -396,6 +439,10 @@ public final class WorkspaceRuntimeTransport implements RuntimeTransport {
         return delegate.acknowledgeV3(lease, session, reference, receipt);
     }
 
+    // 【補足】確認ヘルパー:
+    // - requireOwnedWorkspace: 一致確認 + 使用権の確認（新しい実行を始める前）
+    // - requireOwnedContext: 一致確認のみ。外部 Workspace は Shell 用の要求でなければ拒否
+    // - requireOriginalRuntime: 保存済み情報との一致確認のみ（authorize=false。開始済みの実行の後続操作用）
     private void requireOwnedWorkspace(RuntimeLease lease, RuntimeSession session) {
         assertHeld(requireOwnedContext(lease, session));
     }
@@ -419,6 +466,8 @@ public final class WorkspaceRuntimeTransport implements RuntimeTransport {
         context(lease, session, false);
     }
 
+    // 【補足】installPublisher / detachPublisher: ワーカーが実行出力を書き出す先（publisher）の登録・解除。
+    // writerGeneration は書き込み側の世代で、古い書き込み手を区別する。ローカル/SSH ワーカーのみ対応。
     @Override
     public CompletionStage<Map<String, Object>> installPublisher(RuntimeLease lease, RuntimeSession session,
             Map<String, Object> publisher, Long writerGeneration) {
@@ -448,6 +497,8 @@ public final class WorkspaceRuntimeTransport implements RuntimeTransport {
                 lease, executionCallId, afterSeq, ackThrough, waitMs, maxEntries);
     }
 
+    // 【補足】acknowledge / status / cancel（v3）は、ワーカーの応答を projectStatus で state と result だけに絞って返す
+    // （ワーカー固有の余分な項目を呼び出し側に漏らさないため）。
     @Override
     public CompletionStage<Map<String, Object>> acknowledge(RuntimeLease lease, RuntimeSession session,
             Map<String, Object> reference, Map<String, Object> receipt) {
@@ -499,10 +550,12 @@ public final class WorkspaceRuntimeTransport implements RuntimeTransport {
         return delegate.cancel(lease, session, reference);
     }
 
+    // 【補足】reference の runtimeProtocol が整数 3 か（Integer.valueOf(3).equals で null 安全に比較）。
     private static boolean v3(Map<String, Object> reference) {
         return Integer.valueOf(3).equals(reference.get("runtimeProtocol"));
     }
 
+    // 【補足】出力キャプチャはローカルプロセスか SSH のワーカーでのみ対応。それ以外（外部 Workspace 等）は拒否。
     private static Context requireLocalCapture(Context context) {
         if (!Set.of(RuntimeProviderKinds.LOCAL_PROCESS, RuntimeProviderKinds.SSH_PROCESS)
                 .contains(context.runtime().getRequest().getProvisionerKind())) {
@@ -511,6 +564,8 @@ public final class WorkspaceRuntimeTransport implements RuntimeTransport {
         return context;
     }
 
+    // 【補足】ワーカーへ送る参照情報を、必要な項目だけに絞った不変 Map に作り直す。
+    // inputDigest は送信時のキー名 argsDigest に名前を変える（ワーカー側プロトコルの名前に合わせる）。
     private static Map<String, Object> wireReference(Map<String, Object> reference) {
         Map<String, Object> wire = new LinkedHashMap<>();
         for (String field : List.of("sessionId", "promptId", "callId", "toolName", "input")) {
@@ -531,6 +586,14 @@ public final class WorkspaceRuntimeTransport implements RuntimeTransport {
         return Map.copyOf(status);
     }
 
+    // 【補足】ツール実行以外の制御操作（ファイル履歴・MCP・フック・Shell・モニター・ターミナル等）をワーカーへ送る。
+    // operation の "kind" / "action" で種類を表す。分岐の概要:
+    // 1. 拡張操作はここでは受け付けない（extensionControl 経由が必須）→ 400
+    // 2. 外部 Workspace: 許可された操作だけ（requireExternalControl）。snapshot は使用権の存在、他は外部実行の許可と使用権を確認。
+    // 3. SSH ワーカーは、拡張系・history・raw-file-history・workspace-context 以外の制御に非対応 → 501
+    // 4. MCP / フック / 拡張コマンド / Shell / モニター / ターミナル: 各プロトコルでセッションとの対応を検証し、
+    //    回復操作（recovery）なら DRAINING 中でも可、ただし使用権が無ければ 409 workspace_busy（再試行可）。
+    // 5. その他の Workspace 操作（history 以外）: 使用権を確認。ファイル履歴の巻き戻し（rewind）は開始・終了を記録する。
     @Override
     public CompletionStage<Object> control(RuntimeLease lease, RuntimeSession session,
             Map<String, Object> operation) {
@@ -618,6 +681,9 @@ public final class WorkspaceRuntimeTransport implements RuntimeTransport {
         return delegate.control(lease, session, operation);
     }
 
+    // 【補足】セッションがワーカーの使用を終える（解放する）処理。
+    // 既に RELEASING で使用権も切り離し債務（detachOwed）も無い場合は、ワーカーへの通信を省略して成功とする。
+    // それ以外は ワーカーで解放 → Workspace を無効化 → ストレージの使用権を返却 → detachOwed から削除 の順に行う。
     @Override
     public CompletionStage<Boolean> release(RuntimeLease lease, RuntimeSession session) {
         if (!managed(session)) {
@@ -649,6 +715,9 @@ public final class WorkspaceRuntimeTransport implements RuntimeTransport {
                 });
     }
 
+    // 【補足】既に退役（停止済み）のワーカーに紐付く使用権を、ワーカーと通信せずに後始末する。
+    // ワーカーが本当に止まったことの証拠（DRAINING 状態、または有効な停止受領記録 drainReceipt）がある場合だけ
+    // 使用権を解放する。証拠が無いのに解放すると、まだ動いているワーカーとストレージを二重に使ってしまうため。
     @Override
     public CompletionStage<Boolean> releaseRetired(RuntimeLease lease, RuntimeSession session) {
         if (!managed(session)) {
@@ -731,6 +800,8 @@ public final class WorkspaceRuntimeTransport implements RuntimeTransport {
         return CompletableFuture.completedFuture(true);
     }
 
+    // 【補足】releaseMount で返したマウント（使用権）を取り戻す。外部 Workspace は検証してから取得し直し、
+    // それ以外は保持していなければ取得する。
     @Override
     public CompletionStage<Void> reclaimMount(RuntimeLease lease, RuntimeSession session) {
         if (!managed(session)) {
@@ -751,6 +822,8 @@ public final class WorkspaceRuntimeTransport implements RuntimeTransport {
         return CompletableFuture.completedFuture(null);
     }
 
+    // 【補足】assertHeld（無ければ例外）/ isHeld（真偽値）/ releaseMember（返却）: 使用権の操作を、
+    // 外部 Workspace かどうかで ownership の適切なメソッドに振り分ける小さなヘルパー。
     private void assertHeld(Context context) {
         if (external(context)) {
             ownership.assertHeld(context.binding(), context.session(), context.runtime(), bindings);
@@ -776,6 +849,8 @@ public final class WorkspaceRuntimeTransport implements RuntimeTransport {
         return WorkspaceExecutionProfile.isExternalWorkspaceRequest(context.runtime().getRequest());
     }
 
+    // 【補足】外部 Workspace（Shell 用でないもの）では、旧プロトコルの基本ファイル操作
+    // （read_file / write_file / edit / glob）だけを許可する。
     private static void requireExternalFile(Context context, Map<String, Object> reference) {
         if (external(context)
                 && !WorkspaceExecutionProfile.isExternalShellRequest(context.runtime().getRequest())
@@ -785,6 +860,9 @@ public final class WorkspaceRuntimeTransport implements RuntimeTransport {
         }
     }
 
+    // 【補足】外部 Workspace で許す制御操作を、workspace-context と raw-file-history の bind / prepare / snapshot に限定し、
+    // 内容も検証する: prepare の promptId に NUL 文字が無いこと、paths が正規化済みの相対パス（"." 不可）であること、
+    // bind の state が決められた 3 つのキーだけを持つこと。不正な入力で外部ワーカーのファイルに触れるのを防ぐ。
     private static void requireExternalControl(Map<String, Object> operation, RuntimeSession session) {
         if (!("workspace-context".equals(operation.get("kind"))
                 || "raw-file-history".equals(operation.get("kind"))
@@ -817,6 +895,8 @@ public final class WorkspaceRuntimeTransport implements RuntimeTransport {
         }
     }
 
+    // 【補足】detachOwed のキー。バインディング ID・世代・ランタイムセッション ID を NUL 文字（'\0'）で連結する
+    // （ID に含まれない文字を区切りにして、連結結果の衝突を防ぐ）。
     private static String detachKey(Context context) {
         return context.runtime().getBindingId() + '\0' + context.session().getRuntimeGeneration()
                 + '\0' + context.session().getRuntimeSessionId();
@@ -826,6 +906,13 @@ public final class WorkspaceRuntimeTransport implements RuntimeTransport {
         return context(lease, session, authorize, false);
     }
 
+    // 【補足】このクラスの安全確認の中心。セッションに対応する Workspace の情報・ランタイムセッション記録・
+    // ワーカー割り当て記録を集め、すべてが互いに一致していることを確認して Context として返す。
+    // - authorize=true: セッションを今の権限で解決し直す（新しい操作の前）。hook=true ならフック用の解決。
+    //   false: 保存済みの情報だけを使う（終了・回収など、権限が既に無くても行う必要がある操作）。
+    // - 確認項目: 記録が存在しリースがある、同じ Harness セッション・ターン種別・世代・スコープ、
+    //   セッション専用（または共有可能なワーカー）、同じストレージ・tenant・Workspace・Workspace 世代、同じリース。
+    // どれか 1 つでも違えば workspace_unavailable。
     private Context context(RuntimeLease lease, RuntimeSession session, boolean authorize, boolean hook) {
         ContextBinding binding;
         if (authorize) {
@@ -866,6 +953,7 @@ public final class WorkspaceRuntimeTransport implements RuntimeTransport {
         return new Context(binding, record, runtime);
     }
 
+    // 【補足】このセッションが Workspace 実行（管理されたストレージ上での実行）用か。
     private static boolean managed(RuntimeSession session) {
         return WorkspaceExecutionProfile.admitsCapabilityDigest(session.getScope().getCapabilityDigest());
     }
@@ -877,6 +965,8 @@ public final class WorkspaceRuntimeTransport implements RuntimeTransport {
                 && left.getLeaseId().equals(right.getLeaseId()) && left.getEpoch() == right.getEpoch();
     }
 
+    // 【補足】確認済みの 3 点セット: binding = Workspace とストレージの対応、session = ランタイムセッションの記録、
+    // runtime = ワーカー割り当て（バインディング）の記録。
     private record Context(ContextBinding binding, RuntimeSessionRecord session, RuntimeBindingRecord runtime) {
     }
 }

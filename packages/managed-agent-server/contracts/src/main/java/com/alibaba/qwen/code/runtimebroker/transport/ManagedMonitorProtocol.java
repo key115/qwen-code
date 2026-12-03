@@ -13,6 +13,16 @@ import java.util.Set;
  * envelope itself lives in {@link ManagedHoldControlProtocol},
  * parameterized with the Monitor family's kinds and response error code
  * (#13930 R1-21).
+ *
+ * 日本語
+ * Monitor の監視（watch）に対する保守用制御の、Session 所有権の確認と限定された通信エンベロープ。
+ * 対象は監督下にある 1 つの監視に対する状態確認（status）と停止（stop）で、新しいモデルのターンに関するものではない。
+ * {@link ManagedShellProtocol} と対になる形で、両 kind とも復旧系であり、応答の形も同じ限定ビュー。
+ * エンベロープ本体は {@link ManagedHoldControlProtocol} にあり、Monitor ファミリーの kind と応答エラーコードを
+ * 引数として与えている（#13930 R1-21）。
+ *
+ * 【補足】このクラスの public static メソッドはすべて PROTOCOL インスタンスへの委譲のみ。
+ * 呼び出し元: runtime-broker の RuntimeBrokerService。
  */
 public final class ManagedMonitorProtocol {
     public static final String PATH = "/internal/managed-runtime/v3/monitors";

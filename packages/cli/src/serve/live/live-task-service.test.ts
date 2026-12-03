@@ -22,6 +22,29 @@ import { ConversationRuntimeOwnershipError } from '../conversations/conversation
 import { DaemonDrainingError } from '../server/session-archive.js';
 import { normalizeSessionIdForLookup } from '../../config/session-id.js';
 
+// 【補足】このファイルの役割: Live Voice（音声会話）エージェントが使うタスクツール
+// （list_threads / read_thread / wait_threads / send_message_to_thread / create_thread）を実装する
+// LiveTaskService（./live-task-service.ts）のテスト。本番では server.ts で生成され、
+// acp-bridge 経由で LiveTaskService.handle() にツール呼び出しが届く。
+// 「スレッド（thread）」＝ 音声エージェントが作業を委任する通常の Qwen Code セッション（タスク）。
+// 検証の観点:
+// - 結果の形（Codex 互換のワイヤー形式: schemaVersion、秒単位の Unix 時刻、turns/items 等）
+// - 一覧・閲覧・待機は既存タスクを起動・作成しない（副作用なし）
+// - wait_threads の起床（wake）条件・カーソルによる差分抑制・割り込み
+// - 大文字小文字だけ異なるセッション ID（mixed-case）を正規化した ID（canonical）で扱うこと
+// - projectless（プロジェクトに属さない）タスクは StandaloneSessionService 経由で扱うこと
+// - Live 自身のセッション（sourceId が Live 接頭辞）をタスクとして露出しないこと
+// 【補足】テストの時刻: 1_785_369_600 は 2026-07-30T00:00:00Z の Unix 秒。以降 +1 秒ずつ。
+
+// 【補足】vi.hoisted() で作る共有状態。vi.mock() のファクトリはファイル先頭へ巻き上げ（hoist）られて
+// import より先に実行されるため、そこから参照する変数も hoisted で先に作っておく必要がある。
+// - persistedSessions: ディスク上に保存されたトランスクリプト（セッション ID → 内容）の代役
+// - persistedSessionOwners: そのセッションを保存しているワークスペース（cwd）
+// - persistedSessionLoadDelays: loadSession を遅らせる時間（ms）。読み込み完了順を入れ替えるテスト用
+// - parentSessions / sessionSources: セッション作成時のメタデータ（親セッション、作成元の種類と ID）
+// - removeSessionMock / removeSessionRuntimeBaseDirs: トランスクリプト削除の呼び出しと、その時点のランタイム基準ディレクトリ
+// - listWorkspaceSessionsForResponse: セッション一覧 API のモック（list_threads の入力になる）
+
 const persistedSessions = vi.hoisted(() => new Map<string, unknown>());
 const persistedSessionOwners = vi.hoisted(() => new Map<string, string>());
 const persistedSessionLoadDelays = vi.hoisted(() => new Map<string, number>());
@@ -39,6 +62,9 @@ const removeSessionMock = vi.hoisted(() =>
 const removeSessionRuntimeBaseDirs = vi.hoisted(() => new Array<string>());
 const listWorkspaceSessionsForResponse = vi.hoisted(() => vi.fn());
 
+// 【補足】core の SessionService（保存済みセッションの読み書き）だけを、上の Map を読むフェイククラスに差し替える。
+// importOriginal で本物のモジュールを取り込み、他のエクスポート（Storage など）はそのまま使う。
+// sessionExists は「保存されていて、かつ所有ワークスペースが自分の cwd と一致する」場合のみ true。
 vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('@qwen-code/qwen-code-core')>();
@@ -102,10 +128,13 @@ vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
   };
 });
 
+// 【補足】セッション一覧の取得をモック化し、テストごとに返す一覧を指定できるようにする。
 vi.mock('../server/session-list.js', () => ({
   listWorkspaceSessionsForResponse,
 }));
 
+// 【補足】ツール名の判定が acp-bridge 側の定義（LIVE_TASK_TOOL_NAMES）と一致していること。
+// 両パッケージで名前がずれると、Live のツール呼び出しがこのサービスに届かなくなる。
 describe('isLiveTaskToolName', () => {
   it('uses the ACP bridge tool-name contract', () => {
     for (const name of LIVE_TASK_TOOL_NAMES) {
@@ -115,6 +144,8 @@ describe('isLiveTaskToolName', () => {
   });
 });
 
+// 【補足】保存済みトランスクリプトの 1 メッセージ（ChatRecord 相当）を作るヘルパー。
+// assistant はモデル発言として role: 'model'、それ以外は role: 'user' になる（Gemini 形式の Content）。
 function message(
   type: 'user' | 'assistant' | 'tool_result',
   text: string,
@@ -136,6 +167,7 @@ function message(
   };
 }
 
+// 【補足】ユーザー発言 1 件＋アシスタント応答 1 件だけの、最小の保存済みセッション。
 function persisted(id: string) {
   return {
     conversation: {
@@ -155,6 +187,8 @@ function persisted(id: string) {
   };
 }
 
+// 【補足】アシスタント応答に思考（thought: true の内部推論）と最終回答が混在するセッション。
+// 思考部分がツール結果に漏れないことの確認に使う。
 function persistedWithThought(id: string) {
   const session = persisted(id);
   const parts: Array<{ text: string; thought?: boolean }> = [
@@ -171,6 +205,8 @@ function persistedWithThought(id: string) {
   return session;
 }
 
+// 【補足】ツール呼び出しを含むセッション: ユーザー → モデルの functionCall（run_shell_command: pwd）
+// → ツール結果の functionResponse（/project）→ モデルの最終応答 'done'。
 function persistedWithTool(id: string) {
   return {
     conversation: {
@@ -224,6 +260,18 @@ function persistedWithTool(id: string) {
   };
 }
 
+// 【補足】LiveTaskService と、その依存一式のフェイクを組み立てるハーネス。
+// - summaries / resident: ブリッジ上に「常駐（メモリに読み込まれて稼働中）」しているセッションとその概要。
+//   resident に無い ID で getSessionSummary を呼ぶと SessionNotFoundError を投げる（本物と同じ契約）。
+// - sendPrompt: プロンプト受理通知（onPromptAdmitted）を即座に呼び、本体は永遠に終わらない Promise を返す。
+//   LiveTaskService は「受理されたら戻る」設計なので、完了を待たずに結果を返せることを確かめられる。
+// - subscribeEvents: 何もイベントを流さず、AbortSignal で中断されるまで待つ（wait_threads のタイムアウト用）。
+// - runtime: Live 会話用ランタイム（/conversations、provenance: 'live-conversation'）
+// - projectRuntime: 通常のプロジェクト用ランタイム（/project）。registry.list() はこちらだけを返す
+// - registry.resolveLiveSessionOwner: 常駐中ならランタイムを返し、そうでなければ not_found
+// - standaloneSessionService: projectless タスクの取得・作成・再開・プロンプト送信のフェイク。
+//   ID の大文字小文字を正規化し、Live 由来（sourceId あり）や他種類のセッションは not found として隠す。
+// 最後に、呼び出し元である Live 自身のセッション 'live-root' を常駐状態で登録する。
 function makeHarness() {
   const summaries = new Map<string, BridgeSessionSummary>();
   const resident = new Set<string>();
@@ -455,6 +503,7 @@ function makeHarness() {
   };
 }
 
+// 【補足】hoisted の共有状態はテスト間で共有されるので、毎回クリアしてテスト同士の干渉を防ぐ。
 beforeEach(() => {
   persistedSessions.clear();
   persistedSessionOwners.clear();
@@ -470,6 +519,8 @@ beforeEach(() => {
 });
 
 describe('LiveTaskService', () => {
+  // 【補足】所有ランタイムが一時的に使えない（unavailable）場合、汎用の「見つからない」に潰さず、
+  // 再試行可能（retryable: true）な構造化エラー conversation_runtime_unavailable をそのまま返すこと。
   it('preserves the structured unavailable error for an inactive internal owner', async () => {
     const harness = makeHarness();
     vi.spyOn(harness.registry, 'resolveLiveSessionOwner').mockReturnValue({
@@ -488,6 +539,8 @@ describe('LiveTaskService', () => {
     });
   });
 
+  // 【補足】Conversations（Live 会話用）ランタイムが使えない／停止処理中（draining）でも、
+  // プロジェクト側の健全なタスクは読めること（片方の障害で全体が使えなくならない）。
   it.each([
     [
       'an unavailable Conversations runtime',
@@ -528,6 +581,11 @@ describe('LiveTaskService', () => {
     ).resolves.toMatchObject({ thread: { id: sessionId } });
   });
 
+  // 【補足】list_threads の基本形。1 回目の一覧呼び出しは Conversations ランタイム（standalone-top-level）、
+  // 2 回目はプロジェクトランタイム（organized ビュー、worktree 含む）に対して行われ、結果が
+  // ピン留め（pinnedThreads）と通常（threads）に分かれて Codex 形式で返ること。
+  // untrustedDataNotice はタイトル等をモデルが「指示」として解釈しないよう注意喚起する文言（プロンプトインジェクション対策）。
+  // status: 常駐していないものは notLoaded、常駐中で実行中でないものは idle。新しいタスクは作らない。
   it('lists existing tasks in the current Codex wire shape without creating one', async () => {
     const harness = makeHarness();
     listWorkspaceSessionsForResponse
@@ -606,6 +664,8 @@ describe('LiveTaskService', () => {
     expect(harness.bridge.spawnOrAttach).not.toHaveBeenCalled();
   });
 
+  // 【補足】信頼されていない（untrusted）プロジェクトの一覧取得では、補助ファイル（sidecar）を書き込まない
+  // オプションを渡すこと。未信頼フォルダーへの書き込みを避けるためのセキュリティ上の配慮。
   it('passes allowSidecarWrite: false when listing an untrusted project runtime (R2-3)', async () => {
     const harness = makeHarness();
     (harness.projectRuntime as { trusted: boolean }).trusted = false;
@@ -632,6 +692,8 @@ describe('LiveTaskService', () => {
     );
   });
 
+  // 【補足】limit は通常タスクにのみ適用され、ピン留めは全件返ること。通常タスクは 2 ランタイムを
+  // 合わせて更新日時の新しい順に並べ、上位 limit 件（ここでは ordinary-new のみ）を返す。
   it('returns every pinned task while applying limit only to ordinary tasks', async () => {
     const harness = makeHarness();
     listWorkspaceSessionsForResponse
@@ -697,6 +759,8 @@ describe('LiveTaskService', () => {
     ]);
   });
 
+  // 【補足】read_thread はトランスクリプトを読むだけで、セッションの再開（resume）や新規作成をしないこと。
+  // turns はユーザー発言 1 件を 1 ターンとし、開始〜完了時刻と所要時間（durationMs）を持つ。
   it('reads an existing task without opening or replacing it', async () => {
     const harness = makeHarness();
     const summary: BridgeSessionSummary = {
@@ -750,6 +814,13 @@ describe('LiveTaskService', () => {
     // after the terminal that advanced the watermark, so preferring the live
     // value here would report the same task as less recent than the list does
     // and freeze the wait cursor across the transcript flush.
+    //
+    // 日本語
+    // `read_thread` と `wait_threads` はブリッジの生の概要（summary）を読むが、`list_threads` は
+    // 保存済み情報とマージした概要を読む。記録処理（recorder）は、ウォーターマーク（最終更新時刻の目印）を
+    // 進めた終了イベントの「後」にトランスクリプトを書き込む。そのためここで稼働中の値を優先すると、
+    // 同じタスクが一覧より古く報告されてしまい、トランスクリプト書き込みの前後で wait のカーソルが進まなくなる。
+    // 【補足】だから両者のうち新しい方（later）を採用する。
     const harness = makeHarness();
     const summary: BridgeSessionSummary = {
       sessionId: 'task-1',
@@ -770,6 +841,8 @@ describe('LiveTaskService', () => {
       arguments: { threadId: 'task-1', turnLimit: 1 },
     });
     // The transcript's 00:00:03 write wins over the 00:00:01 watermark.
+    // トランスクリプトの 00:00:03 の書き込みが、00:00:01 のウォーターマークより優先される。
+    // 【補足】wait_threads のカーソルは base64url でエンコードした JSON で、中身にもこの時刻が入る。
     expect((read['thread'] as { updatedAt: number }).updatedAt).toBe(
       1_785_369_603,
     );
@@ -788,6 +861,8 @@ describe('LiveTaskService', () => {
     ).toMatchObject({ updatedAt: '2026-07-30T00:00:03.000Z' });
   });
 
+  // 【補足】モデルの思考（thought）は結果に含めず、最終回答テキストだけを返すこと。
+  // 音声エージェントが内部推論を読み上げたり、指示として扱ったりしないようにするため。
   it('returns only final assistant text from read and wait results', async () => {
     const harness = makeHarness();
     const summary: BridgeSessionSummary = {
@@ -835,6 +910,9 @@ describe('LiveTaskService', () => {
     });
   });
 
+  // 【補足】ターンがエラーで終わった場合 status: 'failed' と error を返し、シェルツール呼び出しは
+  // Codex 形式の commandExecution アイテム（コマンドと出力を含む）に変換されること。
+  // includeOutputs: true のときだけツール出力（aggregatedOutput）が含まれる。
   it('returns the failed turn error and Codex tool item shape', async () => {
     const harness = makeHarness();
     const summary: BridgeSessionSummary = {
@@ -883,6 +961,9 @@ describe('LiveTaskService', () => {
     ]);
   });
 
+  // 【補足】ユーザーのプロンプトが実行中のとき、バックグラウンドターン（サブエージェント等）の完了イベントでは
+  // wait_threads を起こさない（まだ本体の作業が終わっていないため）。結果はタイムアウトで wake: null。
+  // subscribeEvents を差し替え、最初に背景ターン完了イベントを 1 件流してから元の（待ち続ける）実装に委ねる。
   it('does not wake on a background terminal while the user prompt is active', async () => {
     const harness = makeHarness();
     harness.summaries.set('task-1', {
@@ -920,6 +1001,8 @@ describe('LiveTaskService', () => {
     expect(result['wake']).toBeNull();
   });
 
+  // 【補足】残っていた作業がバックグラウンドターンだけで、それが完了した場合は起床（turnCompleted）すること。
+  // イベントを流す直前に概要を「実行中のプロンプトなし」に更新して、その状況を再現している。
   it('wakes when the background turn was the only remaining active work', async () => {
     const harness = makeHarness();
     const backgroundTurn = {
@@ -969,6 +1052,7 @@ describe('LiveTaskService', () => {
     });
   });
 
+  // 【補足】ストリーム途中でセッションがブリッジから消えても、背景ターン完了で起床すること。
   it('wakes on a background terminal when the session left the bridge mid-stream', async () => {
     const harness = makeHarness();
     const backgroundTurn = {
@@ -992,6 +1076,9 @@ describe('LiveTaskService', () => {
       async function* (sessionId, options) {
         // The session leaves the bridge after the wait has subscribed; the
         // wake-suppression summary lookup then throws SessionNotFoundError.
+        // wait が購読を始めた後にセッションがブリッジから消える。すると起床抑止の判定のための
+        // 概要取得が SessionNotFoundError を投げる。
+        // 【補足】その例外で待機全体が失敗せず、完了として起床することを確認している。
         harness.resident.delete('task-1');
         yield {
           v: 1,
@@ -1015,6 +1102,8 @@ describe('LiveTaskService', () => {
     });
   });
 
+  // 【補足】timeoutMs: 0 では待たずに現状を返す。実行中でないタスクは即座に inactiveStatus で起床し、
+  // 存在しない ID は全体を失敗させずに errors へ個別に入る。タスクの新規作成もしない。
   it('returns inactive snapshots and per-target errors without creating tasks', async () => {
     const harness = makeHarness();
     const summary: BridgeSessionSummary = {
@@ -1052,6 +1141,8 @@ describe('LiveTaskService', () => {
     expect(harness.bridge.spawnOrAttach).not.toHaveBeenCalled();
   });
 
+  // 【補足】task-1 の読み込みだけ 20ms 遅らせても、polls は指定した targets の順に並ぶこと
+  // （読み込みを並行して行っても、完了順ではなく指定順で結果を組み立てることの確認）。
   it('preserves target order even when task reads resolve out of order', async () => {
     const harness = makeHarness();
     for (const id of ['task-1', 'task-2']) {
@@ -1086,6 +1177,9 @@ describe('LiveTaskService', () => {
     ).toEqual(['task-1', 'task-2']);
   });
 
+  // 【補足】保存名が大文字の UUID でも、ブリッジ（稼働中）側の照会・イベント購読はすべて正規化した
+  // 小文字の ID で行い、呼び出し元に返す ID は呼び出し元が指定した表記のままであること。
+  // ID の表記揺れで別セッション扱いになり、イベントを取りこぼすのを防ぐ。
   it('polls a mixed-case task through its canonical bridge entry', async () => {
     const harness = makeHarness();
     const sessionId = '550e8400-e29b-41d4-a716-446655440000';
@@ -1148,6 +1242,8 @@ describe('LiveTaskService', () => {
     );
   });
 
+  // 【補足】ユーザーのターンが 1 件も無いタスクでは latestTurn の ID にスレッド ID を使うが、
+  // その場合も呼び出し元が見ている表記（大文字）を使うこと。
   it('keeps the caller-visible id when a mixed-case task has no user turn', async () => {
     const harness = makeHarness();
     const sessionId = '550e8400-e29b-41d4-a716-446655440000';
@@ -1190,6 +1286,11 @@ describe('LiveTaskService', () => {
     });
   });
 
+  // 【補足】wait_threads のカーソルによる差分抑制。
+  // 1. 1 回目: changed: true で最新のアシスタント発言とツールマーカーの本文を返す
+  // 2. 返ったカーソルを afterCursor に渡すと、変化なし（changed: false）で本文は null（ID だけ返す）
+  //    → 同じ内容を音声エージェントに何度も読ませない
+  // 3. 壊れたカーソル（'bogus'）なら cursorReset: true として本文を返し直す
   it('suppresses previously delivered text and markers for an unchanged cursor', async () => {
     const harness = makeHarness();
     const summary: BridgeSessionSummary = {
@@ -1272,6 +1373,10 @@ describe('LiveTaskService', () => {
     );
   });
 
+  // 【補足】長い待機中にユーザーが新しく話しかけたら、interruptWait() で待機を打ち切れること
+  // （本番では live-session-coordinator.ts の handleSteering から呼ばれる）。
+  // 結果は Codex 形式のまま（timedOut: false, wake: null）で、独自フィールド interrupted は追加しない。
+  // vi.waitFor で「イベント購読の準備（getSessionEventEpoch 呼び出し）まで進んだ」ことを待ってから割り込む。
   it('ends wait on new user input without adding a non-Codex result field', async () => {
     const harness = makeHarness();
     const summary: BridgeSessionSummary = {
@@ -1302,6 +1407,8 @@ describe('LiveTaskService', () => {
     expect(result).not.toHaveProperty('interrupted');
   });
 
+  // 【補足】projectless タスクへの追加指示は StandaloneSessionService.resumeForInternalTask 経由で再開し、
+  // ブリッジの resumeSession や cwd 移動を直接使わないこと（作業ディレクトリは既に専用の場所にある）。
   it('resumes an existing projectless task in its direct conversation directory', async () => {
     const harness = makeHarness();
     const summary: BridgeSessionSummary = {
@@ -1332,6 +1439,8 @@ describe('LiveTaskService', () => {
     expect(harness.sendPrompt).toHaveBeenCalledOnce();
   });
 
+  // 【補足】メモリに読み込まれていない（cold）子 standalone タスク（親セッションを持つ）も、
+  // 保存済みメタデータから見つけて再開しプロンプトを送れること。
   it('locates and resumes a cold child standalone task', async () => {
     const harness = makeHarness();
     const childSessionId = '22222222-2222-4222-8222-222222222222';
@@ -1361,6 +1470,8 @@ describe('LiveTaskService', () => {
     expect(harness.sendPrompt).toHaveBeenCalledOnce();
   });
 
+  // 【補足】保存名が大文字・稼働中が小文字のタスクに追加指示する場合、既存の稼働中エントリ（小文字）を
+  // 再利用してプロンプトを送ること。大文字 ID で二重に resume して別セッションを作らない。
   it('reuses the canonical bridge entry for a mixed-case persisted task', async () => {
     const harness = makeHarness();
     const sessionId = '550e8400-e29b-41d4-a716-446655440000';
@@ -1406,6 +1517,8 @@ describe('LiveTaskService', () => {
     expect(harness.resident).not.toContain(persistedSessionId);
   });
 
+  // 【補足】保存先（/conversations）と稼働中の所有ランタイム（/project）が食い違う場合は、
+  // どちらのタスクか曖昧なのでエラーにし、プロンプトを送らないこと（誤ったタスクへの指示を防ぐ）。
   it('rejects a mixed-case task whose storage and live owners differ', async () => {
     const harness = makeHarness();
     const sessionId = '550e8400-e29b-41d4-a716-446655440000';
@@ -1439,6 +1552,8 @@ describe('LiveTaskService', () => {
     expect(harness.sendPrompt).not.toHaveBeenCalled();
   });
 
+  // 【補足】保存済みメタデータの作成元が Live（sourceId が Live 接頭辞）のものはタスクとして扱わないこと。
+  // Live の会話セッション自体に音声エージェントが指示を送るような自己参照を防ぐ。
   it('does not adopt a mixed-case task whose persisted source is Live', async () => {
     const harness = makeHarness();
     const sessionId = '550e8400-e29b-41d4-a716-446655440000';
@@ -1474,6 +1589,8 @@ describe('LiveTaskService', () => {
     expect(harness.sendPrompt).not.toHaveBeenCalled();
   });
 
+  // 【補足】大文字で保存された standalone タスクの再開: 再開とブリッジへの送信は正規化 ID で 1 本化し、
+  // dispatchPrompt（サービスの受付処理）には呼び出し元の表記を渡すこと。
   it('uses one canonical bridge id while resuming a mixed-case standalone task', async () => {
     const harness = makeHarness();
     const sessionId = '550e8400-e29b-41d4-a716-446655440000';
@@ -1522,6 +1639,8 @@ describe('LiveTaskService', () => {
     expect(harness.resident).not.toContain(persistedSessionId);
   });
 
+  // 【補足】以前の Live 会話セッション（cold、作成元 Live）は projectless タスクとして見せず、
+  // SessionNotFoundError にすること。
   it('does not expose a cold Live source as a projectless task', async () => {
     const harness = makeHarness();
     const sourceId = `${LIVE_SESSION_SOURCE_PREFIX}call-2`;
@@ -1553,6 +1672,8 @@ describe('LiveTaskService', () => {
     expect(harness.sendPrompt).not.toHaveBeenCalled();
   });
 
+  // 【補足】standalone タスクへの追加指示は StandaloneSessionService の dispatchPrompt（受付・排他制御）
+  // を経由して送られ、ブリッジを直接操作しないこと。
   it('routes an explicit standalone follow-up through service admission', async () => {
     const harness = makeHarness();
     const summary: BridgeSessionSummary = {
@@ -1587,6 +1708,7 @@ describe('LiveTaskService', () => {
     expect(harness.sendPrompt).toHaveBeenCalledOnce();
   });
 
+  // 【補足】履歴（トランスクリプト）はディスク上の実際の表記（'TASK-1'）で読み込まれ、内容が返ること。
   it('loads mixed-case standalone history by its persisted spelling', async () => {
     const harness = makeHarness();
     const storageSessionId = 'TASK-1';
@@ -1613,6 +1735,9 @@ describe('LiveTaskService', () => {
     expect(JSON.stringify(result)).toContain('first answer');
   });
 
+  // 【補足】projectless なタスク作成は createWithInitialPrompt に一任し、UUID v4 の ID を新規発行すること。
+  // 戻り値には出力先ディレクトリ（projectlessOutputDirectory）を含める。ブリッジを直接操作しない
+  // （セッション生成・cwd 移動・送信をサービス側でまとめて行うため、二重作成を避けられる）。
   it('creates exactly one projectless task and returns after prompt admission', async () => {
     const harness = makeHarness();
 
@@ -1643,6 +1768,8 @@ describe('LiveTaskService', () => {
     expect(harness.sendPrompt).not.toHaveBeenCalled();
   });
 
+  // 【補足】プロジェクトを指定した作成は、そのランタイムのブリッジで spawnOrAttach（sessionScope: 'thread'）し、
+  // プロンプトを 1 回送ること。
   it('creates a task in the selected project runtime', async () => {
     const harness = makeHarness();
 
@@ -1664,6 +1791,8 @@ describe('LiveTaskService', () => {
     expect(harness.sendPrompt).toHaveBeenCalledOnce();
   });
 
+  // 【補足】projectless 作成が失敗しても、LiveTaskService 側でロールバック（kill・削除・ディレクトリ作成など）を
+  // しないこと。後始末の責任は StandaloneSessionService にあり、二重の後始末で状態を壊すのを防ぐ。
   it('leaves projectless rollback ownership inside the standalone service', async () => {
     const harness = makeHarness();
     harness.standaloneSessionService.createWithInitialPrompt.mockRejectedValueOnce(

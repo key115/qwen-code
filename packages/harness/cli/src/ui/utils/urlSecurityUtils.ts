@@ -7,6 +7,15 @@
 
 import url from 'node:url';
 
+// 【補足】このファイルの役割: ホモグラフ攻撃（homograph attack）対策のユーティリティ。
+// 例えばキリル文字の「а」を使った「аpple.com」はラテン文字の apple.com と見分けにくいが、
+// 実体は別ドメイン（Punycode では xn--pple-43d.com のようになる）。
+// エージェントが Web 取得などのツールで URL にアクセスする前の承認ダイアログで、
+// Unicode 表記と Punycode 表記を並べて見せ、ユーザーが偽ドメインに気付けるようにする。
+// 主な利用先: ui/components/messages/ToolConfirmationMessage.tsx（getDeceptiveUrlDetails）、
+// ui/components/messages/confirmation-bodies.tsx（toUnicodeUrl）、
+// ui/components/messages/confirmationOptions.ts・acp/acpSupport.ts（safeHostname）。
+
 /**
  * Details about a deceptive URL.
  */
@@ -27,6 +36,8 @@ export interface DeceptiveUrlDetails {
  * @returns true if deceptive markers are found, false otherwise.
  */
 // hostname に非 ASCII 文字または Punycode の目印があるか調べ、見つかれば true を返す。
+// 【補足】'xn--' は Punycode で符号化された国際化ドメイン（IDN）ラベルの接頭辞。
+// 正規表現 /[^\x00-\x7F]/ は ASCII 以外の文字を 1 つでも含むかの判定。
 function containsDeceptiveMarkers(hostname: string): boolean {
   return (
     // eslint-disable-next-line no-control-regex
@@ -79,6 +90,8 @@ export function getDeceptiveUrlDetails(
   urlString: string,
 ): DeceptiveUrlDetails | null {
   try {
+    // 【補足】スキームのない文字列（例: example.com）は URL として扱わない。
+    // new URL() は相対 URL を解釈できず例外になるため、その前に早期リターンしている。
     if (!urlString.includes('://')) {
       return null;
     }

@@ -17,10 +17,17 @@ import {
   getUserConfigDisplayPath,
 } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: 設定の保存先スコープ（User = ~/.qwen/settings.json、
+// Project = ./.qwen/settings.json）を選ばせるダイアログ用の、表示ラベル・説明文・選択肢・注記の共通部品。
+// 主な利用箇所: ui/components/shared/ScopeSelector.tsx、ui/components/ThemeDialog.tsx。
+// 設定は Project が User を上書きする（Project の方が優先度が高い）。
+
 /**
  * Shared scope labels for dialog components that need to display setting scopes
  */
 // 設定スコープを表示するダイアログ間で共有するラベル。
+// 【補足】`[SettingScope.User]: ...` は計算プロパティ名（enum の値をキーにする）。`as const` を付けると
+// 値が string ではなく 'User Settings' という具体的なリテラル型・読み取り専用になる。
 export const SCOPE_LABELS = {
   [SettingScope.User]: 'User Settings',
   [SettingScope.Project]: 'Project Settings',
@@ -68,6 +75,10 @@ const SCOPE_DISPLAY_NAMES: Partial<Record<string, string>> = {
  * Generate scope message for a specific setting
  */
 // 指定した設定のスコープを示すメッセージを作る。
+// 【補足】選択中以外のスコープでも同じ設定キーが設定されている場合に、ダイアログの項目横に出す注記を返す。
+// 例: User を選択中で Project にも値がある → 現スコープにも値があれば "(Also modified in Project)"、
+// 無ければ "(Modified in Project)"。他スコープに値が無ければ空文字（注記なし）。
+// Project の値が User を上書きするため、「ここで変えても効かないかもしれない」ことに気付かせる目的。
 export function getScopeMessageForSetting(
   settingKey: string,
   selectedScope: LoadableSettingScope,

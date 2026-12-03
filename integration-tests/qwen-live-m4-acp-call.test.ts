@@ -9,6 +9,17 @@
  * drives a real `qwen --acp` child (fake OpenAI-compatible model
  * endpoint), and its completion flows back to the voice conversation.
  * The session log must record the acp backend name.
+ *
+ * 日本語
+ * qwen-live M4 — ACP バックエンドを「唯一の」バックエンドとして使う場合: 音声からの handoff が
+ * 本物の `qwen --acp` 子プロセス（モデルは偽の OpenAI 互換エンドポイント）を動かし、
+ * その完了が音声会話に戻ってくる。セッションの記録には acp バックエンド名が残らなければならない。
+ *
+ * 【補足】このファイルの役割: qwen serve（HTTP デーモン）を介さず、qwen-live が CLI を
+ * ACP モードで直接起動して作業を委譲する経路の基本動作を確認する。環境は
+ * qwen-live-harness.ts の bootAcpLiveStack（mode: 'acp'）で組み立てる。
+ * 【注意: 実装との差異】冒頭の説明は「セッションログ」に backend 名が記録されることを述べているが、
+ * 実際のテストはログファイルではなく session_list ツールの応答の backend フィールドで確認している。
  */
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -30,6 +41,7 @@ const SKIP =
     process.env['QWEN_SANDBOX'] &&
       process.env['QWEN_SANDBOX'].toLowerCase() !== 'false',
   );
+// 【補足】Windows とコンテナサンドボックスではスキップ（理由は qwen-live-m1-call.test.ts の SKIP の説明と同じ）。
 const describeE2E = SKIP ? describe.skip : describe;
 
 describeE2E('qwen-live M4 — ACP backend call loop', () => {
@@ -56,6 +68,9 @@ describeE2E('qwen-live M4 — ACP backend call loop', () => {
     await stack?.dispose();
   }, 60_000);
 
+  // 【補足】handoff → 受領通知（accepted）→ ACP 子プロセスでの作業完了 → [COMPLETE] 注入 →
+  // [SPEAK_TO_USER] による発話、の一連の流れが ACP バックエンドでも成立することを確認する。
+  // ACP 子プロセスの起動を含むため、完了待ちは 60 秒と長めに取っている。
   it('hands off to the ACP backend and speaks the completion', async () => {
     const inboxIndex = stack.fakeDash.inbox.length;
     conn.queueFunctionCall({
@@ -101,6 +116,8 @@ describeE2E('qwen-live M4 — ACP backend call loop', () => {
     await waitForLiveResponseAfter(stack, spoken, 'backend_speech');
   });
 
+  // 【補足】session_list ツールの結果で、すべてのセッションの backend が 'qwen-acp'
+  // （bootAcpLiveStack で定義したバックエンド名）になっていることを確認する。
   it('lists the acp session with its backend name', async () => {
     const fromIndex = stack.fakeDash.inbox.length;
     conn.queueFunctionCall({

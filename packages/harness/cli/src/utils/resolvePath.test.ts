@@ -10,6 +10,14 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { resolvePath } from './resolvePath.js';
 
+// 【補足】このファイルの役割: resolvePath()（./resolvePath.ts）の単体テスト。
+// resolvePath() はユーザーが入力したパスの `~` や `%USERPROFILE%`（Windows 形式）を
+// ホームディレクトリに展開し、正規化（normalize）する関数。
+// packages/harness/cli/src/config/config.ts（--include-directories の解決）や
+// ui/commands/addDirCommand.tsx（/directory add コマンド）から呼ばれる。
+// ホームディレクトリは実行環境ごとに異なるため、os.homedir() をモックして '/home/user' に固定する。
+// core の homedir() も同じモックを返すように差し替え、どちらを使っても結果が一致するようにしている。
+
 vi.mock('node:os', () => ({
   homedir: vi.fn(),
 }));
@@ -23,6 +31,8 @@ describe('resolvePath', () => {
     vi.mocked(os.homedir).mockReturnValue('/home/user');
   });
 
+  // 【補足】it.each は JUnit の @ParameterizedTest に相当し、[入力, 期待値] の組ごとにテストを実行する。
+  // 空文字、絶対パス、~、~ 単体、%userprofile%（大文字小文字どちらも）を網羅する。
   it.each([
     ['', ''],
     ['/foo/bar', path.normalize('/foo/bar')],
@@ -34,6 +44,7 @@ describe('resolvePath', () => {
     expect(resolvePath(input)).toBe(expected);
   });
 
+  // 【補足】`//` や `..` を含むパスが正規化されることを確認する。
   it('should handle path normalization', () => {
     expect(resolvePath('/foo//bar/../baz')).toBe(path.normalize('/foo/baz'));
   });

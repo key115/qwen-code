@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: settings.json などの設定値に書かれた `$API_KEY` や `${BASE_URL:-既定値}`
+// といった環境変数参照を、実際の値に展開する。API キーを設定ファイルに直書きせず環境変数から
+// 渡せるようにするための仕組み。主な呼び出し元: config/settings.ts（設定読み込み時）、
+// ui/utils/localCustomModels.ts、ui/auth/AuthDialog.tsx。
+
 /**
  * Resolves environment variables in a string.
  * Replaces $VAR_NAME, ${VAR_NAME}, and ${VAR_NAME:-DEFAULT_VALUE} with their corresponding
@@ -35,8 +40,14 @@ export function resolveEnvVarsInString(
 ): string {
   // Regex matches $VAR_NAME, ${VAR_NAME}, and ${VAR_NAME:-DEFAULT_VALUE}
   // $VAR_NAME、${VAR_NAME}、${VAR_NAME:-DEFAULT_VALUE} に一致する正規表現。
+  // 【補足】正規表現のキャプチャグループ: (1) `$NAME` 形式の変数名、(2) `${NAME}` 形式の変数名、
+  // (3) `:-` の後ろの既定値。g フラグで文字列中のすべての出現を置換する。
+  // 値の優先順位は customEnv → process.env → 既定値 → 元の文字列のまま、の順。
+  // 空文字列も「定義済み」とみなす（シェルの `:-` は空文字でも既定値を使うので、そこは挙動が異なる）。
   const envVarRegex = /\$(?:(\w+)|{([^}]+?)(?::-([^}]*))?})/g;
 
+  // 【補足】String.replace() の第 2 引数に関数を渡すと、一致ごとに呼ばれ、戻り値で置き換えられる。
+  // 引数は (一致全体, グループ1, グループ2, グループ3) の順。一致しなかったグループは undefined になる。
   return value.replace(
     envVarRegex,
     (
@@ -101,6 +112,10 @@ export function resolveEnvVarsInString(
 // 独自の許可リストを適用する後段の処理に展開を任せる。
 // 判定対象は `obj` の直下だけで、入れ子に同名のキーがあっても通常どおり展開する。
 // 戻り値：環境変数を展開した新しいオブジェクト。
+// 【補足】`<T>` はジェネリクス（Java と同様）。入力と同じ型を返すと宣言しているが、実際には文字列値が
+// 置き換わった「コピー」が返り、元のオブジェクトは変更されない。
+// rootSkipKeys の例: hooks 設定はシェルコマンドを含むため、ここで無差別に展開せず、許可された変数だけを
+// 展開する hooks 側の処理に任せる（意図しない秘密情報の埋め込みを防ぐ）。
 export function resolveEnvVarsInObject<T>(
   obj: T,
   options?: {
@@ -127,6 +142,11 @@ export function resolveEnvVarsInObject<T>(
 // 引数：obj：処理対象のオブジェクト。
 // 引数：visited：訪問済みオブジェクトを追跡し、循環参照を防ぐ WeakSet。
 // 戻り値：環境変数を展開した新しいオブジェクト。
+// 【補足】型ごとの扱い: null/undefined/boolean/number はそのまま、文字列は展開、配列は各要素を再帰、
+// オブジェクトは浅いコピーを作って各プロパティを再帰。visited へは処理中だけ追加し、終わったら削除する
+// （同じオブジェクトが別の場所から共有参照されているだけなら、循環とは扱わず両方とも展開するため）。
+// 再帰呼び出しには rootSkipKeys を渡していないので、スキップはトップレベルのキーだけに効く。
+// `as unknown as T` は TypeScript の型チェックを一時的に外す二段キャスト（実行時には何もしない）。
 function resolveEnvVarsInObjectInternal<T>(
   obj: T,
   visited: WeakSet<object>,

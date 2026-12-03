@@ -7,6 +7,14 @@
 
 import { MergeStrategy } from '../config/settingsSchema.js';
 
+// 【補足】このファイルの役割: 複数階層の設定（システム既定 → ユーザー → ワークスペース → システム上書き
+// など）を 1 つの設定オブジェクトに深くマージする。キーごとのマージ方法（配列を連結するか、重複排除して
+// 和集合にするか、浅くマージするか、上書きするか）は settingsSchema.ts の MergeStrategy で決まり、
+// 呼び出し側が getMergeStrategyForPath() で「このパスはどの戦略か」を答える。
+// 主な呼び出し元: config/settings.ts（customDeepMerge()）。後に渡したソースほど優先（後勝ち）。
+
+// 【補足】マージ対象になりうる値の型（JSON で表せる値とほぼ同じ）。
+
 export type Mergeable =
   | string
   | number
@@ -22,6 +30,14 @@ function isPlainObject(item: unknown): item is MergeableObject {
   return !!item && typeof item === 'object' && !Array.isArray(item);
 }
 
+// 【補足】source の各キーを target に取り込む（target を直接書き換える）。キーごとの分岐:
+//  1. SHALLOW_MERGE 指定で両方に値がある → 1 階層だけ `{...旧, ...新}` で合成（中までは再帰しない）。
+//  2. 既存値が配列で CONCAT → 連結、UNION → 連結後に Set で重複排除。指定なしなら後述の上書きへ。
+//  3. 両方がプレーンオブジェクト → 再帰的にマージ。
+//  4. 新しい値だけがオブジェクト → 空オブジェクトを作ってそこへ再帰コピー（source を共有参照しないため）。
+//  5. それ以外（プリミティブ、配列の既定動作など）→ 新しい値で上書き。
+// source 側が undefined のキーは「未指定」とみなして既存値を残す。
+// 型 `${MergeStrategy}` はテンプレートリテラル型で、enum の値の文字列そのもの（'concat' 等）も受け付けるための書き方。
 function mergeRecursively(
   target: MergeableObject,
   source: MergeableObject,
@@ -82,6 +98,8 @@ function mergeRecursively(
   return target;
 }
 
+// 【補足】空オブジェクトから始め、sources を左から順にマージした新しいオブジェクトを返す。
+// `...sources` は可変長引数（Java の `MergeableObject... sources` に相当）。
 export function customDeepMerge(
   getMergeStrategyForPath: (path: string[]) => `${MergeStrategy}` | undefined,
   ...sources: MergeableObject[]

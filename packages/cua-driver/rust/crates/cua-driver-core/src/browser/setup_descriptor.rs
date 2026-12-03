@@ -2,6 +2,16 @@
 //!
 //! 承認済みの既存プロファイルを設定する際、対象を厳密に特定する製品別の目印。
 
+// 【補足】このファイルの役割: ユーザーが普段使うブラウザー（既存プロファイル）で CDP 接続を有効にするため、
+// OS のアクセシビリティ API で `chrome://inspect/#remote-debugging` ページを開き
+// 「Allow remote debugging for this browser instance」チェックボックスを操作する。その際に
+// 「本当に目的のページ・目的のコントロールか」を照合するための製品別の定数表を提供する。
+// - 呼び出し元: platform-macos/src/browser/platform.rs の setup_existing_profile_endpoint()、
+//   platform-macos/src/browser/setup_ui.rs、platform-linux/src/browser_setup_ui.rs が
+//   existing_profile_setup_descriptor() と EXISTING_PROFILE_SETUP_READY_TIMEOUT を使う。
+// - 対応しない製品（Brave, Firefox など）は None を返し、呼び出し側は BrowserRouteUnavailable で拒否する。
+//   画面の文言を推測で照合して誤ったボタンを押す、という事故を避けるための「厳密な一致のみ」方針。
+
 use std::time::Duration;
 
 use super::types::BrowserProduct;
@@ -22,6 +32,15 @@ pub const EXISTING_PROFILE_SETUP_READY_TIMEOUT: Duration = Duration::from_secs(1
 /// Chromium 製品の内部リモートデバッグページで、アクセシビリティから確認できる目印。
 /// これらの値で分かるのは製品の画面の特徴だけで、アダプターは引き続き、
 /// ネイティブウィンドウと各コントロールが厳密に一致することを確認しなければならない。
+// 【補足】各フィールドの意味:
+// - product / product_name: 対象製品の列挙値と表示名（エラーメッセージ等に使う）。
+// - setup_url: 開くべき内部ページの URL（Edge だけ `edge://`）。
+// - page_titles: ウィンドウ／タブのタイトルとして許容する候補（バージョン差を吸収するため複数）。
+// - page_heading: ページ内の見出しテキスト。
+// - checkbox_label: 操作対象チェックボックスのアクセシブル名。
+// - tab_close_labels: セットアップ用に開いたタブを閉じるボタンのラベル（Chrome は "Close"、Edge は "Close tab"）。
+// `&'static str` / `&'static [&'static str]` はプログラム全体の寿命を持つ文字列定数への参照
+// （Java の static final String に近い）。`Copy` を derive しているので値渡しでも安価に複製できる。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BrowserSetupDescriptor {
     pub product: BrowserProduct,
@@ -33,6 +52,8 @@ pub struct BrowserSetupDescriptor {
     pub tab_close_labels: &'static [&'static str],
 }
 
+// 【補足】ここから下は製品ごとの照合用文字列。UI 文言が変わる可能性に備え、既知の表記をすべて列挙している。
+// Chromium は Chrome ブランドの表記が出る場合もあるため両方を許容する。
 const CHROME_TITLES: &[&str] = &["Inspect with Chrome Developer Tools"];
 const CHROMIUM_TITLES: &[&str] = &[
     "Inspect with Chromium Developer Tools",
@@ -76,6 +97,8 @@ const EDGE: BrowserSetupDescriptor = BrowserSetupDescriptor {
     tab_close_labels: EDGE_TAB_CLOSE_LABELS,
 };
 
+// 【補足】製品に対応する記述子を返す。対応表にない製品は None（＝自動セットアップ非対応）。
+// 戻り値の `Option<&'static ...>` は Java の Optional に近いが、中身は static 定数への参照なのでコピーは発生しない。
 pub fn existing_profile_setup_descriptor(
     product: BrowserProduct,
 ) -> Option<&'static BrowserSetupDescriptor> {
@@ -91,6 +114,9 @@ pub fn existing_profile_setup_descriptor(
 mod tests {
     use super::*;
 
+    // 【補足】Chrome / Edge / Chromium だけが記述子を持ち、URL や製品値が正しいこと、
+    // それ以外（Brave, Firefox, Safari, Electron, Other）は None になることを検証する。
+    // 非対応製品で誤って UI 自動操作が走らないことを保証するためのテスト。
     #[test]
     fn setup_is_limited_to_products_with_exact_descriptors() {
         assert_eq!(

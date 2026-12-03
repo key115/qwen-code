@@ -18,6 +18,13 @@ import org.springframework.transaction.annotation.Transactional;
 import java.util.ArrayList;
 import java.util.List;
 
+// 【補足】このファイルの役割: セッションでユーザーが呼び出せるスキル（Skill: /コマンド的に起動できる
+// 手順書・機能パッケージ）の一覧を返すサービス。Web Shell の入力補完などで使う。
+// 呼び出し元: server/.../api/ManagedSessionSkillsController
+//   （GET /v1/agents/sessions/{sessionId}/skills、POST /api/agent/web-shell/v1/session-skills/query）。
+// スキルの出どころは 2 系統:
+//   (a) エージェント定義などに由来する「有効なスキル」（ManagedSessionSkills.effective()）
+//   (b) 拡張パッケージ（extension package）としてセッションにインストールされたスキル
 @Service
 public class ManagedSkillCatalogService {
     private final ManagedAgentService sessions;
@@ -35,6 +42,18 @@ public class ManagedSkillCatalogService {
         this.json = json;
     }
 
+    // 【補足】読み取り専用トランザクション（REPEATABLE_READ）で実行し、複数テーブルを読む間に
+    // 一貫したスナップショットを見るようにしている。
+    // 処理の流れ:
+    //   1. 閲覧権限確認。ワークスペース未割り当て、または READ（読み取り専用）ツールプロファイルのセッションは
+    //      スキルを使えないので空リストを返す
+    //   2. (a) の有効スキルから user_invocable が明示的に false のものを除外して WebShellSkill に変換
+    //   3. (b) インストール済みスキルが記録されていればそれを追加（ManagedSessionResourcesService.installedSkills()）。
+    //      まだ記録が無い（ランタイムが未起動などで Optional.empty）場合は、セッション作成時の初期選択
+    //      （initialSelection の "extensions" ピン一覧）から単体スキルパッケージを引いて代用する
+    //   4. 件数 256 超、名前 128 文字超、説明 4096 文字超があれば 409 エラー（クライアント側の上限保護）
+    // 【補足】new TypeReference<List<Pin>>() { } は Jackson でジェネリクス型（List<Pin>）へ変換するための定番イディオム。
+    // Java の型消去（type erasure）で実行時に List の要素型が失われるのを、匿名サブクラスで型情報を残して回避している。
     @Transactional(transactionManager = "managedAgentTransactionManager", readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public WebShellSessionSkills get(String tenantId, String actorId, String sessionId) {
         var session = sessions.requireReadableSession(tenantId, actorId, sessionId);

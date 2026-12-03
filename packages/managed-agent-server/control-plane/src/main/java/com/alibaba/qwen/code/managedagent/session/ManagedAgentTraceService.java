@@ -24,8 +24,16 @@ import java.util.List;
 import java.util.Optional;
 import java.util.regex.Pattern;
 
+// 【補足】このファイルの役割: 「エージェントトレース（agent trace）」API の実装。親セッションから直接起動された
+// 子エージェント（サブエージェント）実行をタスク一覧として返し、各タスクがどの子セッションに対応するか、
+// 前回の実行（predecessor：再実行の元）は何か、説明文（description）は何か、を付けて返す。
+// - 呼び出し元: server の api/ManagedDiagnosticsController（GET /v1/agents/sessions/{id}/agent-trace）。
+// - 参照元: ManagedExtensionRecordStore（タスク・子実行レコード）、SessionAdmissionStore（親子セッションの系譜 lineage）。
+// - 一部の情報が読めない場合も全体を失敗させず、該当項目を null にして coverageReasons に理由を足し、
+//   availability を "partial" にする（部分的に役立つ応答を返す方針）。
 @Service
 public class ManagedAgentTraceService {
+    // 【補足】カーソル中の「作成時刻:タスク ID」部分の形式（例: 1733200000000:task_<64 桁の 16 進>）。
     private static final Pattern POSITION = Pattern.compile("([0-9]{1,16}):(task_[0-9a-f]{64})");
     private final ManagedAgentService sessions;
     private final ManagedExtensionRecordStore records;
@@ -40,6 +48,16 @@ public class ManagedAgentTraceService {
         this.json = json;
     }
 
+    // 【補足】子タスク一覧の 1 ページを返す。各タスクについて:
+    //   1. タスクの基本情報（状態・作成/開始/終了時刻）を書く。childSessionId / description は一旦 null
+    //   2. タスクが指すレコードを引き、child_agent 種別でなければ invocation_unavailable として以降を省略
+    //   3. predecessorChildRunId があれば、その前回実行のタスク ID を predecessorTaskId に入れる
+    //   4. description() で入力レコードから説明文を読む
+    //   5. 子セッション ID は、利用者に閲覧権限があり、系譜（親セッション・親の子実行 ID・深さ）が完全に一致する
+    //      場合だけ公開する（無関係なセッションへのリンクを偽造されないため）
+    // 例外の扱い: 409（レコード競合・不整合）や InvalidRecordException は「その項目だけ欠落」として理由を記録、
+    // 子セッションの 404 も同様。それ以外のステータスは本当のエラーとして再送出する。
+    // REPEATABLE_READ の読み取り専用トランザクションで、ページ内の読み取りを同じ時点にそろえる。
     @Transactional(transactionManager = "managedAgentTransactionManager", readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public JsonNode list(String tenant, String actor, String sessionId, String cursor, int limit) {
         sessions.requireReadableSession(tenant, actor, sessionId);
@@ -134,6 +152,8 @@ public class ManagedAgentTraceService {
         return result;
     }
 
+    // 【補足】子実行の入力（inputRef が指すリソース）から description を読み出す。
+    // 入力が 64 KiB 超なら読まずに諦め、説明文が 4 KiB 超なら公開しない（応答サイズと DB 負荷を抑えるため）。
     private void description(String tenant, String session, JsonNode body, ObjectNode item, ArrayNode reasons) {
         JsonNode ref = body.path("inputRef");
         if (!ref.isObject()) {
@@ -163,6 +183,7 @@ public class ManagedAgentTraceService {
         }
     }
 
+    // 【補足】カーソルを (テナント, 利用者, セッション) に結び付けるためのハッシュ。他人のカーソルの流用を防ぐ。
     private String subject(String tenant, String actor, String session) {
         try {
             return DigestUtils.sha256Hex(json.writeValueAsBytes(List.of("agent-trace/1", tenant, actor == null ? "" : actor, session)));
@@ -171,6 +192,8 @@ public class ManagedAgentTraceService {
         }
     }
 
+    // 【補足】カーソル = Base64URL("subject:作成時刻:タスク ID")。形式・subject 一致・時刻の上限
+    // （JavaScript の安全な整数 2^53-1）を検証し、不正なら HTTP 400 invalid_cursor。
     private static Position position(String subject, String cursor) {
         if (cursor == null || cursor.isEmpty()) {
             return new Position(null, null);
@@ -197,6 +220,7 @@ public class ManagedAgentTraceService {
         }
     }
 
+    // 【補足】coverageReasons へ重複なく理由を追加する（同じ理由がタスクごとに何度も出ても 1 回だけ記録）。
     private static void reason(ArrayNode reasons, String value) {
         for (JsonNode reason : reasons) {
             if (value.equals(reason.asText())) {

@@ -12,6 +12,16 @@ import * as path from 'node:path';
 import { runLogger } from '@qwen-code/core';
 import { cleanupDiagnosticLogs } from './diagnosticLogCleanup.js';
 
+// 【補足】このファイルの役割: diagnosticLogCleanup.ts の cleanupDiagnosticLogs() のテスト。
+// core の診断ログ（DiagnosticLogger）は次の 2 種類のファイルを書く:
+//   - runs/<runId>/          : CLI プロセス 1 回の起動（run）ごとのディレクトリ（manifest.json 等）
+//   - sessions/<プロジェクト>/<セッション>/segments/<runId>.jsonl|.log : セッションごとのログ断片（segment）
+// 保持期間 30 日を過ぎたものを削除するが、次のものは保護する:
+//   - 現在実行中の run（currentRunId）と、`latest` シンボリックリンクが指す run
+//   - runId 末尾の -p<PID> のプロセスがまだ生きている run / segment
+// deferredStartupTasks.ts から起動後に呼ばれる。実ファイル（一時ディレクトリ）で検証し、
+// 「今日」は now=2026-01-20 に固定する（30 日前の境界は 2025-12-21）。
+
 describe('cleanupDiagnosticLogs', () => {
   const now = new Date('2026-01-20T00:00:00.000Z');
   let logsRoot: string;
@@ -27,6 +37,7 @@ describe('cleanupDiagnosticLogs', () => {
     await fs.rm(logsRoot, { recursive: true, force: true });
   });
 
+  // 【補足】runs/<runId>/manifest.json を作り、ディレクトリの更新時刻を開始時刻に合わせるヘルパー。
   async function createRun(runId: string, startedAt: string): Promise<void> {
     const runDir = path.join(logsRoot, 'runs', runId);
     await fs.mkdir(runDir, { recursive: true });
@@ -38,6 +49,7 @@ describe('cleanupDiagnosticLogs', () => {
     await fs.utimes(runDir, timestamp, timestamp);
   }
 
+  // 【補足】sessions/project-a/session-a/segments/<runId><拡張子> を作り、更新時刻（mtime）を設定するヘルパー。
   async function createSegment(
     runId: string,
     updatedAt: string,
@@ -68,6 +80,8 @@ describe('cleanupDiagnosticLogs', () => {
   }
 
   it('deletes expired runs and stale segments', async () => {
+    // 【補足】30 日より古い run-old は削除、2 日前の run-recent は保持。segment は古い 3 つ
+    // （run-old と、run ディレクトリが無い孤立 segment の .jsonl / .log）が削除される。
     await createRun('run-old', '2025-12-01T00:00:00.000Z');
     await createRun('run-recent', '2026-01-18T00:00:00.000Z');
     await createSegment('run-old', '2025-12-01T00:00:00.000Z');
@@ -104,6 +118,10 @@ describe('cleanupDiagnosticLogs', () => {
   });
 
   it('uses run-name timestamps for runs and mtime for segments', async () => {
+    // 【補足】run の古さはディレクトリの日時ではなく、runId 名に埋め込まれた開始時刻
+    // （'2025-12-01T08-00-00-000+08-00-...'。ファイル名に ':' を使えないので '-' で代用）で判定する。
+    // 一方 segment は更新時刻（mtime）で判定するので、最近書かれた segment は残る。
+    // process.kill を ESRCH で失敗させ、PID 42 のプロセスは「終了済み」とみなさせている。
     const encodedOldRun = '2025-12-01T08-00-00-000+08-00-abc123-p42';
     vi.spyOn(process, 'kill').mockImplementation(() => {
       throw Object.assign(new Error('Process has exited'), { code: 'ESRCH' });
@@ -126,6 +144,7 @@ describe('cleanupDiagnosticLogs', () => {
   });
 
   it('protects the current run and latest symlink target', async () => {
+    // 【補足】3 つとも期限切れだが、現在の run と `latest` が指す run は保護され、run-old だけが削除される。
     await createRun('run-current', '2025-12-01T00:00:00.000Z');
     await createRun('run-latest', '2025-12-02T00:00:00.000Z');
     await createRun('run-old', '2025-12-03T00:00:00.000Z');
@@ -152,6 +171,8 @@ describe('cleanupDiagnosticLogs', () => {
   });
 
   it('keeps expired logs for a live process outside current and latest runs', async () => {
+    // 【補足】runId の -p<PID> にこのテストプロセス自身の PID を入れる＝確実に生きているプロセス。
+    // 別の CLI プロセスが実行中のログは、期限切れでも削除しない（書き込み中のファイルを消さないため）。
     const liveRun = `2025-12-01T00-00-00-000Z-live-p${process.pid}`;
     await createRun(liveRun, '2025-12-01T00:00:00.000Z');
     const jsonl = await createSegment(liveRun, '2025-12-01T00:00:00.000Z');
@@ -190,6 +211,8 @@ describe('cleanupDiagnosticLogs', () => {
 
   it.each(['EPERM', 'EACCES', 'EIO'])(
     'keeps expired logs when process inspection fails with %s',
+    // 【補足】process.kill(pid, 0) による生存確認が権限不足などで失敗した（ESRCH 以外）場合は、
+    // 生きている可能性があるので削除しない（判定不能なら安全側に倒す）。
     async (code) => {
       const runId = '2025-12-01T00-00-00-000Z-unknown-p42';
       await createRun(runId, '2025-12-01T00:00:00.000Z');
@@ -213,6 +236,7 @@ describe('cleanupDiagnosticLogs', () => {
   );
 
   it('deletes expired logs once their process has exited', async () => {
+    // 【補足】ESRCH（そのプロセスは存在しない）が返れば終了済みと確定できるので削除する。
     const runId = '2025-12-01T00-00-00-000Z-exited-p42';
     await createRun(runId, '2025-12-01T00:00:00.000Z');
     const segment = await createSegment(runId, '2025-12-01T00:00:00.000Z');
@@ -234,6 +258,9 @@ describe('cleanupDiagnosticLogs', () => {
   });
 
   it('reports a non-missing latest link inspection failure without deleting runs', async () => {
+    // 【補足】`latest` がシンボリックリンクではなく普通のディレクトリになっている異常状態では、
+    // 保護すべき run を特定できないので run を削除せず、failed=1 として報告する
+    // （deferredStartupTasks.ts 側ではセンチネルを更新せず、次回起動で再試行される）。
     await createRun('run-old', '2025-12-01T00:00:00.000Z');
     await fs.mkdir(path.join(logsRoot, 'latest'));
 
@@ -249,6 +276,7 @@ describe('cleanupDiagnosticLogs', () => {
   });
 
   it('keeps runs and orphan segments for the full 30 days', async () => {
+    // 【補足】境界値テスト。ちょうど 30 日前（2025-12-21T00:00:00）は保持、それより 1ms 古いものは削除。
     await createRun('run-boundary', '2025-12-21T00:00:00.000Z');
     await createRun('run-recent', '2026-01-10T00:00:00.000Z');
     const boundary = await createSegment(

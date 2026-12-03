@@ -7,6 +7,13 @@
 
 import { describe, it, expect, vi } from 'vitest';
 
+// 【補足】このファイルの役割: agentUtils.ts の renderAgentActionFeedback() のテスト。
+// agentSettings.ts の enableAgent / disableAgent の結果（AgentActionResult）から、ユーザーに見せる
+// 文言（「Agent "x" enabled by setting it to enabled in ... settings.」等）を組み立てる関数。
+// スコープ名とパスの装飾（太字・薄字など）は呼び出し側が formatScope コールバックで決めるので、
+// テストでは `[label:path]` という目印付きの文字列を返す関数を渡し、組み立て結果だけを検証する。
+// settings モジュールは SettingScope の値だけを持つモックに差し替え、重い設定読み込みを避けている。
+
 vi.mock('../config/settings.js', () => ({
   SettingScope: {
     User: 'User',
@@ -24,6 +31,7 @@ describe('agentUtils', () => {
       `[${label}:${path}]`;
 
     it('should return error message if status is error', () => {
+      // 【補足】エラー時は結果の error メッセージをそのまま返す。
       const result: AgentActionResult = {
         status: 'error',
         agentName: 'my-agent',
@@ -38,6 +46,7 @@ describe('agentUtils', () => {
     });
 
     it('should return default error message if status is error and no error message provided', () => {
+      // 【補足】error メッセージが無ければ、操作名とエージェント名から既定の文言を作る。
       const result: AgentActionResult = {
         status: 'error',
         agentName: 'my-agent',
@@ -92,6 +101,8 @@ describe('agentUtils', () => {
     });
 
     it('should return success message for enable (two scopes)', () => {
+      // 【補足】変更したスコープ（modifiedScopes）とすでに有効だったスコープ（alreadyInStateScopes）を
+      // 合わせて「A and B」形式で列挙する。スコープ名は小文字（user / project）に変換される。
       const result: AgentActionResult = {
         status: 'success',
         agentName: 'my-agent',
@@ -127,6 +138,7 @@ describe('agentUtils', () => {
     });
 
     it('should return success message for disable (two scopes)', () => {
+      // 【補足】無効化で 2 スコープとも無効になった場合は「is now disabled in both ...」という別の文言になる。
       const result: AgentActionResult = {
         status: 'success',
         agentName: 'my-agent',

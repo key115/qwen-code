@@ -10,6 +10,11 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { lockSync } from 'proper-lockfile';
 
+// 【補足】このファイルの役割: ユーザーごとの小さな永続状態（~/.qwen/state.json）を読み書きする。
+// 「ヒントを何回表示したか」「端末設定の案内を出したか」など、settings.json に置くほどではない
+// UI の記憶を保存する。主な利用箇所: ui/hooks/useTips.ts、usePromptStash.ts、useVisibilityToggle.ts、
+// useStartupWarningHistory.ts。
+// 複数の qwen プロセスが同時に動いても値を壊さないよう、更新時は proper-lockfile でファイルロックを取る。
 const STATE_FILENAME = 'state.json';
 
 interface PersistentStateData {
@@ -34,6 +39,8 @@ interface PersistentStateUpdate<T, R> {
   result: R;
 }
 
+// 【補足】読み込みは初回だけディスクから行い、以後はメモリのキャッシュを返す（遅延ロード）。
+// 書き込みはロックを取って最新のディスク内容を読み直し、1 キーだけ差し替えて書き戻す。
 export class PersistentState {
   private cache: PersistentStateData | null = null;
   private filePath: string | null = null;
@@ -68,12 +75,15 @@ export class PersistentState {
     return this.cache;
   }
 
+  // 【補足】`K extends keyof PersistentStateData` は「K は状態のキー名のどれか」という制約付きジェネリクス。
+  // 戻り値型 PersistentStateData[K] により、例えば get('tipsShown') の戻り値は number | undefined と推論される。
   get<K extends keyof PersistentStateData>(
     key: K,
   ): PersistentStateData[K] | undefined {
     return this.load()[key];
   }
 
+  // 【補足】値を設定する。現在値と同じなら updater が undefined を返し、ファイル書き込みを省略する。
   set<K extends keyof PersistentStateData>(
     key: K,
     value: PersistentStateData[K],
@@ -93,6 +103,14 @@ export class PersistentState {
   // 不可分に更新する。コールバックとディスク書き込みを同じプロセス間ロックの下で行う。
   // ロック競合や入出力の失敗時は変更を適用せず、
   // `undefined` を返す。
+  // 【補足】手順:
+  //  1. state.json のディレクトリを用意し、lockSync() でロックを取る（retries: 0 なので取れなければ即諦める。
+  //     stale: 10 秒以上更新の無いロックはクラッシュした残骸とみなして奪える）。
+  //  2. ロック下でディスクから最新内容を読み、updater に現在値を渡す。undefined が返れば変更なし。
+  //  3. 変更があれば JSON を書き戻してキャッシュも更新し、updater が返した result を呼び出し元に返す。
+  //  4. 最後に必ずロックを解放（finally）。
+  // 例: 回数のインクリメントを update('tipsShown', (n) => ({ value: (n ?? 0) + 1, result: ... })) のように書くと、
+  // 他プロセスの加算を上書きで失うこと（lost update）を防げる。
   update<K extends keyof PersistentStateData, R>(
     key: K,
     updater: (
@@ -142,4 +160,5 @@ export class PersistentState {
   }
 }
 
+// 【補足】プロセス内で共有するシングルトン。
 export const persistentState = new PersistentState();

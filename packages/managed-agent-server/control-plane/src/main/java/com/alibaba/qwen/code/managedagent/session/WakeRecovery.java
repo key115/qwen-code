@@ -12,6 +12,14 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
+// 【補足】このファイルの役割: 「ウェイク復旧（wake recovery）」の定期走査ジョブ。
+// Harness（エージェント実行ランタイム）側の担当者（writer）が失われたのに、コミット済みで未処理の入力が残っている
+// セッションを見つけ、Harness に読み込み直させて（起こして）処理を再開させる。イベント通知が失われた場合の保険。
+// - 永続化側は contracts の repository/WakeRecoveryStore（実装 JdbcWakeRecoveryStore）。
+// - 子セッション（サブエージェント実行）の場合は ChildResultRelayStore から親の実行状態を読み、
+//   親が既に終了・停止要求済みなら起こさない。
+// - セッションストア有効時（qwen.managed-agent.session-store.enabled=true）のみ Bean 化される。
+// 詳細設計: docs/design/2026-10-18-hosted-wake-recovery.md
 @Service
 @ConditionalOnProperty(prefix = "qwen.managed-agent.session-store", name = "enabled", havingValue = "true")
 public class WakeRecovery {
@@ -31,6 +39,14 @@ public class WakeRecovery {
                 properties.getRuntimeBroker().getWorkspaceId());
     }
 
+    // 【補足】既定 2 秒ごと（設定 qwen.managed-agent.wake-recovery.scan-delay で変更可）に実行される。
+    // 1 回の走査で最大 SCAN_LIMIT(8) 件の候補を処理する。手順:
+    //   1. Harness が使えなければ何もしない（起こす先がないため）
+    //   2. findPending() で候補を取得し、claim() で処理権を取る（複数ノードで同じ候補を二重処理しない）
+    //   3. 印（stamped）の無い候補はジャーナル再生で未処理入力の有無を確認・記録し、無ければスキップ
+    //   4. 子セッションなら親の子実行（child run）を確認し、終了済み/停止要求済みなら pending=false にしてスキップ
+    //   5. harness.recoverForWake() で Harness にセッションを読み込み直させる
+    // 例外は候補単位で warn ログにして次の候補へ進む（次回の走査で再試行される）。
     @Scheduled(scheduler = "wakeRecoveryScheduler", fixedDelayString = "${qwen.managed-agent.wake-recovery.scan-delay:2s}")
     public void scan() {
         if (!harness.isAvailable()) {
