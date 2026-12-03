@@ -115,6 +115,7 @@ for (const artifact of [server, worker, app]) {
           await readFile(join(directory, 'package.json'), 'utf8'),
         );
       } catch (error) {
+        // 【補足】package.json が無いディレクトリ（ENOENT）は無視して 1 つ上へ進む。それ以外の失敗は異常として投げる。
         if (error.code !== 'ENOENT') throw error;
       }
       if (manifest?.name) {

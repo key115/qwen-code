@@ -122,6 +122,12 @@ export const MEM0_PRESET_IDS = [
 
 export type Mem0PresetId = (typeof MEM0_PRESET_IDS)[number];
 
+// 【補足】Mem0 互換サービス（Mem0 Platform、セルフホスト Mem0 REST、Aliyun PolarDB Mem0 など）の設定。
+// - endpoint.origin: スキーム+ホスト(+ポート)のみ。パスは basePath に分けて持つ
+// - allowInsecureHttp: ループバック以外への平文 HTTP を明示的に許可するフラグ
+// - credentialEnv / credential: 資格情報の環境変数名と、そこから読み込んだ値
+// - scope: Mem0 の user_id / agent_id / app_id。どれが必須かはプリセットごとに異なる
+//   （mem0-presets.ts の isValidMem0Scope()）。これは分類用であり認可境界ではない点に注意（README 参照）
 export interface Mem0CompatibleProviderConfig {
   type: 'mem0';
   preset: Mem0PresetId;
@@ -139,6 +145,8 @@ export interface Mem0CompatibleProviderConfig {
   };
 }
 
+// 【補足】Generic HTTP Search V1 契約の設定。既存の社内検索/RAG サービスが
+// `POST {baseUrl}/v1/context/search` を実装していれば接続できる（providers.ts の GenericHttpSearchV1Adapter）。
 export interface GenericHttpProviderConfig {
   type: 'generic-http-search-v1';
   baseUrl: string;

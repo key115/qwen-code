@@ -17,6 +17,23 @@ import {
 } from '../core/environmentContext.js';
 import { modelText, userText } from '../test-utils/model-fixtures.js';
 
+// 【補足】このファイルの役割: api-user-prompt.ts の単体テスト。
+// 会話の巻き戻し（rewind）では「モデル送信用の履歴（API history、Gemini 形式の Content[]）の中で
+// N 番目の本物のユーザープロンプトの直前で切る」必要がある。ところが 'user' ロールのエントリには
+// ツール結果（functionResponse）、<system-reminder>、タスク通知、消去済みメディアのプレースホルダーなど
+// ユーザーが打ち込んでいない構造上のエントリも混ざる。それらを正しく除外できるかをここで検証する。
+// 検証対象:
+//   1. isApiUserPrompt: 1 エントリが本物のプロンプトかの判定（オプションごとの差分を含む）
+//   2. findApiRewindCutPoint: N 番目のターンへ巻き戻すときの切り詰め位置（配列インデックス）
+//   3. countApiUserPrompts: 本物のプロンプト数
+// 判定がずれると巻き戻しで「別のターン」が黙って切り捨てられるため、境界ケースを細かく固定している。
+// 本番の呼び出し元: packages/cli/src/ui/utils/historyMapping.ts（TUI）、ACP 側の巻き戻し処理。
+
+// 【補足】以下はテスト用の Content を手早く作るヘルパー。
+// user/model は単一テキストのエントリ、reminder は <system-reminder> タグで包んだ user エントリ
+// （起動時コンテキストやターンごとのリマインダーを模す）、toolResult はツール実行結果
+// （functionResponse）だけを持つ user エントリ。Gemini API ではツール結果も role: 'user' で送られるため、
+// 「role が user でも人間の入力ではない」ケースを作るのに使う。
 const user = (text: string): Content => ({
   role: 'user',
   parts: [{ text }],
@@ -39,6 +56,16 @@ const toolResult = (): Content => ({
  * whose first part is exactly 'Got it. Thanks for the additional context!'.
  * Both walks skip it via `includeCompressed: true`; without that flag the
  * synthetic summary entry counts as a real prompt and every ordinal shifts.
+ *
+ * 日本語
+ * 要約型の圧縮（summarizing compression）を受けたセッションの先頭部分（prefix）。
+ * `detectCompressedPrefixLength` が検出に使う目印（sentinel）と完全に一致させている:
+ * リマインダーの前置き、'Resume the prior task' を含む user エントリ、
+ * そして最初のパートがちょうど 'Got it. Thanks for the additional context!' であるモデルの応答。
+ * カウント・切り詰めの両処理は `includeCompressed: true` でこの部分を読み飛ばす。
+ * このフラグが無いと、合成された要約エントリが本物のプロンプトとして数えられ、すべての序数がずれる。
+ * 【補足】圧縮後の履歴はユーザーが入力していない要約エントリから始まるので、それを
+ * 「1 番目のターン」と数えないことを確認するためのフィクスチャ。
  */
 const compressedPrefix = (): Content[] => [
   reminder('startup'),
