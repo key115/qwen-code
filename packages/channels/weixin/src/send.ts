@@ -1,6 +1,16 @@
 /**
  * Send messages to WeChat users.
+ *
+ * 日本語
+ * WeChat（微信）ユーザーへメッセージを送信する。
  */
+
+// 【補足】このファイルの役割: WeChat iLink Bot API への「送信側」の処理をまとめたモジュール。
+// - markdownToPlainText(): WeChat は Markdown を表示できないため、エージェント応答を平文に変換する
+// - validateImagePath(): LLM が出力した [IMAGE: パス] マーカーのパスを安全性チェックする（任意ファイル読み出し対策）
+// - sendText() / sendImage(): api.ts の sendMessage()・getUploadUrl()・uploadToCdn() を呼んで実際に送る
+// 主な呼び出し元は WeixinAdapter.ts の応答送信処理（[IMAGE:] マーカーを分離してテキストと画像を別々に送る）。
+// 暗号化・MD5 計算は media.ts、プロトコル型（MessageType など）は types.ts に定義されている。
 
 import { randomBytes, randomUUID } from 'node:crypto';
 import {
@@ -17,7 +27,16 @@ import { sendMessage, getUploadUrl, uploadToCdn } from './api.js';
 import { MessageType, MessageState, MessageItemType } from './types.js';
 import { encryptAesEcb, computeMd5 } from './media.js';
 
-/** Convert markdown to plain text (WeChat doesn't support markdown) */
+/** Convert markdown to plain text (WeChat doesn't support markdown) （Markdown を平文に変換する。WeChat は Markdown 非対応のため） */
+// 【補足】正規表現の置換を上から順に適用する。順序に意味があり、例えば *** → ** → * の順に処理しないと
+// 太字斜体の記号が中途半端に残る。主な変換内容:
+//   1. ```lang\n...``` のコードブロック → 中身だけ残す / `code` → code
+//   2. 強調（*, **, ***, _, __, ___）と打ち消し線（~~）の記号を除去
+//   3. 見出し（# ～ ######）と引用（>）の行頭記号を除去
+//   4. 画像 ![alt](url) → [alt]、リンク [text](url) → "text (url)"（URL は失わないよう括弧で残す）
+//   5. 水平線は '---' に、箇条書き（-, *, +）は '- ' に、番号付きリストは '1. ' に正規化（行頭インデントも除去）
+//   6. 3 行以上の連続改行を 2 行に詰め、前後の空白を trim
+// 例: '**重要**: [docs](https://x)' → '重要: docs (https://x)'
 export function markdownToPlainText(text: string): string {
   return text
     .replace(/```[\s\S]*?\n([\s\S]*?)```/g, '$1')
@@ -41,18 +60,26 @@ export function markdownToPlainText(text: string): string {
 }
 
 // ── Image path validation ─────────────────────────────────────────
+// ── 画像パスの検証 ──
 
+// 【補足】送信を許可する画像の拡張子と最大サイズ。detectImageMime() が判定できる形式と一致させている。
 const ALLOWED_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp']);
-const MAX_IMAGE_SIZE = 20 * 1024 * 1024; // 20 MB
+const MAX_IMAGE_SIZE = 20 * 1024 * 1024; // 20 MB （20 MB）
 
+// 【補足】'C:\' や 'C:/' のようなドライブレター付き、または '\\server\share' の UNC パスなら Windows 形式とみなす。
 function looksLikeWindowsPath(pathValue: string): boolean {
   return /^[a-zA-Z]:[\\/]/.test(pathValue) || pathValue.startsWith('\\\\');
 }
 
+// 【補足】区切り文字 '/' を '\' にそろえ、path.win32 で正しく比較できるようにする。
 function normalizeWindowsPath(pathValue: string): string {
   return pathValue.replace(/\//g, '\\');
 }
 
+// 【補足】realPath が allowedDir の内側（同一ディレクトリを含む）にあるかを判定する。
+// path.relative() の結果が '..' で始まる、または絶対パス（Windows で別ドライブの場合など）なら外側とみなす。
+// 単純な startsWith() による前方一致では '/tmp-evil' が '/tmp' に一致してしまうため、relative で判定している。
+// 実行 OS ではなくパスの見た目で win32/posix を切り替えるのは、テストで Windows パスを検証できるようにするため【推測】。
 function isInsideAllowedDir(realPath: string, allowedDir: string): boolean {
   const windowsStyle =
     looksLikeWindowsPath(realPath) || looksLikeWindowsPath(allowedDir);
@@ -67,6 +94,7 @@ function isInsideAllowedDir(realPath: string, allowedDir: string): boolean {
   );
 }
 
+// 【補足】エラーメッセージ表示用に末尾の区切り文字を取り除く（'C:\' のようなドライブルートはそのまま残す）。
 function trimDisplayDir(dir: string): string {
   if (/^[a-zA-Z]:[\\/]?$/.test(dir)) return dir;
   const trimmed = dir.replace(/[\\/]+$/, '');
@@ -77,7 +105,10 @@ function formatAllowedImageDirs(dirs: readonly string[]): string {
   return Array.from(new Set(dirs.map(trimDisplayDir))).join(', ');
 }
 
-/** Image magic bytes → MIME type mapping. */
+/** Image magic bytes → MIME type mapping. （画像のマジックバイト → MIME タイプの対応付け） */
+// 【補足】ファイル先頭の固定バイト列（マジックバイト）で実際の形式を判定する。拡張子は偽装できるため、
+// validateImagePath() で拡張子と中身の一致を確認するのに使う。PNG=89 50 4E 47, GIF='GIF', JPEG=FF D8 FF。
+// どれにも当てはまらなければ例外を投げる。
 export function detectImageMime(data: Buffer): string {
   if (
     data[0] === 0x89 &&
@@ -92,6 +123,10 @@ export function detectImageMime(data: Buffer): string {
   }
   // WebP is a RIFF container, so the "RIFF" prefix alone is not enough — WAV and
   // AVI share it. The bytes at offset 8-11 must spell "WEBP" to confirm the type.
+  //
+  // 日本語
+  // WebP は RIFF コンテナ形式なので、先頭の "RIFF" だけでは判定できない（WAV や AVI も同じ先頭を持つ）。
+  // オフセット 8〜11 のバイトが "WEBP" であることを確認して初めて WebP と確定する。
   if (
     data[0] === 0x52 &&
     data[1] === 0x49 &&
@@ -119,9 +154,21 @@ export function detectImageMime(data: Buffer): string {
  * arbitrary files by enforcing directory allowlist, extension allowlist,
  * size cap, and magic-byte verification.
  *
- * @param imagePath  Raw path from the AI response.
- * @param workspaceDirs  Additional directories to allow (typically the cwd).
- * @returns Resolved absolute realpath if valid.
+ * 日本語
+ * 画像パスを読み込む前に検証し、解決済みのパスを返す。
+ *
+ * セキュリティ: AI が出力する [IMAGE: ...] マーカーを悪用して任意のファイルを読まれないよう、
+ * ディレクトリの許可リスト、拡張子の許可リスト、サイズ上限、マジックバイト検証を強制する。
+ *
+ * 【補足】チェックの順序: 1) 拡張子 → 2) realpath で実体解決（存在確認・シンボリックリンク解決）
+ * → 3) 通常ファイルかつサイズ上限以下か → 4) 許可ディレクトリ内か → 5) マジックバイトが拡張子と一致するか。
+ * realpath 後に許可ディレクトリ判定をするので、許可ディレクトリ内のシンボリックリンクから外部ファイルを
+ * 指す攻撃も防げる。どれかに失敗すると Error を投げ、呼び出し元（sendImage 経由で WeixinAdapter.ts）が
+ * ユーザーへ失敗を通知する。
+ *
+ * @param imagePath  Raw path from the AI response. （AI 応答から取り出した生のパス）
+ * @param workspaceDirs  Additional directories to allow (typically the cwd). （追加で許可するディレクトリ。通常は作業ディレクトリ）
+ * @returns Resolved absolute realpath if valid. （検証に通った場合、解決済みの絶対 realpath）
  */
 export function validateImagePath(
   imagePath: string,
@@ -134,6 +181,8 @@ export function validateImagePath(
     throw new Error(`Image extension not allowed: ${ext} (path: ${resolved})`);
   }
 
+  // 【補足】即時実行関数（IIFE）で try/catch を式として使い、const に代入している。
+  // realpathSync は存在しないパスで例外を投げるので、分かりやすいメッセージに置き換える。
   const real: string = (() => {
     try {
       return realpathSync(resolved);
@@ -155,6 +204,13 @@ export function validateImagePath(
   // Build the allowlist: /tmp/ (and macOS real /private/tmp/), os.tmpdir(),
   // plus workspace directories passed by the caller. Use realpathSync to
   // resolve symlinks (e.g. /tmp → /private/tmp on macOS).
+  //
+  // 日本語
+  // 許可リストを作る: /tmp/（macOS では実体の /private/tmp/ も）、os.tmpdir()、
+  // および呼び出し元から渡されたワークスペースディレクトリ。realpathSync で
+  // シンボリックリンクを解決する（例: macOS の /tmp → /private/tmp）。
+  // 【補足】末尾に '/' を付けているが、比較は isInsideAllowedDir() の path.relative() で行うので
+  // 前方一致の誤判定は起きない。
   const ALLOWED_DIRS = [
     '/tmp/',
     realpathSync('/tmp/') + '/',
@@ -171,6 +227,11 @@ export function validateImagePath(
 
   // Verify magic bytes match the extension (read only first 16 bytes to
   // avoid TOCTOU double-read — sendImage reads the full file later).
+  //
+  // 日本語
+  // マジックバイトが拡張子と一致するか確認する（先頭 16 バイトだけ読む。sendImage が後で
+  // ファイル全体を読むので、TOCTOU（検査時と使用時の食い違い）につながる二重読みを避ける）。
+  // 【補足】ファイルディスクリプタ（fd）は finally で必ず閉じ、例外時のリークを防ぐ。
   let fd: number | undefined;
   try {
     fd = openSync(real, 'r');
@@ -197,7 +258,11 @@ export function validateImagePath(
   return real;
 }
 
-/** Send a text message */
+/** Send a text message （テキストメッセージを送信する） */
+// 【補足】引数 params はオブジェクト 1 つにまとめ、TypeScript の型リテラルで形を指定している（Java の
+// 引数用 DTO クラスに近い）。contextToken は受信メッセージに付いてきた context_token（monitor.ts で
+// ユーザーごとにキャッシュ）で、これが無いと iLink API 側で返信先の会話を特定できない【推測】。
+// client_id は送信ごとの一意 ID（UUID）、message_state=FINISH は「生成完了済みの完結したメッセージ」を表す。
 export async function sendText(params: {
   to: string;
   text: string;
