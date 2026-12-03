@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: BundledSkillLoader.ts（CLI に同梱された「bundled スキル」（/review, /simplify, /loop 等）を
+// スラッシュコマンドへ変換するローダー）の単体テスト。本番では slashCommandProcessor.ts や
+// nonInteractiveCliCommands.ts から CommandService に渡される。
+// 【補足】主な検証観点:
+// 1. どの条件でスキルを一覧に出すか（config なし・bare モード・cron 無効・skills.disabled）
+// 2. コマンド実行時の結果（submit_prompt でスキル本文を LLM へ送る、{{model}} 等のテンプレート置換）
+// 3. 引数ファイル（skill-args-file.ts）への書き出し、allowedTools の権限付与、frontmatter フックの登録
+// 4. サンドボックス時や実行直前に無効化された場合の拒否（副作用を起こさないこと）
+// SkillManager や PermissionManager は vi.fn() のモックで置き換え、呼ばれ方を検証する。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { BundledSkillLoader } from './BundledSkillLoader.js';
 import { skillArgsPath, writeSkillArgs } from './skill-args-file.js';
@@ -17,6 +26,7 @@ import {
   type SkillConfig,
 } from '@qwen-code/qwen-code-core';
 
+// 【補足】テスト用の同梱スキル設定（既定は /review）を作るヘルパー。overrides で一部だけ差し替える。
 function makeSkill(overrides: Partial<SkillConfig> = {}): SkillConfig {
   return {
     name: 'review',
@@ -28,6 +38,8 @@ function makeSkill(overrides: Partial<SkillConfig> = {}): SkillConfig {
   };
 }
 
+// 【補足】期待値の組み立て用。本番と同じ core の buildSkillLlmContent()（スキルのルートディレクトリ情報を
+// 本文に付けて LLM 向けテキストにする）を使い、テストが整形の詳細に依存しないようにしている。
 function makeSkillPrompt(body: string): string {
   return buildSkillLlmContent('/bundled/review', body);
 }
@@ -40,6 +52,8 @@ describe('BundledSkillLoader', () => {
   let mockAddSessionAllowRule: ReturnType<typeof vi.fn>;
   let mockAddSessionHook: ReturnType<typeof vi.fn>;
 
+  // 【補足】毎テストで SkillManager（既定は空のスキル一覧）・権限マネージャー・フックシステムの
+  // モックを作り直す。`ReturnType<typeof vi.fn>` は「vi.fn() の戻り値の型」を取り出す型演算。
   beforeEach(() => {
     vi.clearAllMocks();
     mockAddSessionHook = vi.fn();
@@ -59,9 +73,16 @@ describe('BundledSkillLoader', () => {
       // BundledSkillLoader filters via this. Default empty so existing
       // assertions about bundled skills surfacing stay true; per-test
       // cases override.
+      //
+      // 日本語
+      // BundledSkillLoader はこれで絞り込む。既定は空にして、同梱スキルが一覧に出るという
+      // 既存のアサーションが成り立つようにする。個別テストで上書きする。
       getDisabledSkillNames: vi.fn().mockReturnValue(new Set<string>()),
       // The command action re-checks this, since `skills.disabled` can change
       // after the registry was built.
+      //
+      // 日本語
+      // `skills.disabled` はレジストリ構築後に変わり得るため、コマンドの action 実行時にもこれで再確認する。
       isSkillEnabled: vi.fn().mockReturnValue(true),
       getSessionId: vi.fn().mockReturnValue('session-1'),
       getHookSystem: vi.fn().mockReturnValue({
@@ -75,6 +96,12 @@ describe('BundledSkillLoader', () => {
 
   const signal = new AbortController().signal;
 
+  // 【補足】ツール実行サンドボックス（getShellExecutionSandbox）が有効なときはスキルコマンドを
+  // 'not yet supported' エラーで拒否し、その前に副作用を一切起こさないことを検証する:
+  // - .qwen ディレクトリ（引数ファイル置き場）を作らない
+  // - 引数なし起動でも既存の引数ファイル（'prior authority'）を消したり上書きしたりしない
+  // - allowedTools の権限付与・フック登録・review ワークフロー有効化を行わない
+  // process.chdir で一時ディレクトリへ移動し、実リポジトリにファイルを残さないようにしている。
   it('rejects sandbox skill invocation before side effects or argument writes and removal', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'sandbox-bundled-skill-'));
     const cwd = process.cwd();
@@ -114,6 +141,8 @@ describe('BundledSkillLoader', () => {
     }
   });
 
+  // 【補足】以下 3 テスト: config が null、SkillManager が無い、bare モード（最小構成で起動）の場合は
+  // 空配列を返すことを検証。bare モードでは listSkills 自体を呼ばない（無駄なスキル探索をしない）。
   it('should return empty array when config is null', async () => {
     const loader = new BundledSkillLoader(null);
     const commands = await loader.loadCommands(signal);
@@ -143,6 +172,9 @@ describe('BundledSkillLoader', () => {
     expect(mockSkillManager.listSkills).not.toHaveBeenCalled();
   });
 
+  // 【補足】以下 3 テスト: スキル定義のメタ情報がスラッシュコマンドへ引き継がれることを検証。
+  // argumentHint（補完時に表示する引数ヒント）、userInvocable（ユーザーが / で呼べるか、既定 true）。
+  // userInvocable: false でも modelInvocable（モデルが Skill ツール経由で呼べるか）は true のまま。
   it('should propagate argumentHint from bundled skills to slash commands', async () => {
     const skill = makeSkill({ argumentHint: '[topic]' });
     mockSkillManager.listSkills.mockResolvedValue([skill]);
@@ -174,6 +206,8 @@ describe('BundledSkillLoader', () => {
     expect(commands[0]?.modelInvocable).toBe(true);
   });
 
+  // 【補足】基本ケース: 同梱スキル 1 件が name/description を保ったまま CommandKind.SKILL のコマンドになり、
+  // SkillManager へは level: 'bundled' で問い合わせていることを検証する。
   it('should load bundled skills as slash commands', async () => {
     const skill = makeSkill();
     mockSkillManager.listSkills.mockResolvedValue([skill]);
@@ -195,6 +229,11 @@ describe('BundledSkillLoader', () => {
     // SkillManager.listSkills) and must NOT leak into the slash-completion
     // menu / `/help` ordering — typing `/` should keep its prior behavior
     // regardless of any skill's priority value.
+    //
+    // 日本語
+    // priority は意図的に `/skills` の一覧表示（SkillManager.listSkills でソート）だけに適用するもので、
+    // スラッシュ補完メニューや `/help` の並び順に漏れてはならない。スキルの priority 値に関係なく、
+    // `/` を入力したときの挙動は従来どおりであるべき。
     const skill = makeSkill({ priority: 42 });
     mockSkillManager.listSkills.mockResolvedValue([skill]);
 

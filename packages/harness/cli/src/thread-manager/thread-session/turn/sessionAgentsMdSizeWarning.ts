@@ -9,7 +9,18 @@
  * AGENTS.md 体积超限的瞬时状态桥：把 `AgentsMdSizeEvaluated` 通知成体积告警。
  * 门禁：init 之后、本会话、`notifyWarning` 不为 false、已越阈值且加载状态为
  * complete/partial；帧体字段是对宿主的 wire 契约。
+ *
+ * 日本語
+ * AGENTS.md のサイズ超過を伝える一時的な状態ブリッジ: `AgentsMdSizeEvaluated` イベントを
+ * サイズ警告として通知する。通知の条件（ゲート）: init の後であること、このセッションのイベントで
+ * あること、`notifyWarning` が false でないこと、しきい値を超えていること、読み込み状態が
+ * complete/partial であること。フレーム本体のフィールドはホストとのワイヤー契約である。
  */
+// 【補足】このファイルの役割: core のグローバルイベントバス（coreEvents）を購読し、AGENTS.md
+// （プロジェクトのメモリ/指示ファイル）が大きすぎてコンテキストを圧迫する場合に
+// `system/agents_md_size_warning` フレームをホストへ送る。
+// - 呼び出し元: thread-session/threadSession.ts（セッション開始時に installSessionAgentsMdSizeWarning()、
+//   init フレーム送出後に onInitialized()、終了時に dispose()）。
 
 import { randomUUID } from 'node:crypto';
 import {
@@ -32,8 +43,12 @@ export function installSessionAgentsMdSizeWarning(options: {
   readonly config: Config;
   readonly emit: (message: SDKAgentsMdSizeWarningMessage) => void;
 }): SessionAgentsMdSizeWarningBridge {
+  // 【補足】init フレームの前に警告を出すとホストが受け取れない（または順序が崩れる）ため、
+  // onInitialized() が呼ばれるまではイベントを受けても送らない。その時点の状態は onInitialized() で改めて送る。
   let initialized = false;
 
+  // 【補足】publish: スナップショットがしきい値超過かつ complete/partial の時だけフレームを送る。
+  // `?.` はオプショナルチェーンで、snapshot が undefined なら thresholdReached も undefined（偽）になる。
   const publish = (snapshot?: AgentsMdSizeSnapshot): void => {
     if (
       !snapshot?.thresholdReached ||
@@ -57,6 +72,8 @@ export function installSessionAgentsMdSizeWarning(options: {
     });
   };
 
+  // 【補足】coreEvents はプロセス全体で共有されるイベントバスなので、payload.sessionId で
+  // 自セッションのイベントだけに絞る。購読は dispose() で必ず解除する（解除しないとリークする）。
   const handle = (payload: AgentsMdSizeEvaluatedPayload): void => {
     if (
       initialized &&

@@ -365,6 +365,8 @@ describe('useManagedSideQueries', () => {
     expect(current.open).toBeUndefined();
   });
 
+  // 【補足】サーバーが既存の結果を再利用して返したが、その source.mainInputBoundary（2）が現在の
+  // 境界（3）より古い場合、古い要約なので表示しないことを確認する。
   it('does not display a reused automatic result captured before the current main-input boundary', async () => {
     vi.mocked(api.create).mockResolvedValue({
       ...sideQuery,

@@ -26,7 +26,7 @@
  */
 
 // Identity
-// 識別情報
+// 製品の識別情報（名前・CLI 名など）
 
 /** Qwen Code display name, used in copy and titles. （Qwen Code の表示名。文言やタイトルで使う） */
 export const BRAND_NAME = process.env['BRAND_NAME'] || 'Qwen Code';
@@ -110,7 +110,7 @@ export const BRAND_PLUGIN_META_DIR =
   process.env['BRAND_PLUGIN_META_DIR'] || '.qwen-plugin';
 
 // Environment variable names
-// 環境変数名
+// 環境変数の名前
 
 /** Environment variable prefix. Defaults to `QWEN_`. （環境変数名の接頭辞。既定は `QWEN_`） */
 export const BRAND_ENV_PREFIX = process.env['BRAND_ENV_PREFIX'] || 'QWEN_';
@@ -206,7 +206,7 @@ export const ENV_INTEGRATION_TEST = E('CLI_INTEGRATION_TEST');
 /** Parent CLI pid inherited by managed shells for self-termination guards. （管理下のシェルが継承する親 CLI のプロセス ID。自己終了ガードに使う） */
 export const ENV_PID = E('PID');
 
-// 【補足】システムプロンプトを Markdown ファイルとして書き出す（デバッグ用）指定と思われる【推測】。
+// 【補足】設定されていると、最終的なシステムプロンプトを指定ファイルへ書き出す（prompts/utils.ts 参照。デバッグ用）。
 export const ENV_WRITE_SYSTEM_MD = E('WRITE_SYSTEM_MD');
 
 // 【補足】Git worktree の処理が済んでいるか・その情報を、子プロセス（再起動した CLI 等）へ引き継ぐための環境変数。
@@ -368,6 +368,11 @@ export const ENV_DISABLE_EXPLORE_PLAN_AGENTS = E('DISABLE_EXPLORE_PLAN_AGENTS');
  * Suppresses automatic `Explore`/`Plan` subagent guidance in both the main
  * system prompt and plan-mode reminders. Explicit Agent calls remain available.
  * Truthy: `1` / `true` / `yes` / `on`.
+ *
+ * 日本語
+ * メインのシステムプロンプトと plan モードのリマインダーの両方で、`Explore`/`Plan` サブエージェントを
+ * 自動で使うよう促す案内を出さないようにする。Agent ツールを明示的に呼ぶことは引き続き可能。
+ * 真とみなす値: `1` / `true` / `yes` / `on`。
  */
 export function areExplorePlanAgentsDisabled(): boolean {
   return parseOptionalBooleanEnv(ENV_DISABLE_EXPLORE_PLAN_AGENTS) === true;
@@ -380,13 +385,15 @@ export const ENV_PLUGIN_ZIP_CACHE = E('PLUGIN_ZIP_CACHE');
 export const ENV_SESSION_STATE_PLAINTEXT = E('SESSION_STATE_PLAINTEXT');
 export const ENV_EXPOSE_TOKEN_USAGE = E('EXPOSE_TOKEN_USAGE');
 export const ENV_EXPOSE_REQUEST_ID = E('EXPOSE_REQUEST_ID');
+// 【補足】以下はプロセスの役割、親プロセスの画面種別（surface）、親タスク/タスク ID、リモートワーカーとして
+// 動作しているかなど、親プロセスから子プロセス（ワーカー等）へ実行文脈を引き継ぐための環境変数。
 export const ENV_RUNTIME_ROLE = E('RUNTIME_ROLE');
 export const ENV_PARENT_SURFACE = E('PARENT_SURFACE');
 export const ENV_CLI_PARENT_SURFACE = E('CLI_PARENT_SURFACE');
 export const ENV_PARENT_TASK_ID = E('PARENT_TASK_ID');
 export const ENV_TASK_ID = E('TASK_ID');
 export const ENV_REMOTE_WORKER = E('REMOTE_WORKER');
-/** Initial working directory for the CLI Worker. */
+/** Initial working directory for the CLI Worker. （CLI ワーカーの初期作業ディレクトリ） */
 export const ENV_WORKER_CWD = E('WORKER_CWD');
 export const ENV_GIT_BASH_PATH = E('GIT_BASH_PATH');
 export const ENV_BASH_PATH = E('BASH_PATH');
@@ -401,12 +408,19 @@ export const ENV_REPEATED_TOOL_CALL_THRESHOLD = E(
 );
 export const ENV_REMOTE_CONTROL_SERVER = E('REMOTE_CONTROL_SERVER');
 
+// 【補足】機能フラグ用環境変数の接頭辞（例: QWEN_FEATURE_CONTEXT_WINDOW_SELECTION）。
+// config/feature-flags.ts の isFeatureOpen() や config-service/features/codebaseBackflow.ts が使う。
 export const ENV_FEATURE_PREFIX = E('FEATURE_');
 
 /**
  * Path of the Unix Domain Socket this session listens on for cross-session peer
  * messages. Written by the session itself once the bind succeeds; peers read it
  * out of the session registry, not out of this variable.
+ *
+ * 日本語
+ * このセッションがセッション間のピアメッセージ（他のセッションとのやり取り）を待ち受ける
+ * Unix ドメインソケットのパス。バインドに成功した時点でセッション自身が書き込む。相手側のセッションは
+ * この変数ではなく、セッションレジストリからこのパスを読む。
  */
 export const ENV_MESSAGING_SOCKET = E('MESSAGING_SOCKET');
 
@@ -416,6 +430,14 @@ export const ENV_MESSAGING_SOCKET = E('MESSAGING_SOCKET');
  *
  * Provenance only — it selects a default inbound policy and must never be
  * treated as authentication. See docs/designs/2026-08-08-cross-session-peer-messaging.md §6.8.
+ *
+ * 日本語
+ * ルートセッションが生成し、すべての子孫プロセスに引き継がれるランダムなトークン。
+ * このトークンを提示した相手は、自分自身の子孫プロセスであると分かる。
+ *
+ * これは出自（provenance）を示すだけで、受信時の既定ポリシーを選ぶために使う。認証として扱っては
+ * ならない。docs/designs/2026-08-08-cross-session-peer-messaging.md §6.8 を参照。
+ * 【注意: 実装との差異】参照先の設計ドキュメントは現在のリポジトリ（docs/designs/ と docs/design/ のどちら）にも存在しない。
  */
 export const ENV_MESSAGING_SELF_TOKEN = E('MESSAGING_SELF_TOKEN');
 
@@ -424,47 +446,65 @@ export const ENV_MESSAGING_SELF_TOKEN = E('MESSAGING_SELF_TOKEN');
  *
  * `0` means no deadline. Intended for tests and automation that need a shorter
  * or longer wait than the four settings values offer.
+ *
+ * 日本語
+ * 設定 `general.dialogExpiry` を、明示的なミリ秒単位の期限で上書きする。
+ *
+ * `0` は期限なしを意味する。設定で選べる 4 つの値より短い、または長い待ち時間が必要な
+ * テストや自動化向け。
  */
 export const ENV_USER_DIALOG_TIMEOUT_MS = E('USER_DIALOG_TIMEOUT_MS');
 
+// 【補足】クライアント識別情報の既定値（環境変数で上書きされない場合に getClientMetadata() が使う）。
 export const DEFAULT_CLIENT_TYPE = '5';
 export const DEFAULT_BUSINESS_PRODUCT = 'cli';
 export const DEFAULT_BUSINESS_TYPE = 'agent';
 export const DEFAULT_SCENE = 'assistant';
 
 // Service identifiers
+// サービス識別子
 
-/** Keychain service prefix for secrets storage */
+/** Keychain service prefix for secrets storage （秘密情報の保存に使う、キーチェーンのサービス名の接頭辞） */
 export const BRAND_KEYCHAIN_PREFIX =
   process.env['BRAND_KEYCHAIN_PREFIX'] || 'qwen-code';
 
-/** MCP client identification name */
+/** MCP client identification name （MCP クライアントとして名乗る識別名） */
 export const BRAND_MCP_CLIENT_NAME =
   process.env['BRAND_MCP_CLIENT_NAME'] || 'qwen-code';
 
-/** OAuth service name */
+/** OAuth service name （OAuth のサービス名） */
 export const BRAND_OAUTH_SERVICE =
   process.env['BRAND_OAUTH_SERVICE'] || 'qwen-code-oauth';
 
-/** Environment marker inherited by child tools running inside Qwen Code. */
+/** Environment marker inherited by child tools running inside Qwen Code. （Qwen Code の中で動く子ツールが継承する環境変数マーカー） */
+// 【補足】シェルコマンド等の子プロセスが「Qwen Code から起動された」ことを検知できるようにするための変数名。
 export const BRAND_CLI_IDENTIFICATION_ENV_VAR =
   process.env['BRAND_CLI_IDENTIFICATION_ENV_VAR'] || 'QWEN_CODE';
 
 // Website
+// Web サイト
 
 /**
  * Product website origin. User-agent strings and user-facing links derive from
  * it; product entries supply their own site.
+ *
+ * 日本語
+ * 製品 Web サイトのオリジン。User-Agent 文字列やユーザー向けのリンクはここから導出される。
+ * 各製品のエントリーポイントは自分のサイトを指定する。
  */
 export const BRAND_WEBSITE_URL =
   process.env['BRAND_WEBSITE_URL'] || 'https://qwen.ai';
 
 // Environment access and client identity
+// 環境変数へのアクセスとクライアント識別
 
+// 【補足】環境変数を読むだけの薄いラッパー。読み取り箇所を 1 か所に集約し、テストや将来の差し替えをしやすくする意図と思われる【推測】。
 export function readBrandEnv(name: string): string | undefined {
   return process.env[name];
 }
 
+// 【補足】環境変数を正の安全な整数として読む。未設定・数値でない・0 以下・小数なら fallback を返す。
+// 注意: Number('') は 0 になるので、空文字列も fallback になる。
 export function positiveIntegerFromEnv(name: string, fallback: number): number {
   const raw = process.env[name];
   if (raw === undefined) return fallback;
@@ -472,7 +512,8 @@ export function positiveIntegerFromEnv(name: string, fallback: number): number {
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
 }
 
-/** Backend client identity. Scene selects the matching model-list entry. */
+/** Backend client identity. Scene selects the matching model-list entry. （バックエンドに送るクライアント識別情報。scene は対応するモデル一覧のエントリを選ぶのに使われる） */
+// 【補足】フィールド名はバックエンドの API 形式に合わせて snake_case。
 export interface ClientIdentify {
   client_type: string;
   business_product: string;
@@ -480,9 +521,12 @@ export interface ClientIdentify {
   scene: string;
 }
 
+// 【補足】デーモン（常駐プロセス）との握手（handshake）で一度だけ確定される製品名。未確定なら undefined。
 let configuredBusinessProduct: string | undefined;
 
-/** Daemon 握手后固定归因，Query 不能改写。 */
+/** Daemon 握手后固定归因，Query 不能改写。 （デーモンとの握手後に帰属（attribution）を固定する。クエリ側から書き換えることはできない） */
+// 【補足】同じ値での再設定は許すが、別の値で上書きしようとすると code: 'BUSINESS_PRODUCT_CONFLICT' 付きの例外を投げる。
+// `Object.assign(new Error(...), { code })` は Error オブジェクトに code プロパティを足す書き方（Java なら独自例外クラスを作るところ）。
 export function configureBusinessProduct(product: string): void {
   if (configuredBusinessProduct !== undefined && configuredBusinessProduct !== product) {
     throw Object.assign(new Error('Daemon business.product cannot be changed'), {
@@ -496,6 +540,7 @@ export function getConfiguredBusinessProduct(): string | undefined {
   return configuredBusinessProduct;
 }
 
+// 【補足】製品名と同様に、デーモンとの握手で一度だけ確定されるバージョン。異なる値での再設定は例外になる。
 let configuredBusinessVersion: string | undefined;
 
 export function configureBusinessVersion(version: string): void {
@@ -514,7 +559,8 @@ export function getConfiguredBusinessVersion(): string | undefined {
   return configuredBusinessVersion;
 }
 
-/** 读取客户端身份；推理请求的归因由当次 business 覆盖。 */
+/** 读取客户端身份；推理请求的归因由当次 business 覆盖。 （クライアント識別情報を読む。推論リクエストの帰属は、そのリクエストの business 情報で上書きされる） */
+// 【補足】各項目の優先順位は「環境変数 → 既定値」。business_product だけは、デーモン握手で確定した値が最優先。
 export function getClientMetadata(): ClientIdentify {
   return {
     client_type: process.env[ENV_CLIENT_TYPE] ?? DEFAULT_CLIENT_TYPE,

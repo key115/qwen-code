@@ -8,8 +8,23 @@ import { describe, it, expect } from 'vitest';
 import { isInertLicense, resolveTestScope } from './workspace-scope.js';
 import type { WorkspacePackage } from './workspaces.js';
 
+// 【補足】このファイルの役割: workspace-scope.ts の resolveTestScope() と isInertLicense() の単体テスト。
+// resolveTestScope() は `qwen review build-test` が「変更ファイル一覧から、どのワークスペースのテストを走らせるか」を
+// 決める純粋関数で、戻り値は { workspaces: 実行対象ディレクトリ（ソート済み）, caveat?: 範囲の限界を説明する注意書き }。
+// 検証している主な規則:
+//   1. 変更されたワークスペースと、その「逆依存（それを使う側）」の推移閉包を実行対象にする（依存先側へは広げない）。
+//   2. test スクリプトの無いパッケージは実行対象・分母から除く。
+//   3. どのワークスペースにも属さない影響ファイル（scripts/・ルート package.json・README 等）は caveat で開示する。
+//      ただし LICENSE 系・docs/ 配下・CI/CHANGELOG/ドットファイルは開示もしない（毎回出る注意は読み飛ばされるため）。
+//   4. 実行対象がテスト可能な総数の「半数を厳密に超える」と、絞り込みになっていない旨を caveat に書く。
+//   5. ルート package.json のテスト、読めないマニフェスト（skipped）、名前衝突などの特殊ケース。
+// ファイルシステムは使わず、WorkspacePackage の配列を直接組み立てて入力する。
+
+// 【補足】ワークスペースの glob（package.json の "workspaces" に相当）。多くのテストで共有する。
 const GLOBS = ['packages/*'];
 
+// 【補足】WorkspacePackage を短く作るテスト用ファクトリ。deps は依存するパッケージ名、scripts は定義済みの
+// npm スクリプト名（既定は ['test'] = テスト可能）。`({ ... })` は式としてオブジェクトリテラルを返すアロー関数の書き方。
 const p = (
   dir: string,
   name: string,
@@ -33,6 +48,7 @@ const PKGS: WorkspacePackage[] = [
 ];
 
 describe('resolveTestScope', () => {
+  // 【補足】最も基本的なケース: 依存関係の無いワークスペース 1 つだけの変更なら、そこだけが対象で caveat も無い。
   it('scopes a single-workspace diff to that workspace', () => {
     const scope = resolveTestScope({
       changed: ['packages/i1/src/a.ts'],
@@ -123,6 +139,8 @@ describe('resolveTestScope', () => {
     });
   });
 
+  // 【補足】どのワークスペースにも属さない影響ファイル（scripts/prepare.js）が混ざっても、ワークスペース側の
+  // 対象は通常どおり計算し、そのファイル名を caveat に挙げることを検証する。
   it('records a caveat for an influential file outside every workspace, and still runs the closure', () => {
     const scope = resolveTestScope({
       changed: ['packages/i1/src/a.ts', 'scripts/prepare.js'],
@@ -135,6 +153,7 @@ describe('resolveTestScope', () => {
     expect(scope.caveat).toContain('outside every workspace');
   });
 
+  // 【補足】ルートの package.json はテストスクリプト自体を定義するので、変更されれば caveat に挙げることを検証する。
   it('treats the root package.json as influential — it defines the test scripts themselves', () => {
     const scope = resolveTestScope({
       changed: ['package.json'],
@@ -197,6 +216,7 @@ describe('resolveTestScope', () => {
     expect(scope.caveat).toContain('README.md');
   });
 
+  // 【補足】LICENSE がコード変更と一緒に含まれていても、LICENSE 分の caveat は付かないことを検証する。
   it('lets a LICENSE ride along without a caveat', () => {
     const scope = resolveTestScope({
       changed: ['LICENSE', 'packages/i1/src/a.ts'],
@@ -250,6 +270,7 @@ describe('resolveTestScope', () => {
     expect(scope).toEqual({ workspaces: [] });
   });
 
+  // 【補足】ルート直下の文章（README.md）がコード変更と一緒にある場合、対象は絞り込んだまま caveat だけ付けることを検証する。
   it('keeps a prose file riding along scoped, but records the caveat', () => {
     const scope = resolveTestScope({
       changed: ['README.md', 'packages/i1/src/a.ts'],
@@ -275,6 +296,7 @@ describe('resolveTestScope', () => {
     expect(scope).toEqual({ workspaces: ['packages/i1'] });
   });
 
+  // 【補足】半数上限（half cap）の検証: 4 つ中 3 つ（core とその利用側 a, b）が対象になると「半数超」の caveat が付く。
   it('records a caveat when the closure covers more than half the TESTABLE workspaces', () => {
     const hub: WorkspacePackage[] = [
       p('packages/core', '@x/core'),
@@ -320,6 +342,7 @@ describe('resolveTestScope', () => {
     expect(scope.caveat).toContain('2 of 2 testable workspaces');
   });
 
+  // 【補足】境界値: 4 つ中 2 つ（ちょうど半数）では caveat を付けない（条件は「>」であって「>=」ではない）ことを検証する。
   it('stays clean at EXACTLY half — the cap is strictly more than half', () => {
     const half: WorkspacePackage[] = [
       p('packages/core', '@x/core'),
@@ -336,6 +359,9 @@ describe('resolveTestScope', () => {
     expect(scope).toEqual({ workspaces: ['packages/a', 'packages/core'] });
   });
 
+  // 【補足】総数が奇数（5）のときの境界: 3/5 は半数超で caveat あり、2/5 は caveat なし。
+  // 整数除算や切り捨ての誤り（例: 5/2 を 2 として比較）を検出するための検証。
+  // five(depsOfA) は a の依存だけを差し替えて 5 パッケージの構成を作るローカルヘルパー。
   it('pins the cap boundary at ODD counts — 3 of 5 is past half, 2 of 5 is not', () => {
     const five = (depsOfA: string[]): WorkspacePackage[] => [
       p('packages/core', '@x/core'),
@@ -388,6 +414,8 @@ describe('resolveTestScope', () => {
     expect(scope.caveat).toContain('packages/broken');
     expect(scope.caveat).toContain('does not parse');
     expect(scope.caveat).toContain('scripts/x.js');
+    // 【補足】`scope.caveat!` の `!` は非 null アサーション（non-null assertion）。型上 undefined の可能性がある値を
+    // 「ここでは必ずある」とコンパイラに伝える（実行時チェックはしない）。indexOf の比較で注意書きの順序を検証している。
     expect(scope.caveat!.indexOf('packages/broken')).toBeLessThan(
       scope.caveat!.indexOf('scripts/x.js'),
     );
@@ -399,6 +427,7 @@ describe('resolveTestScope', () => {
     // silently never does while the report claims every dependent was covered.
     // ルートの package.json にテストスクリプトがあり、変更されたワークスペースへの依存もあれば、他の利用側と同様にテストを実行する。
     // 外すと「利用側をすべてカバーした」と報告しながら、ルートのテストがずっと走らない。
+    // 【補足】rootPackage はワークスペース glob に含まれないルート package.json を表す任意入力。ディレクトリは '.'。
     const root = p('.', 'root', ['@x/core'], ['test']);
     const scope = resolveTestScope({
       changed: ['packages/core/src/a.ts'],
@@ -537,6 +566,8 @@ describe('resolveTestScope', () => {
     expect(scope.caveat).toBeUndefined();
   });
 
+  // 【補足】skipped（グラフに入れられなかったマニフェスト）が「後の glob に隠された（shadowed）」入れ子の形のとき、
+  // caveat がその形を具体的に名指しすることを検証する。
   it('names the glob-shadowed shape in the broken-graph caveat', () => {
     const scope = resolveTestScope({
       changed: ['packages/i1/src/a.ts'],
@@ -650,6 +681,7 @@ describe('resolveTestScope', () => {
     expect(scope.caveat).toContain('2 of 2 testable workspaces');
   });
 
+  // 【補足】変更ファイルが 0 件なら、対象は空で caveat も無いことを検証する。
   it('returns an empty scoped set for an empty diff', () => {
     const scope = resolveTestScope({
       changed: [],
@@ -661,6 +693,10 @@ describe('resolveTestScope', () => {
   });
 });
 
+// 【補足】isInertLicense(path) は「どのテストにも影響しえないライセンス系ファイルか」を判定する。true のファイルは
+// ワークスペース外にあっても caveat を出さない。誤って true にすると影響ファイルの開示漏れになるので、
+// true になるべきもの・なってはいけないものの両方を列挙して固定している。
+// `filter` の結果を期待配列と比べるのは、失敗時にどのパスが誤判定されたかがメッセージに出るようにするため。
 describe('isInertLicense', () => {
   it('is the license family — with and without suffixes or text extensions', () => {
     // Inert: extensionless license files and their suffixed/plural variants.

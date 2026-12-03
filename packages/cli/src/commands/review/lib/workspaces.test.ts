@@ -33,6 +33,18 @@ import {
   type WorkspacePackage,
 } from './workspaces.js';
 
+// 【補足】このファイルの役割: workspaces.ts（npm/pnpm ワークスペースの解析と依存グラフ計算）の単体テスト。
+// workspaces.ts は `qwen review build-test`（packages/cli/src/commands/review/build-test.ts、lib/npm-toolchain.ts）が
+// 「差分が触れたパッケージだけを、依存順に、利用側も含めてビルド・テストする」ための土台で、全パッケージのビルドが
+// レビューの期限内に終わらない問題を避ける目的で作られた。主な検証対象:
+//   - ファイル → 所属ワークスペースの判定（workspaceDirFor / isWorkspaceMember / isNegationExcluded）。
+//     npm と同じ「glob は記載順に評価し、最後に一致したものが勝つ」規則に従うか。
+//   - ルート package.json とメンバーの package.json の読み取り（readWorkspaceGlobs / readRootPackage /
+//     readWorkspacePackages）。壊れたマニフェストは例外にせず skipped として報告する。
+//   - スクリプト文字列の解析（scriptFansOut / chainsCommands / rootBuildFanOutScript / declaredBuildHeapMb）。
+//   - 依存グラフ（affectedWorkspaces / dependencyClosure / reverseDependencyClosure / buildSetFor）。
+// 純粋関数は文字列・配列で、ファイルを読む関数は mkdtempSync で作った一時ディレクトリで検証する。
+
 // This repo's own globs, in this repo's own order. The order is the point: npm
 // evaluates them in sequence and the last match wins.
 // このリポジトリで実際に使う glob とその順序。
@@ -45,7 +57,9 @@ const GLOBS = [
   '!packages/desktop',
 ];
 
+// 【補足】workspaceDirFor(file, globs) は、変更ファイルが属するワークスペースのディレクトリ（無ければ null）を返す。
 describe('workspaceDirFor', () => {
+  // 【補足】`packages/*` は 1 階層分だけに一致する（packages/cli/src/... は packages/cli に属する）ことを検証する。
   it('gives `packages/*` one path segment, not the whole subtree', () => {
     expect(
       workspaceDirFor('packages/cli/src/commands/review/submit.ts', GLOBS),
@@ -112,12 +126,14 @@ describe('workspaceDirFor', () => {
     expect(hasUnmodeledWorkspaceGlob(['./packages/*'])).toBe(false);
   });
 
+  // 【補足】README.md、integration-tests/、.github/ のようなどのワークスペースにも属さないファイルは null になる。
   it('returns null for a file inside no workspace', () => {
     expect(workspaceDirFor('README.md', GLOBS)).toBeNull();
     expect(workspaceDirFor('integration-tests/foo.test.ts', GLOBS)).toBeNull();
     expect(workspaceDirFor('.github/workflows/ci.yml', GLOBS)).toBeNull();
   });
 
+  // 【補足】ファイルパス側に `./` が付いていても同じ結果になることを検証する（上のテストは glob 側の `./`）。
   it('tolerates a `./` prefix', () => {
     expect(workspaceDirFor('./packages/cli/src/a.ts', GLOBS)).toBe(
       'packages/cli',
@@ -125,6 +141,8 @@ describe('workspaceDirFor', () => {
   });
 });
 
+// 【補足】readWorkspaceGlobs(root) はルート package.json の "workspaces" を読む。npm が受け付ける配列形式と
+// オブジェクト形式（{ packages: [...] }）の両方に対応し、無い・読めない場合は例外ではなく空配列を返すことを検証する。
 describe('readWorkspaceGlobs', () => {
   it('reads the array form', () => {
     const root = mkdtempSync(join(tmpdir(), 'ws-'));
@@ -155,6 +173,9 @@ describe('readWorkspaceGlobs', () => {
   });
 });
 
+// 【補足】readRootPackage(root) はルート package.json を dir '.' のパッケージとして返す。build か test スクリプトが
+// 無ければ（ビルド・テスト対象にならないので）null。読めない・中身が `null` の場合も例外にせず null を返す。
+// 戻り値の scriptsText はスクリプト本文で、後述の rootBuildFanOutScript / declaredBuildHeapMb が解析に使う。
 describe('readRootPackage', () => {
   it('returns the root as a single `.` package when it has a build/test script', () => {
     const root = mkdtempSync(join(tmpdir(), 'ws-'));
@@ -199,6 +220,8 @@ describe('readRootPackage', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  // 【補足】dependencies と devDependencies の両方を deps に集めることを検証する。`?.deps` はオプショナルチェーンで、
+  // 戻り値が null なら例外にせず undefined になる（Java の Optional.map に近い）。
   it('reads the declared dependencies — a root suite can depend on a workspace', () => {
     const root = mkdtempSync(join(tmpdir(), 'ws-'));
     writeFileSync(
@@ -215,6 +238,9 @@ describe('readRootPackage', () => {
   });
 });
 
+// 【補足】isNegationExcluded(file, globs) は「肯定の glob が一度は対象にしたが、否定 glob（`!...`）で除外された」
+// ファイルかを判定する。true なら resolveTestScope（workspace-scope.ts）は「実行しなかった」旨の軽い注意を出す。
+// 最初から対象外のファイルや、後の glob で再び含められたファイルは false になることも検証する。
 describe('isNegationExcluded', () => {
   it('is true when a positive glob claims the file but a negation excludes it', () => {
     expect(isNegationExcluded('packages/desktop/src/main.rs', GLOBS)).toBe(
@@ -253,6 +279,10 @@ describe('isNegationExcluded', () => {
   });
 });
 
+// 【補足】readWorkspacePackages(root) は glob を展開して各メンバーの package.json を読み、
+// { packages: 依存グラフに入れたメンバー, skipped: 読めなかった・グラフで表現できないメンバー } を返す。
+// skipped は resolveTestScope の caveat（「マニフェストが解析できない」等）として開示される。
+// 以下の setup/teardown/write は一時ディレクトリに疑似リポジトリを組み立てるローカルヘルパー。
 describe('readWorkspacePackages', () => {
   let root: string;
 
@@ -319,6 +349,8 @@ describe('readWorkspacePackages', () => {
     teardown();
   });
 
+  // 【補足】次の 2 テストは optionalDependencies / peerDependencies に書かれたメンバーも依存辺として集めることを
+  // 検証する。npm はこれらもリンクするので、落とすと逆依存（利用側）のテストが漏れる。
   it('collects optionalDependencies — npm links a workspace member listed there', () => {
     setup(['packages/*']);
     write('packages/core', { name: '@x/core' });
@@ -347,6 +379,7 @@ describe('readWorkspacePackages', () => {
     teardown();
   });
 
+  // 【補足】package.json の無いディレクトリ（assets 等）はメンバーではないので、skipped にも入れないことを検証する。
   it('ignores a dir with no manifest — npm does not treat it as a workspace', () => {
     setup(['packages/*']);
     write('packages/good', { name: '@x/good' });
@@ -356,6 +389,7 @@ describe('readWorkspacePackages', () => {
     teardown();
   });
 
+  // 【補足】否定 glob で除外されたディレクトリの壊れたマニフェストは、そもそも対象外なので skipped に入れない。
   it('ignores a broken manifest in a NEGATED dir — not a workspace, not our graph', () => {
     setup(['packages/*', '!packages/desktop']);
     write('packages/good', { name: '@x/good' });
@@ -366,6 +400,7 @@ describe('readWorkspacePackages', () => {
     teardown();
   });
 
+  // 【補足】`*` を含まない直接指定の glob（integrations/ctx）のマニフェストも検査対象になることを検証する。
   it('checks literally-listed workspace dirs too, not only starred bases', () => {
     setup(['packages/*', 'integrations/ctx']);
     write('integrations/ctx', '{ not json');
@@ -389,6 +424,7 @@ describe('readWorkspacePackages', () => {
     teardown();
   });
 
+  // 【補足】上のテストの対照: `*` が先で直接指定が後なら、直接指定が最後の一致として勝つのでメンバーとして残る。
   it('keeps the same literal member when the star comes FIRST', () => {
     setup(['packages/*', 'packages/foo/nested']);
     write('packages/foo', { name: '@x/foo' });
@@ -402,6 +438,7 @@ describe('readWorkspacePackages', () => {
     teardown();
   });
 
+  // 【補足】glob の展開時にも `./packages/*` を `packages/*` と同じに扱うことを検証する。
   it('expands ./-prefixed globs like their bare form', () => {
     setup(['./packages/*']);
     write('packages/good', { name: '@x/good' });
@@ -435,6 +472,10 @@ describe('readWorkspacePackages', () => {
   });
 });
 
+// 【補足】scriptFansOut(text) はスクリプト文字列が「全ワークスペースに展開（fan out）して実行する」コマンドか
+// （npm の --workspaces / -ws、pnpm の -r / --recursive）を判定する。true のルートテストは全体を 1 コマンドで
+// 再実行してしまうので、resolveTestScope では実行対象から外す（rootTestFansOut）。
+// 単数形の --workspace=... や --workspaces=false、データとして現れるフラグ、`rm -r` のような無関係な -r は false。
 describe('scriptFansOut', () => {
   it('detects --workspaces and the -ws/--ws shorthands', () => {
     for (const script of [
@@ -458,6 +499,7 @@ describe('scriptFansOut', () => {
     }
   });
 
+  // 【補足】引数の型は unknown（JSON から読んだ値をそのまま渡せるように）なので、文字列以外は false を返すことを検証する。
   it('is false for a non-string script', () => {
     expect(scriptFansOut(undefined)).toBe(false);
     expect(scriptFansOut(42)).toBe(false);
@@ -488,6 +530,8 @@ describe('scriptFansOut', () => {
   });
 });
 
+// 【補足】chainsCommands(text) はスクリプトが 2 つ目のコマンドを続けて実行するか（`&&`、`||`、`;`、`|`、`&`、改行）を
+// 判定する。fan-out コマンドの後ろにルート独自の処理が連結されている場合、スクリプト全体を省略できないため【推測】。
 describe('chainsCommands', () => {
   it('sees every way a script runs a second command', () => {
     for (const script of [
@@ -506,6 +550,12 @@ describe('chainsCommands', () => {
   });
 });
 
+// 【補足】rootBuildFanOutScript(root, buildScript) は、ルートの build が `node <file>` で委譲するローカルスクリプトの
+// 中身を読み、そこで全ワークスペースのビルド（pnpm -r 等）を実際に起動していればそのファイル名を返す（無ければ undefined）。
+// 検証の観点: コメントやログ文字列・条件式の中のフラグは数えない、node のフラグ（--require の値を含む）を読み飛ばす、
+// ルート外を指すパスやシンボリックリンク・巨大ファイル・ディレクトリは読まない、TypeScript（tsx）にも対応する。
+// withRoot は { 相対パス: 内容 } から一時ディレクトリに疑似リポジトリを作るヘルパー。
+// `Record<string, string>` は Java の Map<String, String> に相当するオブジェクト型。
 describe('rootBuildFanOutScript', () => {
   const withRoot = (files: Record<string, string>): string => {
     const root = mkdtempSync(join(tmpdir(), 'ws-'));
@@ -540,6 +590,7 @@ describe('rootBuildFanOutScript', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  // 【補足】委譲先がルート自身のソースをコンパイルするだけ（tsc）なら、fan-out ではないので undefined になる。
   it("is undefined for a build script that compiles the root's own sources", () => {
     const root = withRoot({
       'scripts/build.js': "execSync('tsc -p tsconfig.json');",
@@ -551,6 +602,8 @@ describe('rootBuildFanOutScript', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  // 【補足】行コメント・ブロックコメント・コードに密着したコメントの中の fan-out は数えず、URL の `//` のように
+  // コメントでない `//` の後ろにある実際の fan-out は数えることを検証する。
   it('does not count a fan-out that only a comment mentions', () => {
     const root = withRoot({
       'scripts/line.js': [
@@ -583,6 +636,8 @@ describe('rootBuildFanOutScript', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  // 【補足】`node --max-old-space-size=...` や `--import tsx/esm`、`--require ./hooks.js` のような node のフラグを
+  // 読み飛ばして本体のスクリプトを特定すること、`node -e` のインラインコードは対象外であることを検証する。
   it("steps over node's flags, a preload's value included, to the script itself", () => {
     const root = withRoot({
       'scripts/build.js': "execSync('corepack pnpm -r run build');",
@@ -604,6 +659,8 @@ describe('rootBuildFanOutScript', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  // 【補足】文字列中の glob（'packages/*/src' と 'scripts/**/*.js'）の `/*` と `*/` をブロックコメントと誤認し、
+  // その間の fan-out を消してしまわないことを検証する。
   it('sees a fan-out between two globs, whose `/*` and `*/` are not a comment', () => {
     const root = withRoot({
       'scripts/build.js': [
@@ -618,6 +675,8 @@ describe('rootBuildFanOutScript', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  // 【補足】セキュリティ上の境界の検証: `../`・絶対パス・ルート外を指すシンボリックリンクのスクリプトは読まず、
+  // 存在しない・未指定の場合も例外にせず undefined（fan-out なし）とする。
   it('reads nothing outside the root, and treats an unreadable script as no fan-out', () => {
     const parent = mkdtempSync(join(tmpdir(), 'ws-'));
     const root = join(parent, 'repo');
@@ -638,6 +697,7 @@ describe('rootBuildFanOutScript', () => {
     rmSync(parent, { recursive: true, force: true });
   });
 
+  // 【補足】ルート内に留まるシンボリックリンクは辿ること、スクリプトとしては大きすぎるファイル（約 1.2MB）は読まないことを検証する。
   it("follows a link that stays inside the root, and reads no file of more than a script's size", () => {
     const root = withRoot({
       'tools/build.js': "execSync('pnpm -r run build');",
@@ -656,6 +716,8 @@ describe('rootBuildFanOutScript', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  // 【補足】ログ出力の文字列・正規表現の後のコメント・argv の条件判定・配列で渡した argv は数えず、
+  // shell: true で実際に起動するコマンド文字列だけを fan-out と数えることを検証する。
   it('counts only a command the script runs, not text it prints or tests for', () => {
     const root = withRoot({
       'scripts/log.js': [
@@ -690,6 +752,8 @@ describe('rootBuildFanOutScript', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  // 【補足】.ts の委譲先（node / tsx で実行）を読むこと、値にパスを取るフラグ（--redirect-warnings warn.log）を
+  // 読み飛ばすこと、複数行のスクリプトでは各行を別コマンドとして調べることを検証する。
   it('reads a TypeScript hand-off, run by node or tsx, past a flag whose value is a path', () => {
     const root = withRoot({
       'scripts/build.ts': "execSync('pnpm -r run build');",
@@ -719,6 +783,10 @@ describe('rootBuildFanOutScript', () => {
   });
 });
 
+// 【補足】declaredBuildHeapMb(root) はルートの build スクリプトが NODE_OPTIONS で宣言する V8 ヒープ上限（MB）を返す。
+// 限定ビルドは各メンバーの build を直接実行してルートの設定を経由しないため、この値を引き継いで
+// ヒープ枯渇（packages/cli の tsc --build が既定の約 4GB を超える）を防ぐのに使われる。
+// rootWithBuild は build スクリプトだけを持つルート package.json を一時ディレクトリに作るヘルパー。
 describe('declaredBuildHeapMb', () => {
   const rootWithBuild = (build: string): string => {
     const root = mkdtempSync(join(tmpdir(), 'ws-'));
@@ -757,6 +825,8 @@ describe('declaredBuildHeapMb', () => {
     }
   });
 
+  // 【補足】複数の宣言があれば最大値を採ること、V8 が受け付ける `_` 区切りの綴りや `$NODE_OPTIONS` への追記形式も
+  // 読めることを検証する。`as const` は配列をタプル（各要素の型が固定された読み取り専用配列）として推論させる指定。
   it('takes the largest of several declarations, in any spelling V8 accepts', () => {
     for (const [build, mb] of [
       [
@@ -782,6 +852,8 @@ describe('declaredBuildHeapMb', () => {
   });
 });
 
+// 【補足】hasUnmodeledWorkspaceGlob(globs) は、この実装が扱える形（直接指定と末尾の `/*`）以外の glob が含まれるかを判定する。
+// true なら build-test は限定ビルドを諦めて別の経路にフォールバックする。
 describe('hasUnmodeledWorkspaceGlob', () => {
   it('is false for the shapes the walker models — literals and a trailing /*', () => {
     expect(hasUnmodeledWorkspaceGlob(GLOBS)).toBe(false);
@@ -801,6 +873,8 @@ describe('hasUnmodeledWorkspaceGlob', () => {
   });
 });
 
+// 【補足】affectedWorkspaces(changed, globs) は変更ファイル一覧から触れたワークスペースを重複なし・ソート済みで返す。
+// ドキュメントだけの差分では空配列で、それは「省略」ではなく「ビルド不要」という完全な答えであることも検証する。
 describe('affectedWorkspaces', () => {
   it('dedupes and sorts the workspaces a change set touches', () => {
     expect(
@@ -858,6 +932,8 @@ const PKGS: WorkspacePackage[] = [
   },
 ];
 
+// 【補足】dependencyClosure は依存先方向（自分が使うもの）だけの閉包を返し、利用側は含めないことを検証する。
+// 対照として buildSetFor は利用側も含めることを確かめている。
 describe('dependencyClosure', () => {
   it('takes what a package depends on, and none of its consumers', () => {
     expect(dependencyClosure(['packages/bridge'], PKGS)).toEqual([
@@ -870,7 +946,11 @@ describe('dependencyClosure', () => {
   });
 });
 
+// 【補足】buildSetFor(affected, packages, alsoBuild?) はビルドすべきパッケージを依存順（トポロジカルソート）で返す。
+// 対象 = 変更パッケージ + その利用側（逆依存閉包）+ それらの依存先。alsoBuild はコンパイラーが要求した追加の依存で、
+// 「変更されたコード」としては扱わず先頭に置く。
 describe('buildSetFor', () => {
+  // 【補足】依存先（core → bridge）が、それを必要とするパッケージ（leaf）より前に並ぶことを検証する。
   it('orders dependencies before the package that needs them', () => {
     const set = buildSetFor(['packages/leaf'], PKGS);
     expect(set.indexOf('packages/core')).toBeLessThan(
@@ -889,6 +969,7 @@ describe('buildSetFor', () => {
     );
   });
 
+  // 【補足】core を変更すると、それを（直接・間接に）使う bridge / leaf / other もビルド対象になることを検証する。
   it('builds the DEPENDENTS of a changed package — a break surfaces at their compile', () => {
     const set = buildSetFor(['packages/core'], PKGS);
     expect(set).toContain('packages/bridge');
@@ -929,6 +1010,7 @@ describe('buildSetFor', () => {
     );
   });
 
+  // 【補足】a ⇄ b の循環依存があっても無限ループせず、どちらも落とさずに返すことを検証する（順序は問わないので Set で比較）。
   it('terminates on a dependency cycle without dropping a package', () => {
     const cyclic: WorkspacePackage[] = [
       { dir: 'packages/a', name: '@x/a', scripts: ['build'], deps: ['@x/b'] },

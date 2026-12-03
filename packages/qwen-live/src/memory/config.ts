@@ -4,19 +4,40 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Live の「記憶（memory）」機能の設定型 MemoryConfig、その既定値、
+// および config.json の `memory` セクションを検証・マージする resolveMemoryConfig() を提供する。
+// - resolveMemoryConfig(): packages/qwen-live/src/config.ts の loadConfig() と、
+//   memory/service.ts の persistMemoryPreferences() から呼ばれる。
+// - initialMemoryConfig(): packages/qwen-live/src/init.ts（初期セットアップで config.json を作るとき）から呼ばれる。
+// - deriveMemoryBaseUrl(): packages/qwen-live/src/daemon.ts が Realtime の WebSocket エンドポイントから
+//   記憶用 LLM（OpenAI 互換 chat/completions・embeddings）の HTTP ベース URL を導出するのに使う。
+// 記憶機能の全体像: 会話を SQLite（node:sqlite）に記録し（recorder/session）、セッション終了後に LLM で
+// 長期記憶へ統合（updater）し、次のセッションの冒頭でプロンプトに差し込む（preload/render）。
+// 会話中は検索ツール（tools/retrieval）で過去の会話や画面観察（observer）を引ける。
+
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 
+// 【補足】記憶用 LLM への接続情報。apiKey が無い場合は Authorization ヘッダーを付けない。
 export interface MemoryConnection {
   baseUrl: string;
   apiKey?: string;
 }
 
+// 【補足】記憶モジュール全体で使う構造化ログ関数の型。event は 'memory.retrieve.failed' のような
+// ドット区切りのイベント名、details は付随情報（秘匿情報を入れない方針）。
 export type MemoryLogger = (
   event: string,
   details?: Record<string, unknown>,
 ) => void;
 
+// 【補足】記憶機能の全設定。サブセクションの意味:
+// - retrieve: 過去会話検索（全文検索 FTS + ベクトル検索の融合）とエンベディングの設定
+// - preload: セッション開始時に差し込む長期記憶（LTM）・短期記憶（STM）の選択と文字数上限
+// - updater: セッション終了後に会話を要約して LTM/STM を更新する LLM の設定
+// - observer: 画面（または カメラ）を定期的に観察して環境メモ（stm_env）を残す LLM の設定
+// - wm: ワーキングメモリ（会話中にモデル自身が更新するメモ）の件数・文字数上限
+// - segment: 会話ターンを検索単位の「セグメント」に区切る規則
 export interface MemoryConfig {
   enabled: boolean;
   dir: string;
@@ -85,6 +106,8 @@ export interface MemoryConfig {
   };
 }
 
+// 【補足】既定値。mergeMemoryConfig() はこのオブジェクトの「キーと値の型」をスキーマとして使うため、
+// ここに無いキーは config.json に書くと unknown key エラーになる。
 export const DEFAULT_MEMORY_CONFIG: MemoryConfig = {
   enabled: true,
   dir: '',
@@ -153,6 +176,9 @@ export const DEFAULT_MEMORY_CONFIG: MemoryConfig = {
   },
 };
 
+// 【補足】init（初期セットアップ）が config.json に書き出す memory セクションを作る。
+// observer.model を分割代入で取り除いている（`{ model: _model, ...observer }`）のは、
+// observer.model 未指定時に updater.model を引き継ぐ resolveMemoryConfig() の挙動を活かすため。
 export function initialMemoryConfig(enabled: boolean, model = 'qwen3.7-plus') {
   const defaults = structuredClone(DEFAULT_MEMORY_CONFIG);
   const { model: _model, ...observer } = defaults.observer;
@@ -164,6 +190,8 @@ export function initialMemoryConfig(enabled: boolean, model = 'qwen3.7-plus') {
   };
 }
 
+// 【補足】数値設定の検証ルール [最小値, 最大値, 整数のみか]。ラベル付きタプル型（labeled tuple）で、
+// 実体はただの配列。キーは 'retrieve.topK' のようなドット区切りパス。
 type NumericRule = readonly [
   minimum: number,
   maximum: number,
@@ -219,6 +247,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+// 【補足】既定値（defaults）をスキーマとして raw（ユーザー設定）を再帰的に検証・マージする。
+// - 未知のキー、null、型違い、数値の範囲外、制御文字入りの文字列はすべて例外（config ミスを早期に検出）。
+// - 値が無いキーは既定値で補う（`raw[key] ?? fallback`）。
+// - 文字列は trim し、dir / baseUrl / apiKeyEnv 以外は空文字を禁止する。
+// - invalid() の戻り値型 never は「必ず例外を投げて戻らない」ことを表す（Java には無い型）。
+// - 数値キーに対応する NUMBER_RULES が無いのは実装ミスなので、設定エラーとは別の例外にしている。
 function mergeMemoryConfig(
   defaults: Record<string, unknown>,
   raw: unknown,
@@ -276,6 +310,13 @@ function mergeMemoryConfig(
   return result;
 }
 
+// 【補足】config.json の memory セクションを最終的な MemoryConfig に解決する。手順:
+// 1. mergeMemoryConfig() で既定値とマージ・検証（`as unknown as` は型を強制的に読み替える二段キャスト）。
+// 2. defaultId がライブラリ ID として安全な形式（英数字・_・-、64 文字まで）か確認。
+// 3. observer.model 未指定なら updater.model を使う。
+// 4. updater/observer の baseUrl・apiKeyEnv の妥当性と組み合わせ（apiKeyEnv には baseUrl が必須）を確認。
+// 5. 項目間の大小関係（maxChars <= retrievedMaxChars など）を確認。
+// 6. dir を絶対パスに解決（~/ はホーム、相対パスは dataDir 基準、空なら <dataDir>/memories）。
 export function resolveMemoryConfig(
   raw: unknown,
   dataDir: string,
@@ -326,6 +367,8 @@ export function resolveMemoryConfig(
   return config;
 }
 
+// 【補足】記憶用エンドポイント URL の検証。http/https 以外や、URL に埋め込まれた認証情報・クエリ・
+// フラグメントを拒否する（API キーが URL 経由でログ等に漏れるのを防ぐ）。末尾の / を除いて返す。
 export function validateMemoryBaseUrl(value: string): string {
   const url = new URL(value);
   if (
@@ -342,6 +385,10 @@ export function validateMemoryBaseUrl(value: string): string {
   return url.toString().replace(/\/$/u, '');
 }
 
+// 【補足】Realtime の WebSocket エンドポイント（wss://…）から、同じホストの OpenAI 互換 HTTP エンドポイント
+// （https://…/compatible-mode/v1）を導出する。例:
+//   wss://dashscope.aliyuncs.com/api-ws/v1/realtime → https://dashscope.aliyuncs.com/compatible-mode/v1
+// パスに /compatible-mode/v1 が既に含まれていればその手前までを残す。
 export function deriveMemoryBaseUrl(realtimeEndpoint: string): string {
   const url = new URL(realtimeEndpoint);
   if (url.protocol === 'wss:') url.protocol = 'https:';

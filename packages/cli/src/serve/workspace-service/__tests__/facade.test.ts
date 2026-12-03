@@ -5079,6 +5079,7 @@ describe('createDaemonWorkspaceService', () => {
       );
     });
 
+    // 【補足】親の環境反映失敗、または子の設定再読み込みに失敗（configsFailed > 0）があれば 'failed' とすること。
     it('reports failed when the runtime environment or a child config is degraded', async () => {
       const invokeWorkspaceCommand = vi.fn().mockResolvedValue({
         configsRefreshed: 2,
@@ -5101,6 +5102,7 @@ describe('createDaemonWorkspaceService', () => {
       expect(invokeWorkspaceCommand).toHaveBeenCalledOnce();
     });
 
+    // 【補足】親の環境更新が例外で失敗しても、子への通知は省略せず行い、全体は 'failed' と報告すること。
     it('still refreshes the child when the parent environment reload rejects', async () => {
       const reloadDaemonEnv = vi
         .fn()
@@ -5119,6 +5121,7 @@ describe('createDaemonWorkspaceService', () => {
       expect(invokeWorkspaceCommand).toHaveBeenCalledOnce();
     });
 
+    // 【補足】'deferred' になるのは「子が居ない（SessionNotFoundError）かつ親の更新は成功」の場合だけ。
     it('reports deferred only when no child is live and the parent refresh succeeded', async () => {
       const invokeWorkspaceCommand = vi
         .fn()
@@ -5139,6 +5142,8 @@ describe('createDaemonWorkspaceService', () => {
       });
     });
 
+    // 【補足】子への通知中にチャネルが閉じた場合: 親の更新が成功していれば 'deferred'、
+    // 親も失敗していれば 'failed' になること（親の失敗が deferred に隠れないようにする）。
     it.each([
       { runtimeEnvironmentApplied: true, expectedStatus: 'deferred' },
       { runtimeEnvironmentApplied: false, expectedStatus: 'failed' },
@@ -5167,6 +5172,7 @@ describe('createDaemonWorkspaceService', () => {
       },
     );
 
+    // 【補足】親の更新中に世代が閉じたら、子への通知へ進まず世代クローズのエラーで中断すること。
     it('stops before the child when its runtime generation closes', async () => {
       let generationClosed = false;
       const assertGenerationOpen = vi.fn(() => {
@@ -5196,6 +5202,10 @@ describe('createDaemonWorkspaceService', () => {
     });
   });
 
+  // 【補足】ワークスペースのコンテキストファイル（QWEN.md）を空ファイルとして作成する initWorkspace。
+  // 実ファイルシステム（一時ディレクトリ）を使い、上書き可否の判定と、シンボリックリンク・ワークスペース外への
+  // パス脱出・作成中の競合（TOCTOU: 確認と使用の間の状態変化）に対する防御を検証する。
+  // 一部のテストは vi.spyOn で fs.lstat / fs.open を差し替え、通常は再現困難な競合状態を作る。
   describe('initWorkspace', () => {
     let tmpDir: string;
 
@@ -5207,6 +5217,7 @@ describe('createDaemonWorkspaceService', () => {
       await fs.rm(tmpDir, { recursive: true, force: true });
     });
 
+    // 【補足】ファイルが無ければ作成し、action: 'created' と作成先パスを返すこと。
     it('creates a new file and returns action=created', async () => {
       const publishWorkspaceEvent = vi.fn();
       const svc = createDaemonWorkspaceService(
@@ -5228,6 +5239,7 @@ describe('createDaemonWorkspaceService', () => {
       expect(stat.isFile()).toBe(true);
     });
 
+    // 【補足】世代チェックは冒頭と作成直前の 2 回行われ、2 回目で閉じていたらファイルを作らないこと（ENOENT のまま）。
     it('rechecks the runtime generation before creating the context file', async () => {
       let checks = 0;
       const svc = createDaemonWorkspaceService(
@@ -5252,6 +5264,7 @@ describe('createDaemonWorkspaceService', () => {
       );
     });
 
+    // 【補足】作成時に workspace_initialized イベント（パス・action・発信元）を発行すること。
     it('publishes workspace_initialized event on create', async () => {
       const publishWorkspaceEvent = vi.fn();
       const svc = createDaemonWorkspaceService(
@@ -5271,6 +5284,7 @@ describe('createDaemonWorkspaceService', () => {
       });
     });
 
+    // 【補足】既存ファイルが空白文字だけなら、実質空なので何もせず action: 'noop' を返すこと。
     it('returns noop when file exists but is whitespace-only', async () => {
       const target = path.join(tmpDir, 'QWEN.md');
       await fs.writeFile(target, '   \n  ', 'utf8');
@@ -5287,6 +5301,7 @@ describe('createDaemonWorkspaceService', () => {
       expect(result.action).toBe('noop');
     });
 
+    // 【補足】中身のある既存ファイルは、force 指定なしでは上書きせずエラー（already exists）にすること。
     it('throws when file has content and force is not set', async () => {
       const target = path.join(tmpDir, 'QWEN.md');
       await fs.writeFile(target, '# Hello', 'utf8');
@@ -5303,6 +5318,7 @@ describe('createDaemonWorkspaceService', () => {
       );
     });
 
+    // 【補足】force: true なら既存の中身を消して空ファイルにし、action: 'overwrote' を返すこと。
     it('overwrites existing file when force=true', async () => {
       const target = path.join(tmpDir, 'QWEN.md');
       await fs.writeFile(target, '# Existing content', 'utf8');
@@ -5321,6 +5337,7 @@ describe('createDaemonWorkspaceService', () => {
       expect(content).toBe('');
     });
 
+    // 【補足】セキュリティ: コンテキストファイル名が '../' でワークスペース外を指す場合は拒否すること（パストラバーサル対策）。
     it('throws for escaping filename', async () => {
       const svc = createDaemonWorkspaceService(
         makeDeps({
@@ -5334,6 +5351,7 @@ describe('createDaemonWorkspaceService', () => {
       );
     });
 
+    // 【補足】セキュリティ: 対象がシンボリックリンクなら、リンク先（任意の場所の可能性）を書き換えないよう拒否すること。
     it('throws when target is a symlink', async () => {
       const realFile = path.join(tmpDir, 'real.md');
       const linkFile = path.join(tmpDir, 'QWEN.md');
@@ -5350,6 +5368,8 @@ describe('createDaemonWorkspaceService', () => {
       await expect(svc.initWorkspace(makeCtx(), {})).rejects.toThrow(/symlink/);
     });
 
+    // 【補足】対象が通常ファイルでない（ディレクトリ・デバイス等）場合は拒否すること。実際に作るのは難しいので、
+    // fs.lstat をスパイし、対象パスの結果だけ Proxy で包んで isFile / isSymbolicLink を false に見せかけている。
     it('throws when target is a non-regular file', async () => {
       const target = path.join(tmpDir, 'QWEN.md');
       await fs.writeFile(target, '', 'utf8');
@@ -5383,6 +5403,7 @@ describe('createDaemonWorkspaceService', () => {
       }
     });
 
+    // 【補足】既存ファイルに中身があり force 未指定なら WorkspaceInitConflictError（下の英語コメント参照）。
     it('throws WorkspaceInitConflictError when existing file has content and force is unset', async () => {
       const svc = createDaemonWorkspaceService(
         makeDeps({
@@ -5393,17 +5414,32 @@ describe('createDaemonWorkspaceService', () => {
 
       // Create the file between the readFile ENOENT and the open('wx')
       // by pre-creating it — the 'wx' flag throws EEXIST atomically.
+      //
+      // 日本語
+      // readFile が ENOENT を返してから open('wx') するまでの間にファイルが作られた状況を、
+      // 事前作成で代用する — 'wx' フラグ（排他的作成）は EEXIST をアトミックに投げる。
       await fs.writeFile(path.join(tmpDir, 'QWEN.md'), '# content', 'utf8');
 
       // Since the file has content and force is not set, it throws
       // WorkspaceInitConflictError (not the race). To test the EEXIST
       // race, we'd need to inject between lstat and open — this verifies
       // the conflict guard at least.
+      //
+      // 日本語
+      // ファイルに中身があり force も指定されていないので、（競合ではなく）WorkspaceInitConflictError が投げられる。
+      // EEXIST の競合を本当に試すには lstat と open の間に割り込む必要がある — ここでは少なくとも
+      // 衝突ガードを検証している。
+      // 【注意: 実装との差異】テスト名・上のコメントは WorkspaceInitConflictError を挙げるが、
+      // 実際の assert はメッセージ /already exists/ の一致のみで、エラークラスまでは確認していない。
+      // EEXIST の競合そのものは次のテスト（fs.open をスパイ）で検証されている。
       await expect(svc.initWorkspace(makeCtx(), {})).rejects.toThrow(
         /already exists/,
       );
     });
 
+    // 【補足】新規作成の open('wx') が EEXIST（確認後に別プロセスが作った）になった場合、
+    // WorkspaceInitRaceError（「確認と作成の間に現れた」）を投げること。fs.open をスパイして競合を再現する。
+    // vi.restoreAllMocks() で finally 内でスパイを元に戻す。
     it('throws WorkspaceInitRaceError when fs.open hits EEXIST', async () => {
       const svc = createDaemonWorkspaceService(
         makeDeps({
@@ -5436,6 +5472,8 @@ describe('createDaemonWorkspaceService', () => {
       }
     });
 
+    // 【補足】上書き時は O_NOFOLLOW（シンボリックリンクを辿らない）付きの数値フラグで open するため、確認後に
+    // シンボリックリンクへ差し替えられていると ELOOP になる。その場合 WorkspaceInitSymlinkError を投げること。
     it('throws WorkspaceInitSymlinkError when overwrite open hits ELOOP', async () => {
       const target = path.join(tmpDir, 'QWEN.md');
       await fs.writeFile(target, '# existing content', 'utf8');
@@ -5474,6 +5512,7 @@ describe('createDaemonWorkspaceService', () => {
       }
     });
 
+    // 【補足】上書きの open 時点でファイルが消えていた（ENOENT、並行削除）場合も WorkspaceInitRaceError とすること。
     it('throws WorkspaceInitRaceError when overwrite open hits ENOENT', async () => {
       const target = path.join(tmpDir, 'QWEN.md');
       await fs.writeFile(target, '# existing content', 'utf8');
@@ -5512,8 +5551,11 @@ describe('createDaemonWorkspaceService', () => {
       }
     });
 
+    // 【補足】セキュリティ: ファイル名自体ではなく親ディレクトリ（docs）がワークスペース外へのシンボリックリンクの場合も、
+    // 実体パスを解決して拒否すること。
     it('parent symlink outside workspace is rejected', async () => {
       // Create a subdirectory that's actually a symlink to /tmp
+      // 実体は /tmp（OS の一時ディレクトリ）へのシンボリックリンクであるサブディレクトリを作る
       const docsLink = path.join(tmpDir, 'docs');
       await fs.symlink(os.tmpdir(), docsLink);
 

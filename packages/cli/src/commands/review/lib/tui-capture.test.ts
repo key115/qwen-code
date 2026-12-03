@@ -277,12 +277,16 @@ describe('captureServerName', () => {
   });
 });
 
+// 【補足】validGeometry(cols, rows) は --cols/--rows の値を検証し、{ ok: true } か { ok: false, reason } を返す
+// （判別可能なユニオン型。Java の sealed interface + record に近い）。許容範囲は cols 20〜500、rows 5〜200 の整数。
 describe('validGeometry', () => {
   it('accepts sane terminals and refuses the degenerate ones', () => {
     expect(validGeometry(80, 24).ok).toBe(true);
     expect(validGeometry(500, 200).ok).toBe(true);
     // The exact lower bounds are ACCEPTED — a `v < lo` → `v <= lo` mutation
     // would refuse a legal 20×5 capture with a self-contradictory message.
+    // 下限ちょうどの値は「受け入れる」。`v < lo` を `v <= lo` に変える変異があると、正当な 20×5 のキャプチャを
+    // 自己矛盾したメッセージで拒否してしまう。
     expect(validGeometry(20, 5).ok).toBe(true);
     for (const [c, r] of [
       [0, 24],
@@ -297,6 +301,9 @@ describe('validGeometry', () => {
       // the cols ones, an asymmetric mutant that drops `Number.isInteger`
       // from the rows check shipped green — and `new-session -y 24.5`
       // reaches real tmux, which is not a shape this command should send.
+      // rows 側にも非整数と NaN のケースが必要。cols 側だけだと、rows の検査から `Number.isInteger` を落とす
+      // 非対称な変異がテストを通過してしまった。しかも `new-session -y 24.5` は実際の tmux に届き、
+      // このコマンドが送るべき形ではない。
       [80, 24.5],
       [80, Number.NaN],
     ] as const) {
@@ -309,6 +316,10 @@ describe('validGeometry', () => {
     // The reason is user-facing: a flag-name swap once produced
     // "--rows must be an integer in [20, 500], got 10" for a --cols
     // violation — the caller then "fixes" the wrong flag.
+    // 理由文はユーザーに表示される。以前はフラグ名の取り違えで、--cols の違反に対して
+    // "--rows must be an integer in [20, 500], got 10" と出ていた。呼び出し側は間違ったフラグを「直して」しまう。
+    // 【補足】`if (!cols.ok)` は型ガード（narrowing）で、ok が false の分岐でだけ reason プロパティにアクセスできる。
+    // 末尾の toBe(false) は、if が素通りして何も検証しない事態を防ぐためのもの。
     const cols = validGeometry(10, 24);
     if (!cols.ok) expect(cols.reason).toContain('--cols');
     const rows = validGeometry(80, 1000);
@@ -324,6 +335,10 @@ describe('tmuxSupportsCaptureN', () => {
     // TO 3.1"; the 3.0a man page has no -N) — 3.0a/3.0b are TOO OLD, and
     // Ubuntu 20.04 ships 3.0a: accepting them would die mid-capture on the
     // unknown flag after paying for a server start.
+    // -N は 3.1 で追加された（上流の CHANGES では "CHANGES FROM 3.0a TO 3.1" に記載、3.0a の man ページに -N は無い）。
+    // 3.0a/3.0b は「古すぎる」。Ubuntu 20.04 は 3.0a を同梱しており、これを受け入れるとサーバー起動の手間を払った後で
+    // 未知のフラグによりキャプチャ途中で失敗する。
+    // 【補足】tmuxSupportsCaptureN(`tmux -V` の出力行) は true/false/undefined の 3 値を返す。
     for (const line of ['tmux 3.1', 'tmux 3.1b', 'tmux 3.3a', 'tmux 4.0']) {
       expect(tmuxSupportsCaptureN(line), `${line}`).toBe(true);
     }
@@ -338,11 +353,15 @@ describe('tmuxSupportsCaptureN', () => {
     }
     // Unparseable is undefined, not false: a version that cannot be named
     // is not a reason to refuse.
+    // 解析できない場合は false ではなく undefined。バージョンを特定できないことは拒否する理由にならない。
     expect(tmuxSupportsCaptureN('')).toBeUndefined();
     expect(tmuxSupportsCaptureN('no digits here')).toBeUndefined();
   });
 });
 
+// 【補足】tmuxPlan(opts) は tmux に渡す argv 群（start / capture / captureText / kill と sendKeys(key) 関数）を
+// 組み立てる純粋関数。ここでは実行せず、生成された配列の中身と順序を検証する。
+// 以下の `plan` は多くのテストが共有する既定の計画（80x24、cwd=/work）。
 describe('tmuxPlan — every call is scoped to the private server', () => {
   const plan = tmuxPlan({
     server: 'srv',
@@ -358,6 +377,8 @@ describe('tmuxPlan — every call is scoped to the private server', () => {
   it('carries -L on every call — start, capture, captureText, kill', () => {
     // One stray unscoped call is the entire isolation property gone: an
     // unscoped kill-server would kill the USER's tmux server.
+    // スコープ外の呼び出しが 1 つでも紛れれば分離の性質は丸ごと失われる。-L の無い kill-server は
+    // 「ユーザー自身の」tmux サーバーを殺してしまう。
     for (const argv of [
       plan.start,
       plan.capture,
@@ -372,6 +393,9 @@ describe('tmuxPlan — every call is scoped to the private server', () => {
     // global flags BEFORE the first command name, so a -L displaced past
     // the `;` separator dies "no server running" on real tmux while every
     // indexOf probe above stays green.
+    // start では存在だけでなく「位置」が重要。tmux はグローバルフラグを最初のコマンド名より前に要求するので、
+    // `;` 区切りの後ろへずれた -L は実際の tmux で "no server running" となって失敗するが、上の indexOf の検査は
+    // すべて通ったままになる。
     expect(plan.start.slice(2, 4)).toEqual(['-L', 'srv']);
   });
 
@@ -382,6 +406,10 @@ describe('tmuxPlan — every call is scoped to the private server', () => {
     // with `;`, because a session-less server exits the moment its first
     // client leaves — and it must run BEFORE the pane exists (measured:
     // tcsh as default-shell killed the holder instantly).
+    // -f /dev/null: これが無いと専用サーバーは ~/.tmux.conf を読み込む（実測: destroy-unattached が切り離された
+    // セッションを殺した）。default-shell の固定は new-session と「同じ」呼び出しに `;` で連結して載せる。
+    // セッションの無いサーバーは最初のクライアントが離れた瞬間に終了するからだ。またペインが存在する「前」に
+    // 実行されなければならない（実測: default-shell が tcsh だとホルダーが即座に死んだ）。
     expect(plan.start.slice(0, 2)).toEqual(['-f', '/dev/null']);
     const set = plan.start.indexOf('set-option');
     const sep = plan.start.indexOf(';');
@@ -397,6 +425,7 @@ describe('tmuxPlan — every call is scoped to the private server', () => {
     expect(news).toBeGreaterThan(sep);
   });
 
+  // 【補足】後片付けはセッション単位ではなくサーバー単位（kill-server）で行い、起動したものを全部回収することを検証する。
   it('kills the SERVER, not the session — reaping everything it started', () => {
     expect(plan.kill).toEqual(['-L', 'srv', 'kill-server']);
   });
@@ -405,6 +434,9 @@ describe('tmuxPlan — every call is scoped to the private server', () => {
     // Without `--`, tmux consumes a dash-leading token as a send-keys flag:
     // measured, `send-keys -t cap -l` exits 0 and types NOTHING — silent
     // evidence corruption. `--` makes every token a key, verbatim.
+    // `--` が無いと、tmux はダッシュで始まるトークンを send-keys のフラグとして消費する。実測では
+    // `send-keys -t cap -l` が終了コード 0 で何も入力しない。証拠が黙って壊れる。`--` があれば全トークンがそのままキーになる。
+    // 【補足】`=cap:` の `=` は tmux のターゲット指定で「名前の完全一致」を意味する（前方一致による誤爆を防ぐ）。
     expect(plan.sendKeys('C-c')).toEqual([
       '-L',
       'srv',
@@ -417,6 +449,8 @@ describe('tmuxPlan — every call is scoped to the private server', () => {
     // Full array, not just the last element: the C-c pin above cannot
     // discriminate a mutant that drops `--` for DASH-LEADING tokens only,
     // and leaving the last-element check alone shipped exactly that.
+    // 最後の要素だけでなく配列全体を比べる。上の C-c の固定では「ダッシュで始まるトークンのときだけ `--` を落とす」
+    // 変異を区別できず、最後の要素だけを見る検査のままにしていたら、まさにその変異が出荷された。
     expect(plan.sendKeys('-l')).toEqual([
       '-L',
       'srv',
@@ -435,14 +469,24 @@ describe('tmuxPlan — every call is scoped to the private server', () => {
     // `x` (exit 0, no warning), and `-c '/tmp/foo;'` turned the cwd element
     // into a command boundary and failed with a misleading socket error;
     // `\;` round-trips (pane_current_path came back `/tmp/foo;`).
+    // tmux のクライアントは、末尾が `;` の argv 要素をディスパッチ前に別コマンドとして分割する。`--` はオプション
+    // 解析を終わらせるが、その分割処理には届かない。tmux 3.3a での実測: `send-keys -- 'x;'` は `x` だけを入力し
+    // （終了コード 0、警告なし）、`-c '/tmp/foo;'` は cwd 要素をコマンド境界に変えて紛らわしいソケットエラーで失敗した。
+    // `\;` なら往復で保たれる（pane_current_path は `/tmp/foo;` と返った）。
+    // 【補足】`.at(-1)` は配列の末尾要素を返す（負のインデックスは末尾から数える）。
+    // TS のソース上の '\\;' は実際の文字列では `\;`（バックスラッシュ 1 個 + セミコロン）。
     expect(plan.sendKeys('x;').at(-1)).toBe('x\\;');
     expect(plan.sendKeys(';').at(-1)).toBe('\\;');
     // Mid-string is literal to tmux already and passes through.
+    // 文字列途中の `;` は tmux にとって元々リテラルなので、そのまま通す。
     expect(plan.sendKeys('a;b').at(-1)).toBe('a;b');
     // A token that ALREADY ends in `\;` still gets escaped: tmux consumes
     // that backslash (measured on 3.3a — the token `x\;` types `x;`, and
     // `x\\;` types `x\;`), and nothing escapes these values upstream, so
     // treating it as already-escaped silently typed the wrong keys.
+    // 既に `\;` で終わるトークンもエスケープする。tmux はそのバックスラッシュを消費する（3.3a で実測: トークン `x\;` は
+    // `x;` を、`x\\;` は `x\;` を入力する）うえ、これらの値は上流のどこでもエスケープされない。だから
+    // 「エスケープ済み」とみなすと、黙って間違ったキーを入力していた。
     expect(plan.sendKeys('q\\;').at(-1)).toBe('q\\\\;');
     const withCwd = tmuxPlan({
       server: 'srv',
@@ -463,6 +507,10 @@ describe('tmuxPlan — every call is scoped to the private server', () => {
     // started in `/tmp/fmt` — the PARENT — with exit 0 and the manifest
     // recording the literal path. `##` round-trips to a literal `#`
     // (verified), so a plain `#` in a dirname survives the doubling.
+    // tmux 3.3a と 3.4 で実測: `/tmp/fmt/#{session_name}` という実在ディレクトリは使用可否の検査を通ったが、
+    // ペインは親の `/tmp/fmt` で起動し、終了コードは 0、マニフェストには字句どおりのパスが記録された。
+    // `##` は往復でリテラルの `#` に戻る（確認済み）ので、ディレクトリ名中の普通の `#` も二重化して問題ない。
+    // 【補足】tmux は -c の開始ディレクトリを書式展開（`#{...}`）するため、`#` を `##` にしてリテラル扱いにさせる。
     const fmt = tmuxPlan({
       server: 'srv',
       session: 'cap',
@@ -497,6 +545,11 @@ describe('tmuxPlan — every call is scoped to the private server', () => {
     // three-character line came back with 17 phantom spaces. Trimming
     // understates a clipped right edge; padding INVENTS one, and the
     // command records the caveat as a degradation.
+    // 3.1〜3.2.x は各行をグリッドに割り当てたセル数まで空白で埋め、それを取り消す -T も無い。3.2a（Ubuntu 22.04 の同梱版）
+    // で実測すると、3 文字の行に 17 個の幻の空白が付いて返った。末尾を削る（trim）と右端の切れを過小評価するだけだが、
+    // 埋める（pad）と切れを「捏造」する。そのためコマンドはこの注意点を品質低下（degradation）として記録する。
+    // 【補足】captureTrailing オプションで -N の有無を切り替え、既定（未指定）は -N 付きであることも検証する。
+    // `{ ...opts, captureTrailing: false }` はスプレッド構文で opts を複製し 1 項目だけ上書きしたオブジェクトを作る。
     const opts = {
       server: 'srv',
       session: 'cap',
@@ -514,6 +567,7 @@ describe('tmuxPlan — every call is scoped to the private server', () => {
       '-N',
     );
     // Default stays -N: only the padding versions opt out.
+    // 既定は -N のまま。空白で埋めるバージョンだけが外す。
     expect(tmuxPlan(opts).capture).toContain('-N');
     expect(tmuxPadsWithCaptureN('tmux 3.2a')).toBe(true);
     expect(tmuxPadsWithCaptureN('tmux 3.1')).toBe(true);
@@ -521,12 +575,17 @@ describe('tmuxPlan — every call is scoped to the private server', () => {
     // which is the dangerous one: it drops -N and adds the degradation
     // caveat. The false side already pins letters, and this predicate's
     // own history includes a lettered-minor regression.
+    // 英字付きの 3.1 系（Debian 11 は 3.1c を同梱）を true 側で固定する。true 側こそ危険な側で、-N を外して
+    // 品質低下の注意点を加えるからだ。false 側は既に英字付きを固定しており、この判定関数自体にも英字付きマイナー版での
+    // 退行の履歴がある。
     for (const v of ['tmux 3.1a', 'tmux 3.1b', 'tmux 3.1c', 'tmux 3.2']) {
       expect(tmuxPadsWithCaptureN(v)).toBe(true);
     }
     // The documented range is exactly 3.1-3.2.x. 3.0.x answered true,
     // contradicting the sibling predicate (there is no `capture-pane -N`
     // before 3.1) and the version gate that refuses those hosts first.
+    // 文書化された範囲は厳密に 3.1〜3.2.x。以前は 3.0.x にも true を返しており、兄弟の判定関数（3.1 より前に
+    // `capture-pane -N` は無い）や、そうしたホストを先に拒否するバージョン検査と矛盾していた。
     for (const v of ['tmux 3.0', 'tmux 3.0a', 'tmux 3.0b']) {
       expect(tmuxPadsWithCaptureN(v)).toBe(false);
     }
@@ -544,6 +603,10 @@ describe('tmuxPlan — every call is scoped to the private server', () => {
     // those unwritten positions. The same probe on 3.3a shows no padding —
     // and passing -T there fails the call ('unknown flag -T', measured), so
     // the flag must follow the version.
+    // -N 単独では、行をそのグリッド行に「割り当て済み」のセル数まで空白で埋める。3.4 で実測すると、24 文字があった行を
+    // 消して `BBB` を書き直すと、`BBB` に幻の空白 4 個が付いて返った。これでは列や切れの判定が割り当て履歴を評価する
+    // ことになる。-T はまさにその未書き込みの位置を落とす。3.3a で同じ確認をすると空白埋めは無く、しかもそこで -T を
+    // 渡すと呼び出しが失敗する（'unknown flag -T'、実測）。だからフラグはバージョンに従わなければならない。
     const opts = {
       server: 'srv',
       session: 'cap',
@@ -558,6 +621,7 @@ describe('tmuxPlan — every call is scoped to the private server', () => {
     expect(trimmed.capture).toContain('-T');
     expect(trimmed.captureText).toContain('-T');
     // -N stays: the REAL trailing spaces are the evidence.
+    // -N は残す。「本物の」末尾空白は証拠だからだ。
     expect(trimmed.capture).toContain('-N');
     const old = tmuxPlan({ ...opts, captureTrim: false });
     expect(old.capture).not.toContain('-T');
@@ -570,6 +634,8 @@ describe('tmuxPlan — every call is scoped to the private server', () => {
     expect(tmuxSupportsCaptureT('tmux next')).toBeUndefined();
   });
 
+  // 【補足】起動するコマンド（ホルダースクリプト）が `--` の直後かつ argv の最後に置かれ、ダッシュで始まっても
+  // tmux のオプション解析（getopt）に食われないことを検証する。
   it('starts the command behind `--` so a dash-leading command is not getopt fodder', () => {
     const i = plan.start.indexOf('--');
     expect(i).toBeGreaterThan(-1);
@@ -582,6 +648,9 @@ describe('tmuxPlan — every call is scoped to the private server', () => {
     // ignored opts.cols/opts.rows and hardcoded them passed the whole
     // suite — and the fake-tmux seam tests too, since they drive the same
     // default. Distinct values are the only way to see it.
+    // このファイルの他の計画呼び出しはすべて 80x24 を使うので、opts.cols/opts.rows を無視して 80x24 を直書きした計画でも
+    // スイート全体が通ってしまう。偽 tmux を使う境界（seam）テストも同じ既定値で動くので同様だ。既定と異なる値を
+    // 使うことが、それを見抜く唯一の方法である。
     const p = tmuxPlan({
       server: 'srv',
       session: 'cap',
@@ -600,6 +669,9 @@ describe('tmuxPlan — every call is scoped to the private server', () => {
     // new-session and its `-s cap` are the join key every later call
     // targets via `-t cap` — dropping them would only fail the tmux-gated
     // integration tests, so they are pinned here too.
+    // new-session とその `-s cap` は、以降のすべての呼び出しが `-t cap` で狙う結合キーである。これを落としても
+    // 失敗するのは tmux が必要な統合テストだけなので、ここでも固定しておく。
+    // 【補足】-d は切り離し（detached）状態での起動、-x/-y は画面サイズ、-c は開始ディレクトリ。
     expect(plan.start).toContain('new-session');
     const s = plan.start.indexOf('-s');
     expect(plan.start[s + 1]).toBe('cap');
@@ -623,6 +695,19 @@ describe('tmuxPlan — every call is scoped to the private server', () => {
     // `trap : INT` so one C-c through the capture's own --keys path kills
     // neither the holder nor the server (measured: untrapped, pane →
     // session → server died before the capture).
+    // tmux の remain-on-exit が off だと、コマンドが終了した瞬間にセッションが破棄される（実測: 描画して終了する
+    // フィクスチャは 10 回中 0 回しかキャプチャできなかった）。シェルは 1 つではなく 2 つ。単一のシェルでは、
+    // `exit N`（あるいは `exec` や独自の `set -e`）で終わるコマンドが延命処理ごと道連れにする。実測では
+    // `printf ...; exit 0` で決定的に "no server running" になった。内側の sh が終了を吸収し、外側がペインを保持する。
+    // 保持処理は「独立した行」に置くので、コマンドの末尾（`;` や `#`）が無効化することはない。さらに `trap : INT` により、
+    // キャプチャ自身の --keys 経路から送られる 1 回の C-c で、ホルダーもサーバーも死なない（実測: trap が無いと
+    // ペイン → セッション → サーバーの順にキャプチャ前に死んだ）。
+    // 【補足】期待値のホルダースクリプトの各行:
+    //   1. `trap : INT QUIT` — 外側シェルが SIGINT/SIGQUIT で死なないようにする。
+    //   2. `( ... sleep 10800; kill -9 -$$ ) &` — 3 時間後にプロセスグループごと強制終了する見張り役（watchdog）。
+    //   3. `: > '/ready'` — 準備完了を知らせるセンチネルファイルを作る（呼び出し側がこれを待つ）。
+    //   4. `/bin/sh -c 'node cli.js'` — 対象コマンドを内側のシェルで実行する。
+    //   5. `while ... sleep 60` — コマンド終了後も最大 180 分ペインを保持する。
     expect(plan.start[plan.start.length - 1]).toBe(
       `trap : INT QUIT\n( trap '' INT QUIT; '/bin/sleep' 10800; kill -9 -$$ 2>/dev/null ) &\n: > '/ready'\n/bin/sh -c 'node cli.js'\ni=0; while [ $i -lt 180 ]; do '/bin/sleep' 60; i=$((i+1)); done`,
     );
@@ -647,6 +732,10 @@ describe('tmuxPlan — every call is scoped to the private server', () => {
     // independently ('→'\''): dropping esc() breaks the equality
     // (measured: the mutant produced a holder /bin/sh rejects with an
     // unmatched quote, while the structural assertions all stayed green).
+    // クォートは 1 層だけ。計画は tmux にホルダー「スクリプト」を渡し、その中の `/bin/sh -c '<command>'` の 1 行だけが
+    // コマンドをクォートする場所である。コマンド中のシングルクォートがそのクォートを閉じてはならない。期待値は、
+    // 独立に書いた同じ POSIX エスケープ規則（' → '\''）で「組み立てて」いる。esc() を落とすと等価性が崩れる
+    // （実測: その変異は /bin/sh がクォート不一致で拒否するホルダーを生成したが、構造的なアサーションはすべて通っていた）。
     const esc = (v: string): string => v.replaceAll("'", "'\\''");
     const cmd = `printf '%s' "it's"`;
     const inner = `/bin/sh -c '${esc(cmd)}'`;
@@ -664,6 +753,11 @@ describe('tmuxPlan — every call is scoped to the private server', () => {
     // SIGKILLing the pane process group: the window collapses to ~0ms and
     // the bounded three-hour hold with it. The caller resolves it once and
     // the plan embeds it, quoted like every other caller-supplied path.
+    // ペインは素の名前を自分が「継承した」PATH で解決する。3 行上の `/bin/sh` 固定が既に対処している危険と同じだ。
+    // tmux は見つかるが sleep は見つからない PATH の下では、見張り役の `sleep 10800` が数ミリ秒で終了コード 127 で終わり、
+    // そのまま `kill -9 -$$` に落ちてペインのプロセスグループを SIGKILL する。保持時間は約 0ms に潰れ、3 時間の上限付き
+    // 保持も一緒に失われる。呼び出し側が一度だけ解決し、計画はそれを埋め込む。他の呼び出し側提供のパスと同様にクォートする。
+    // 【補足】sleepBin に空白とシングルクォートを含むパスを渡し、エスケープされた形で埋め込まれることを確かめる。
     const p = tmuxPlan({
       server: 'srv',
       session: 'cap',
@@ -678,6 +772,7 @@ describe('tmuxPlan — every call is scoped to the private server', () => {
     expect(held).toContain(`'/opt/sl eep/sl'\\''eep' 10800`);
     expect(held).toContain(`'/opt/sl eep/sl'\\''eep' 60`);
     // No bare invocation survives anywhere in the script.
+    // スクリプトのどこにも素の名前での呼び出しが残らない。
     expect(held).not.toMatch(/(^|[^'])\bsleep 10800/);
     expect(held).not.toMatch(/(^|[^'])\bsleep 60/);
   });
@@ -691,6 +786,11 @@ describe('tmuxPlan — every call is scoped to the private server', () => {
     // escaping: this function takes the path from its caller, mkdtemp-style
     // parents are not guaranteed apostrophe-free, and the plan is pure —
     // it cannot know where the next caller's path comes from.
+    // ホルダーシェルはセンチネルの行を再解析するので、パスには「独自の」esc() が必要。エスケープされないアポストロフィが
+    // クォートを壊し、センチネル待ちの期限をまるごと使い切って tmux のせいにしていた（実測: 約 10 秒で終了コード 3。
+    // 呼び出し側がユーザーの --out からこのパスを作っていた頃）。今はシステムの一時ディレクトリの下に作られるが、それは
+    // エスケープをやめる理由にならない。この関数はパスを呼び出し側から受け取り、mkdtemp 風の親ディレクトリにアポストロフィ
+    // が無い保証はなく、計画は純粋関数なので次の呼び出し側のパスがどこから来るかを知りえない。
     const readyFile = "/evidence/ca'p/ready";
     const p = tmuxPlan({
       server: 'srv',
@@ -708,6 +808,8 @@ describe('tmuxPlan — every call is scoped to the private server', () => {
     // Single layer now: the plan hands tmux the SCRIPT itself (default-shell
     // is pinned to /bin/sh in the same invocation), so the trap lives at
     // layer 0 — QUIT included — and only the sentinel path needs escaping.
+    // 今は 1 層だけ。計画は tmux にスクリプトそのものを渡す（同じ呼び出しで default-shell を /bin/sh に固定している）ので、
+    // trap は第 0 層にあり（QUIT も含む）、エスケープが必要なのはセンチネルのパスだけである。
     expect(held).toBe(
       `trap : INT QUIT\n( trap '' INT QUIT; '/bin/sleep' 10800; kill -9 -$$ 2>/dev/null ) &\n: > '${esc(readyFile)}'\n${inner}\ni=0; while [ $i -lt 180 ]; do '/bin/sleep' 60; i=$((i+1)); done`,
     );
@@ -717,6 +819,9 @@ describe('tmuxPlan — every call is scoped to the private server', () => {
     // -J joins wraps and no -e keeps escapes out: a marker spanning a wrap
     // boundary or an SGR change can never match the physical frame
     // (measured: both miss forever).
+    // -J は折り返しを結合し、-e を付けないことでエスケープシーケンスを除く。物理的なフレームのままだと、折り返し境界や
+    // SGR（色・装飾）の変化をまたぐマーカーは決して一致しない（実測: どちらも永遠に見逃した）。
+    // 【補足】captureText は --until（指定文字列が画面に出るまで待つ）の照合用、capture は保存用の .ans 用。
     expect(plan.captureText).toEqual([
       '-L',
       'srv',
@@ -734,6 +839,9 @@ describe('tmuxPlan — every call is scoped to the private server', () => {
     // re-flows the pane, erasing the wrap structure a layout claim is about —
     // measured on the smoke capture, where -J turned a wrapped 100-char line
     // back into one long line.
+    // -e はエスケープシーケンス（freeze が必要とする）、-N は末尾空白（右端の切れは末尾空白が意味を持つ）。
+    // 意図的に -J は付けない。折り返しを結合するとペインが再流し込みされ、レイアウトに関する主張の対象である折り返し構造が
+    // 消える。スモークキャプチャで実測したところ、-J は折り返された 100 文字の行を 1 本の長い行に戻した。
     expect(plan.capture).toEqual([
       '-L',
       'srv',
@@ -747,12 +855,15 @@ describe('tmuxPlan — every call is scoped to the private server', () => {
   });
 });
 
+// 【補足】freezePlan(ans, png) が freeze（ANSI テキストを画像化する外部ツール）の argv を正しい順序で作ることを検証する。
 describe('freezePlan', () => {
   it('renders the .ans as ansi to the named output', () => {
     expect(freezePlan('/x/a.ans', '/x/a.png')).toEqual([
       // Generic monospace: freeze v0.2.2 rasterizes PNG with the system
       // default (measured proportional on a real Linux host), so a
       // column claim read off the pixels misdescribes the .ans.
+      // 汎用の monospace を指定する。freeze v0.2.2 は PNG をシステム既定フォントでラスタライズする（実際の Linux ホストで
+      // プロポーショナルフォントになると実測）ので、画素から読んだ列の主張が .ans の内容を誤って表してしまう。
       '--font.family',
       'monospace',
       '--language',

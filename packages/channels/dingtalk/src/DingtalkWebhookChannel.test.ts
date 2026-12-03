@@ -16,11 +16,25 @@ import {
   parseDingtalkWebhookConfig,
 } from './DingtalkWebhookChannel.js';
 
+// 【補足】このファイルの役割: DingtalkWebhookChannel.ts（DingTalk カスタムロボット Webhook への
+// 送信専用チャネル）の単体テスト。グローバル fetch をモックに差し替え、
+// - parseDingtalkWebhookConfig() による URL / 署名シークレットの厳格な検証
+// - deliverProactive()（ChannelBase の能動送信 API）→ sendMessage() → post() の送信内容・署名・
+//   エラー分類（transient / permanent）と、秘密情報（URL のトークンや署名シークレット）を漏らさないこと
+// - connect / disconnect のライフサイクル（中断・タイムアウト・実行中リクエストの drain）
+// を検証する。プロキシ経由の送信は DingtalkWebhookChannel.proxy.test.ts で実サーバーを使って検証する。
+
+// 【補足】テスト用の定数。WEBHOOK_URL の access_token と SIGNING_SECRET は「秘密」として扱われ、
+// エラーメッセージ等に含まれていないことを各テストで確認する。TARGET は ChannelBase.deliverProactive()
+// に渡す宛先（ChannelProactiveTarget）で、グループチャット（type: 'chat'）の固定 ID 'default'。
+// `'chat' as const` はリテラル型 'chat' として扱わせる指定（付けないと string 型に広がる）。
 const WEBHOOK_URL =
   'https://oapi.dingtalk.com/robot/send?access_token=private-token';
 const SIGNING_SECRET = 'SEC-test-signing-secret';
 const TARGET = { channelName: 'robot', type: 'chat' as const, id: 'default' };
 
+// 【補足】TestChannel: protected な宛先判定フック 3 種（配信先 / ループ / Webhook）をテストから
+// 呼べるようにする公開ラッパー。Java と同様、サブクラスからは protected メンバーにアクセスできる。
 class TestChannel extends DingtalkWebhookChannel {
   accepts(target: SessionTarget, source: 'delivery' | 'loop' | 'webhook') {
     if (source === 'delivery')
@@ -30,9 +44,15 @@ class TestChannel extends DingtalkWebhookChannel {
   }
 }
 
+// 【補足】channels: 作成したチャネルを記録し、afterEach でまとめて切断・drain する。
+// fetchMock: グローバル fetch の代役（`vi.fn<typeof fetch>()` で fetch と同じ型シグネチャを持たせる）。
 const channels: DingtalkWebhookChannel[] = [];
 const fetchMock = vi.fn<typeof fetch>();
 
+// 【補足】make: 最小限の ChannelConfig で TestChannel を作るヘルパー。extra で webhookUrl 以外の
+// 設定（signingSecret 等）を追加・上書きできる。bridge は newSession / prompt をモックした
+// EventEmitter で、送信専用チャネルがエージェント側（セッション作成やプロンプト送信）に一切
+// 触れないことを確認するために使う。
 function make(extra: Record<string, unknown> = {}) {
   const bridge = Object.assign(new EventEmitter(), {
     newSession: vi.fn(),
@@ -60,6 +80,9 @@ function make(extra: Record<string, unknown> = {}) {
   return { channel, bridge };
 }
 
+// 【補足】各テスト前に fetch を「常に errcode: 0（成功）を返す」既定動作にリセットしてグローバルに差し込み、
+// 各テスト後にチャネルを切断して実行中リクエストの完了を待ち、タイマーとグローバルを元に戻す。
+// `channels.splice(0)` は配列を空にしつつ取り出した要素を返す（後始末と同時にリストをクリア）。
 beforeEach(() => {
   fetchMock.mockReset();
   fetchMock.mockImplementation(async () => Response.json({ errcode: 0 }));
@@ -75,7 +98,14 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+// 【補足】設定の検証（parseDingtalkWebhookConfig）と connect() の副作用に関するテスト群。
 describe('DingTalk webhook configuration', () => {
+  // 【補足】不正な Webhook URL をすべて拒否し、エラーメッセージに入力値（トークン等の秘密）を含めず
+  // 固定文言だけを返すことを検証する（正規表現の ^...$ で完全一致を確認）。対象の例:
+  // 未設定・空・前後の空白/改行・未展開の環境変数（$UNRESOLVED_URL）・access_token なし/空/空白のみ・
+  // access_token の重複・余計なクエリ（古い sign）・フラグメント・http・ドメイン偽装
+  // （oapi.dingtalk.com.evil.test）・ポート指定・ユーザー情報付き・パス違い。
+  // いずれも「別ホストへトークンや本文を送ってしまう」「署名が二重になる」などの事故を防ぐための検証。
   it.each([
     undefined,
     '',
@@ -103,6 +133,9 @@ describe('DingTalk webhook configuration', () => {
     },
   );
 
+  // 【補足】任意項目の署名シークレットが指定された場合、空・空白のみ・前後に空白/改行あり・
+  // 文字列以外（数値、null）を拒否すること。前後の空白を黙って trim しないのは、署名計算に使う値が
+  // ユーザーの意図とずれるのを避けるため【推測】。
   it.each(['', '   ', ' secret ', `${SIGNING_SECRET}\n`, 42, null])(
     'rejects an invalid optional signing secret',
     (signingSecret) => {
@@ -114,6 +147,8 @@ describe('DingTalk webhook configuration', () => {
     },
   );
 
+  // 【補足】connect() はネットワークに出ず（資格情報の疎通確認もしない）、エージェント側の
+  // セッション作成やプロンプト送信も行わないことを確認する（設定検証だけで接続済みになる）。
   it('does not verify remote credentials or create a session while connecting', async () => {
     const { channel, bridge } = make();
     await channel.connect();
@@ -123,7 +158,13 @@ describe('DingTalk webhook configuration', () => {
   });
 });
 
+// 【補足】送信処理（post()）の内容・署名・応答解釈・エラー分類に関するテスト群。
 describe('DingTalk webhook delivery', () => {
+  // 【補足】ChannelBase.deliverProactive() という実際の能動送信の入口から送ると、
+  // POST・JSON ヘッダー・redirect: 'error'（リダイレクトでトークン付き URL を転送させない）・
+  // 中断用 signal 付きで、msgtype: 'markdown' の本文が 1 回だけ送られることを検証する。
+  // title は本文の 1 行目（Markdown 見出しなら記号を除いたもの）から抽出される（markdown.ts の extractTitle）。
+  // errcode は数値 0 でも文字列 '0' でも成功として扱う。絵文字・中国語などのマルチバイト文字も確認している。
   it.each([
     {
       errcode: 0,
@@ -160,6 +201,13 @@ describe('DingTalk webhook delivery', () => {
     },
   );
 
+  // 【補足】署名（DingTalk の「加签」）の検証。vi.setSystemTime で Date.now() を固定し、
+  // - クエリが access_token / sign / timestamp の 3 つだけで、シークレット自体は URL に含まれないこと
+  // - timestamp はミリ秒単位で、リクエストごとに現在時刻から作り直されること（使い回すと DingTalk が
+  //   古い署名として拒否するため）
+  // - sign が既知の期待値（HMAC-SHA256 の Base64）と一致し、Base64 の '=' が '%3D' にエンコードされること
+  // - 時刻が違えば sign も変わること
+  // を確認する。
   it('signs each request with fresh millisecond timestamp and query encoding', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(1_700_000_000_123);
@@ -190,6 +238,12 @@ describe('DingTalk webhook delivery', () => {
     );
   });
 
+  // 【補足】宛先の制限を検証する。
+  // - deliverProactive: チャネル名違い・個人宛て（type: 'user'）・ID 違い・URL を ID にしたもの、はすべて拒否。
+  // - 宛先判定フック: 'delivery'（配信先）は固定のグループ宛先だけ true、スレッド付きは false。
+  //   'loop'（エージェント実行結果の返信先）と 'webhook' は常に false（このチャネルは実行の起点にならない）。
+  // - sendMessage を直接呼んでも、ID 違い・空白のみの本文は拒否。
+  // いずれも fetch が呼ばれないこと（ネットワークに出る前に弾くこと）を確認する。
   it('accepts only its exact logical group target and excludes execution targets', async () => {
     const { channel } = make();
     await channel.connect();
@@ -220,6 +274,10 @@ describe('DingTalk webhook delivery', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  // 【補足】HTTP 200 でも本文の errcode が 0 以外なら拒否する（業務エラー）。分類は
+  // 310000 → permanent（再試行しても無駄）、410100（文字列でも数値として解釈）と -1 → transient（再試行可）。
+  // errmsg に URL・シークレット・本文を仕込み、エラーの message にも cause にも含まれないこと、
+  // 再試行せず fetch が 1 回だけであることを確認する。
   it.each([
     [310000, 'permanent'],
     ['410100', 'transient'],
@@ -245,6 +303,10 @@ describe('DingTalk webhook delivery', () => {
     },
   );
 
+  // 【補足】HTTP エラーの分類（interactive-card-client.ts の isRetryableDingtalkStatus を共用）:
+  // 400 / 403 は permanent、408 / 425 / 429 / 503 は transient。応答本文（秘密を仕込んである）は
+  // メッセージに含めず、チャネル内で自動再試行もしない（再試行の判断は呼び出し側に委ねる）。
+  // `as const` で配列を読み取り専用のタプル型にし、各要素の型（数値と 'permanent' 等のリテラル）を保つ。
   it.each([
     [400, 'permanent'],
     [403, 'permanent'],
@@ -270,6 +332,9 @@ describe('DingTalk webhook delivery', () => {
     },
   );
 
+  // 【補足】HTTP 200 だが本文が解釈できない場合（JSON でない・null・配列・errcode なし・真偽値・
+  // 小数・数字以外を含む文字列）は「無効な応答」として transient で拒否することを検証する。
+  // 送信自体は届いた可能性があるので permanent にはしない。
   it.each([
     'not-json',
     'null',
@@ -290,6 +355,9 @@ describe('DingTalk webhook delivery', () => {
     });
   });
 
+  // 【補足】応答本文の読み込み上限（16,384 バイト）の検証。ReadableStream で上限を 1 バイト超える
+  // 本文を返し、読み込みを打ち切ってストリームを cancel すること、エラーが transient の汎用文言で
+  // cause を持たない（本文に仕込んだ秘密を漏らさない）ことを確認する。
   it('bounds response reading and cancels an oversized body', async () => {
     const cancel = vi.fn();
     const body = new ReadableStream<Uint8Array>({
@@ -315,6 +383,9 @@ describe('DingTalk webhook delivery', () => {
     expect(cancel).toHaveBeenCalledOnce();
   });
 
+  // 【補足】25,000 文字の長文でもチャネル側で切り詰めずにそのまま送ること、fetch 自体の例外
+  // （メッセージに URL・シークレット・本文を含む）は汎用の transient エラーに置き換えて cause も付けないこと、
+  // 再試行しないことを検証する。
   it('does not truncate outgoing text or expose a transport exception', async () => {
     const text = 'x'.repeat(25_000);
     fetchMock.mockRejectedValueOnce(
@@ -335,7 +406,10 @@ describe('DingTalk webhook delivery', () => {
   });
 });
 
+// 【補足】connect / disconnect と実行中リクエストの中断・待機（drain）に関するテスト群。
 describe('DingTalk webhook lifecycle', () => {
+  // 【補足】stall: fetch を「応答を返さず、signal が abort されたら reject する」状態にする。
+  // 実際の fetch と同様に中断シグナル（AbortSignal）に反応するリクエストを再現する。
   function stall() {
     fetchMock.mockImplementation(
       (_url, options) =>
@@ -349,6 +423,9 @@ describe('DingTalk webhook lifecycle', () => {
     );
   }
 
+  // 【補足】connect() の完了前に disconnect() すると、connect は「cancelled」で reject され、
+  // 後から接続済みにならない（送信は「not ready」で拒否される）ことを確認する。
+  // connect() 内の世代番号（lifecycle）比較による競合防止の検証。
   it('does not become ready after disconnect interrupts startup', async () => {
     const { channel } = make();
     const connecting = channel.connect();
@@ -360,6 +437,11 @@ describe('DingTalk webhook lifecycle', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  // 【補足】(1) connect 前の送信は「not ready」で拒否され fetch も呼ばれないこと、
+  // (2) 接続後に応答が返らないリクエストは 15 秒で実際に abort され（fetch に渡した signal が aborted）、
+  // 「timed out; delivery may have been accepted」（相手側で受理済みの可能性あり）で reject されること。
+  // expect(...).rejects を先に作っておき、偽タイマーを進めてから await するのは、reject 前に
+  // ハンドラーを付けて未処理拒否（unhandled rejection）の警告を避けるため。
   it('requires readiness and aborts an actual pending request at its timeout', async () => {
     vi.useFakeTimers();
     const { channel } = make();

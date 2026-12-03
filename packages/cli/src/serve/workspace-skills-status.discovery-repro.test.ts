@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: スキル設定カタログの自動検出（createWorkspaceSkillsStatusProvider の
+// autoDiscover: true）を、モックではない本物の chokidar 監視と本物の HTTP ルートで再現・検証する
+// 再現（repro）テスト。外部（エディタやシェル）でスキルを作成したときに、子プロセス（ACP）が
+// 居なくても設定画面用 API に反映されるかを確かめる。
+// - routes/workspace-skills.ts の registerWorkspaceSkillsRoutes（/workspace/config/skills）と
+//   registerWorkspaceQualifiedSkillsRoutes（/workspaces/:id/config/skills）を express に登録し、
+//   supertest で実際に GET する。
+// 実時間で待つため、テストごとに 10 秒 / 45 秒のタイムアウトを指定している。
 import express from 'express';
 import request from 'supertest';
 import * as fs from 'node:fs/promises';
@@ -23,6 +31,8 @@ import {
 import { sendBridgeError } from './server/error-response.js';
 import { SkillInstallAttemptStore } from './skill-install-attempts.js';
 
+// 【補足】chokidar は本物の watch をそのまま呼びつつ、vi.fn で包んで呼び出し引数と戻り値
+// （作られた監視オブジェクト）を記録できるようにする。
 vi.mock('chokidar', async (importOriginal) => {
   const actual = await importOriginal<typeof import('chokidar')>();
   return { ...actual, watch: vi.fn(actual.watch) };
@@ -30,6 +40,10 @@ vi.mock('chokidar', async (importOriginal) => {
 
 afterEach(() => vi.unstubAllEnvs());
 
+// 【補足】起動時に存在しなかった親ディレクトリ（<workspace>/.qwen/skills）が後から作られた場合、
+// 次の再検証（1 秒以上経過後の読み取り）で本物の監視が張られ、その後のスキル追加イベントを
+// 実際に受け取れることを検証する。
+// subscriptions() は watch の呼び出し履歴から、対象ディレクトリ向けに返された監視オブジェクトを抜き出す。
 it('arms a real watcher after initially missing parent directories are created', async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'qwen-missing-roots-'));
   const workspace = path.join(root, 'workspace');
@@ -73,6 +87,12 @@ it('arms a real watcher after initially missing parent directories are created',
   }
 }, 10000);
 
+// 【補足】子プロセスが無い状態で、外部で作成したスキルが 2 つの設定ルート（ワークスペース無修飾版と
+// ワークスペース ID 修飾版）の両方に、最大 35 秒以内に現れることを検証する。
+// 1. 最初の GET では存在しない（initialized は true）。
+// 2. ディスクにスキルを作成し、snapshot()（毎回新規列挙）では即座に見えることを確認。
+// 3. 1 秒おきに両ルートを GET し、両方で見えるまで待つ（監視/定期再検証による反映）。
+// deps の mutate は何もしないミドルウェア、install/delete は呼ばれない想定なので例外を投げるスタブ。
 it('discovers externally created Skills through both config routes without a child', async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'qwen-15645-routes-'));
   const workspace = path.join(root, 'workspace');

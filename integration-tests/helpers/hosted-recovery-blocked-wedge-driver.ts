@@ -14,6 +14,26 @@
 // `hostedModelAttempt` journal commit with the model never called. The Java
 // side (HostedRecoveryWedgeGate) owns server/DB evidence and clears
 // session α's store rows; this driver then verifies β's turn completes.
+//
+// 日本語
+// Issue #13533 の指摘 A2 の再現ドライバー: A1 の連鎖が残した形を、本物の managed agent server + MariaDB に対して
+// 再生する。Session α の受理済みバックグラウンドシェルの開始はサーバーに届く。その後ドライバーのリレーが
+// reserve（予約）に 400 を 1 回だけ注入する — その reserve はサーバーに届かない — 一方、cancel、close_not_started、
+// recovery-blocked（回復待ち）のターンはすべて本番コードで動く。次に同じ Hosted Harness daemon 上で Session β の
+// 最初のターンを開始し、`hostedModelAttempt` のジャーナルコミット後にモデルが呼ばれないまま停止（wedge）するかを
+// 記録する。サーバー/DB 側の証拠は Java 側（HostedRecoveryWedgeGate）が担い、Session α のストア行を消去する。
+// その後このドライバーが β のターンが完了することを検証する。
+//
+// 【補足】このファイルの役割: managed-agent-server の HostedRecoveryWedgeGate.java と HostedBackgroundPublicationGate.java
+// が `node --import tsx ... hosted-recovery-blocked-wedge-driver.ts <config.json>` で起動する。config で動作（arm）を切り替える:
+// - control=true（direct）: 障害無しの対照実験。α も β も正常に完了することを確認（HOSTED_WEDGE_CONTROL_OK）。
+// - 既定（wedge arm）: α を回復待ちにしてから新規の β（必要なら γ）でプローブし、停止すれば証拠採取 → Java の消去後に回復を確認
+//   （HOSTED_RECOVERY_WEDGE_OK）、停止しなければ HOSTED_WEDGE_ABSENT。
+// - bPreloaded=true: β を先に作って健全なターンを 1 回済ませてから α を回復待ちにし、β の 2 回目をプローブする。
+// - arm='publication': バックグラウンドシェル / Monitor / フォアグラウンドの v3 公開レーンでの reserve・close の状態と、
+//   偽ダイジェストでの再送が拒否されることを固定する（HOSTED_BACKGROUND_PUBLICATION_OK）。
+// Java 側との連携はファイル経由: phaseFile（現在の段階名）、clearedFile（Java が α を消去した合図）、
+// wireFile（ストア通信の JSONL ログ）、evidenceDir / reportsDir（証拠ファイルと Node の診断レポート）。
 
 import { createHash, randomUUID } from 'node:crypto';
 import {
@@ -64,6 +84,9 @@ const config = JSON.parse(await readFile(process.argv[2], 'utf8')) as {
   }>;
 };
 
+// 【補足】daemon への認証トークンとダミーのケイパビリティダイジェスト。各セッションのプロンプトには固有のマーカー
+// （A_TURN_/B_TURN_/C_TURN_ + UUID）を入れ、フェイクモデルがどのセッションからの要求かを判別できるようにする。
+// direct（control=true）は障害を注入しない対照実験モード。
 const HOSTED_TOKEN = 'hosted-wedge-fixture-token';
 const HOSTED_DIGEST = `sha256:${'a'.repeat(64)}`;
 await mkdir(config.reportsDir, { recursive: true });
@@ -77,6 +100,8 @@ const bSession = config.sessions[1];
 const cSession = config.sessions[2];
 const direct = config.control === true;
 
+// 【補足】wire: ストア通信・モデル呼び出しを時刻付きで wireFile に 1 行 JSON で追記する（Java 側と事後解析で読む）。
+// phase: 現在の段階名を phaseFile に書き、標準出力にも PHASE=... を出す（Java 側がこれを見て次の操作に進む）。
 async function wire(entry: Record<string, unknown>) {
   await appendFile(
     config.wireFile,
@@ -89,6 +114,14 @@ async function phase(name: string) {
   console.log(`PHASE=${name}`);
 }
 
+// 【補足】このドライバー専用の Hosted Harness daemon 管理クラス（hosted-harness-process.ts の HostedHarnessProcess と
+// ほぼ同じだが、SIGUSR2 で Node の診断レポートを reportsDir に出せるよう --report-on-signal 付きで起動する点、
+// 失敗時に root を残せる点（keepRoot）が異なる）。start() の手順:
+// 1. 一時ホームに settings.json（フェイク OpenAI モデルを指す）を書く。
+// 2. 環境変数は PATH/HOME 等の最小限だけ引き継ぎ、HOME・QWEN_HOME・QWEN_RUNTIME_DIR 等を一時ホームに向ける
+//    （開発者の実環境の設定を読まないため）。
+// 3. `qwen serve --profile hosted-harness --port 0` を起動し、出力の待ち受け行からポートを取得する。
+// 4. /capabilities が 503 でなくなるまで待ち、bootId を取得する（以降のリクエストヘッダーに付ける）。
 class WedgeDaemon {
   root = '';
   baseUrl = '';
@@ -208,6 +241,7 @@ class WedgeDaemon {
     return this;
   }
 
+  // 【補足】Harness API 用の共通ヘッダー（Bearer トークン、プロトコル版、bootId、任意でクライアント ID）。
   headers(clientId?: string): Record<string, string> {
     return {
       Authorization: `Bearer ${HOSTED_TOKEN}`,
@@ -217,6 +251,7 @@ class WedgeDaemon {
     };
   }
 
+  // 【補足】daemon を呼び、期待ステータス以外なら daemon 出力付きで例外を投げ、JSON を返す。
   async json(
     route: string,
     clientId: string,
@@ -275,6 +310,14 @@ async function bytes(req: IncomingMessage) {
 // In-flight store requests get a requestId with a begin/end pair so a server
 // side that never answers still leaves a trace (a plain end-only log cannot
 // see the commit that hung mid-flight).
+//
+// 日本語
+// 透過的なストア中継。session-store / publication の通信を記録し、停止（wedge）箇所を操作名で特定できるようにする。
+// 要求ヘッダーはすべてそのまま転送し、応答のホップバイホップヘッダーは relayUpstream の方針に従う。処理中のストア要求には
+// requestId を振り、begin/end の対を記録するので、サーバー側が応答しない場合でも痕跡が残る（end だけのログでは、
+// 途中で止まったコミットが見えない）。
+// 【補足】operation は要求種別の要約（commit:<operation> / grants:<operation> / publish:<kind>）。grants:reserve の要求
+// ボディとヘッダーはセッションごとに保存しておき、publication arm で偽ダイジェストの再送に使う。
 let storeRequestCounter = 0;
 let reserveDenyArmed = config.injectReserveDenyForSessionId !== undefined;
 const reserveBodies = new Map<string, string>();
@@ -337,6 +380,12 @@ const storeProxy = createServer(async (req, res) => {
     // injecting the same 400 invalid_request wire onto the admitted family's
     // first reserve — the turn then runs its real cancel/cleanup path and
     // lands the same recovery-blocked shape the A1 chain produced.
+    //
+    // 日本語
+    // A2 の wedge arm の代替（A1 修正後の世界）: A1 の 400 連鎖は契約上もう存在しないので、α の開始失敗の残骸は、
+    // 受理済みファミリーの最初の reserve に同じ 400 invalid_request の応答を注入することで再現する — するとターンは
+    // 本物の cancel/後片付け経路を走り、A1 の連鎖が生んだのと同じ recovery-blocked の形に着地する。
+    // 【補足】注入は injectReserveDenyForSessionId で指定したセッションに対して 1 回だけ（reserveDenyArmed を false にする）。
     if (
       reserveDenyArmed &&
       operation === 'grants:reserve' &&
@@ -378,6 +427,8 @@ const storeProxy = createServer(async (req, res) => {
       ...(payload.length ? { body: payload } : {}),
       // A wedged server must not stall the relay indefinitely: 120 s is far
       // past every healthy response here and past the wedge threshold.
+      // （停止したサーバーで中継が無期限に止まってはならない: 120 秒は、ここでの健全な応答時間も、wedge 判定の閾値も
+      // はるかに超えている。）
       signal: AbortSignal.timeout(120_000),
     });
     const output = Buffer.from(await response.arrayBuffer());
@@ -393,6 +444,7 @@ const storeProxy = createServer(async (req, res) => {
     });
     relayUpstream(res, response, output);
   } catch (cause) {
+    // 【補足】転送失敗（タイムアウト等）は独自のステータス 598 として記録・応答する（実在の HTTP 応答と区別するため）。
     await wire({
       kind: 'store-end',
       requestId,
@@ -420,12 +472,21 @@ let modelBAnsweredAt = 0;
 const faultArmed = config.driveFault === true;
 // Per-session role replies for the publication arm; wedge arms keep α's
 // admitted background start plus plain-text probes.
+// （publication arm 用のセッション別ロール応答。wedge arm は α の受理済みバックグラウンド開始と、テキストだけのプローブを使う。）
+// 【補足】modelCallsA / modelCallsB は α と（プローブ用）その他セッションのモデル呼び出し回数、modelBAnsweredAt は
+// プローブへの最後の応答時刻（ターンがモデル呼び出しまで進んだかの判定に使う）。issued はツール呼び出しを
+// 既に返したセッション（各セッション 1 回だけ）。
 const extraMarkers = [`D_TURN_${randomUUID()}`, `E_TURN_${randomUUID()}`];
 const allMarkers = [aMarker, bMarker, cMarker, ...extraMarkers];
 const sessionByMarker = new Map(
   config.sessions.map((session, index) => [allMarkers[index], session]),
 );
 const issued = new Set<string>();
+// 【補足】フェイクモデル。要求に含まれるマーカーでセッションを特定し、ロール別に応答する:
+// - background（α。障害 arm か publication arm のとき）: 初回は is_background: true の run_shell_command、以降はテキスト。
+// - monitor: 初回は monitor ツール呼び出し、以降はテキスト。foreground: 初回は通常の run_shell_command、以降はテキスト。
+// - それ以外（probe）: テキストだけで完了（PROBE_TURN_COMPLETE）し、modelBAnsweredAt を更新する。
+// すべての呼び出しを wire に記録する。
 const model = await startFakeOpenAIServer(({ body }) => {
   const text = JSON.stringify(body);
   const tools =
@@ -447,6 +508,8 @@ const model = await startFakeOpenAIServer(({ body }) => {
     // α owns the admitted-background reply only when a fault arm or the
     // publication arm asks for it; the control arm keeps α a plain-text
     // session so the healthy baseline stays healthy.
+    // （α が受理済みバックグラウンドの応答を持つのは、障害 arm か publication arm が求めたときだけ。対照 arm では α を
+    // テキストだけのセッションにして、健全なベースラインを健全なまま保つ。）
     const wantsFaultShell =
       role === 'background' && (faultArmed || config.arm === 'publication');
     if (wantsFaultShell) {
@@ -545,6 +608,7 @@ const model = await startFakeOpenAIServer(({ body }) => {
 
 const daemon = await new WedgeDaemon().start(model.baseUrl);
 
+// 【補足】wireFile を読んで行の配列にする（parseWireRows は wire-rows.ts）。ファイル未作成なら空配列。
 async function readWire(): Promise<WireRow[]> {
   try {
     return parseWireRows(await readFile(config.wireFile, 'utf8'));
@@ -573,6 +637,13 @@ try {
   // creates every session through the generic path below instead, so this
   // legacy attach runs only for wedge arms (a second POST /session for the
   // same id is exactly what the daemon's already_attached guard exists for).
+  //
+  // 日本語
+  // --- Session α: A1 の連鎖を走らせて recovery-blocked にする ---
+  // A1 の reserve 経路は v3 公開レーンにある: シェル系プロファイルの Session がそれを持つのは captureBytes 付きで
+  // 作られたときだけ。publication arm は代わりに下の汎用経路ですべてのセッションを作るので、この旧来のアタッチは
+  // wedge arm でのみ実行する（同じ ID に 2 回目の POST /session を送ることは、まさに daemon の already_attached
+  // ガードが防ぐためにあるもの）。
   const createdA =
     config.arm === 'publication'
       ? { clientId: '' }
@@ -597,6 +668,9 @@ try {
       202,
     );
   };
+  // 【補足】driveAFault: α にプロンプトを送り、recoveryBlocked になるまで待つ。wire 上で reserve の 400 注入と
+  // close_not_started の 4xx 拒否が実際に起きたこと（A1 連鎖の再現）を確認し、証拠を書いて phase を A_BLOCKED にする。
+  // holdAfterBlockMs が指定されていれば、その間ブロック状態を保ち、その間のリース更新（renew）を記録する。
   const driveAFault = async () => {
     await promptA();
     await waitUntil(async () => {
@@ -614,6 +688,7 @@ try {
     const rows = await readWire();
     // The server answers contract refusals with a deliberately generic
     // 400 invalid_request envelope; the exception text stays server-side.
+    // （サーバーは契約上の拒否に意図的に汎用的な 400 invalid_request の封筒で答える。例外の文面はサーバー側に留まる。）
     const reserveDenied = rows.find(
       (row) =>
         row.kind === 'store-end' &&
@@ -663,6 +738,7 @@ try {
       );
     }
   };
+  // 【補足】driveAControlTurn: 対照 arm 用。α のターンが普通に終わるのを待って A_COMPLETED にする。
   const driveAControlTurn = async () => {
     await promptA();
     await waitUntil(
@@ -682,6 +758,14 @@ try {
   // --- Probe turns for the non-blocked sessions on the same daemon ---------
   // A probe session's creation moment is part of the matrix (preloaded vs
   // fresh), so it is created where each arm decides, never earlier.
+  //
+  // 日本語
+  // --- 同じ daemon 上の、ブロックされていないセッションのプローブターン ---
+  // プローブセッションを作る時点はマトリクスの一部（事前ロード済み vs 新規）なので、各 arm が決めた場所で作り、
+  // それより早くは作らない。
+  // 【補足】ProbeTurn はプローブ 1 ターンの観測結果: outcome（完了/停止）、各時刻（プロンプト送信、
+  // hostedModelAttempt のコミット、応答の無いストア要求の開始、commitMessage のコミット）、止まったストア要求など。
+  // `interface` は Java のインターフェースに似ているが、TypeScript ではオブジェクトの形（型）の宣言にも使う。
   interface ProbeTurn {
     outcome: 'completed' | 'wedged';
     promptId: string;
@@ -693,6 +777,8 @@ try {
     sessionId: string;
     clientId: string;
   }
+  // 【補足】セッションを作り clientId を返す。失敗時は要求と応答を証拠ファイルに残す。
+  // `(typeof config.sessions)[number]` は「config.sessions 配列の要素の型」を取り出す型演算。
   const createSession = async (
     entry: (typeof config.sessions)[number],
     toolProfile: string,
@@ -751,6 +837,11 @@ try {
       },
       202,
     );
+    // 【補足】最大 120 秒、250ms ごとに wire ログを見て状態を判定するループ:
+    // - hostedModelAttempt コミットの成功、commitMessage コミット、15 秒以上応答の無いストア要求（hanging）を記録する。
+    // - モデルがこのターンの間に応答していれば完了経路へ抜ける。
+    // - attempt から 30 秒、または hanging から 45 秒経ってもモデルが呼ばれず、ターンがまだ実行中なら「停止（wedged）」と
+    //   判定して返す。ターンが既に終わっていればループを抜け、下のトランスクリプト判定に任せる。
     const deadline = turn.promptAt + 120_000;
     while (Date.now() < deadline) {
       const rows = await readWire();
@@ -816,6 +907,8 @@ try {
         // The turn ended (completed or failed) before the threshold — fall
         // through to the transcript gate instead of inventing a wedge that a
         // dead turn cannot have.
+        // （ターンは閾値より前に終わった（完了または失敗）— 終わったターンにはあり得ない停止をでっち上げず、
+        // トランスクリプトによる判定に進む。）
         break;
       }
       await new Promise((resolve) => setTimeout(resolve, 250));
@@ -828,6 +921,8 @@ try {
       throw new Error(
         `Probe session never reached hostedModelAttempt within 120 s; daemon: ${daemon.output}`,
       );
+    // 【補足】完了経路: ターン終了を待ち、トランスクリプトにこの promptId の完了イベントがちょうど 1 つあることを要求する。
+    // 失敗したターンを「停止していない」と誤って記録しないため（hosted-relay-headers.test.ts の R3-18 の固定対象）。
     await waitUntil(
       async () =>
         !(await daemon.json(`/session/${entry.sessionId}/status`, clientId))
@@ -855,6 +950,12 @@ try {
     return turn;
   }
 
+  // 【補足】停止を確認したときの証拠採取と回復確認:
+  // 1. SIGUSR2 で daemon に Node の診断レポートを書かせ、プローブと α の状態・wire ログを証拠ファイルに保存して
+  //    B_WEDGED_CONFIRMED を通知する。
+  // 2. Java 側が α のストア行を消去して clearedFile を作るのを待つ（最大 5 分）。
+  // 3. 消去後にプローブのモデル呼び出しが進み、ターンが完了（完了イベントが 1 つ）することを確認して
+  //    B_COMPLETED_AFTER_CLEAR / HOSTED_RECOVERY_WEDGE_OK を出す。
   async function wedgeEvidence(marker: string, turn: ProbeTurn) {
     console.log(
       `PROBE_WEDGED attemptAt=${turn.attemptAt} hangingAt=${turn.attemptHangingAt} now=${Date.now()} modelCallsOther=${modelCallsB}`,
@@ -887,6 +988,7 @@ try {
     await phase('B_WEDGED_CONFIRMED');
 
     // The Java side clears session α's store rows now.
+    // （ここで Java 側が Session α のストア行を消去する。）
     await waitUntil(
       () =>
         access(config.clearedFile).then(
@@ -938,6 +1040,13 @@ try {
   // v3 publication lane): α background, μ monitor, σ foreground regression;
   // the Arm-3 δ1/δ2 refusal edges are driver-posted forged-digest replays of
   // the captured α/μ reserves, not sessions.
+  //
+  // 日本語
+  // --- バックグラウンド公開の受け入れ arm（A1 修正後の証人） ---
+  // シェル系プロファイルの 3 セッション（captureBytes 付きで作るので v3 公開レーンを持つ）: α はバックグラウンド、
+  // μ は Monitor、σ はフォアグラウンドの回帰確認。Arm 3 の δ1/δ2 拒否境界は、セッションではなく、捕捉した α/μ の
+  // reserve をドライバーが偽ダイジェストで再送するもの。
+  // 【補足】HostedBackgroundPublicationGate.java から arm='publication' で起動される。
   if (config.arm === 'publication') {
     const evidence: string[] = [];
     const clients = new Map<string, string>();
@@ -968,6 +1077,8 @@ try {
         202,
       );
     };
+    // 【補足】reservesFor / closesFor: wire ログからそのセッションの grants:reserve / grants:close_not_started の応答を抽出。
+    // statusOf: セッション状態の取得。waitTurnEndsBlocked: ターンが終わるまで待ってその状態を返す（期限切れは例外）。
     const reservesFor = (sessionId: string) =>
       readWire().then((rows) =>
         rows.filter(
@@ -1011,6 +1122,15 @@ try {
     // grant closes NOT_STARTED, and the recoverable sibling records commit
     // before the turn blocks. Pin exactly that; do not wait for a file the
     // never-started process cannot write.
+    //
+    // 日本語
+    // この段階での detached ファミリー arm の状態（Linux 以外の ephemeral レーンで観測）: 受理済みファミリーが reserve し
+    // （OPEN）、ディスパッチされ、ワーカーは cgroup v2 のルートが無いため開始を辞退し（not_started）、grant は NOT_STARTED で
+    // close され、回復可能な兄弟レコードがコミットされてからターンがブロックする。まさにその状態を固定する。
+    // 開始されなかったプロセスが書けるはずのないファイルを待ってはいけない。
+    // 【補足】detachedArmOf() の手順: プロンプト送信 → reserve が OPEN で応答されるのを待つ → (forge 指定時) 捕捉した
+    // reserve の argsDigest/requestDigest だけを偽造して同じ publicationId で再送し、400「reservation replay conflicts」で
+    // 拒否されることを確認 → ターン終了を待ち、OPEN の reserve・200 の close・recovery-blocked を確認して証拠に追記する。
     const detachedArmOf = async (
       entry: (typeof config.sessions)[number],
       index: number,
@@ -1032,6 +1152,9 @@ try {
         // publicationId with only its digests forged is refused at the
         // placement check — the store compares the replayed binding digest
         // against the persisted row before identity or payload validation.
+        // （Arm 3（refusal-edges-live）はここで発火する: ターン自身の reserve は OPEN のまま捕捉され未確定なので、
+        // 同じ publicationId のままダイジェストだけを偽造して再送すると、配置チェック（placement check）で拒否される —
+        // ストアは、識別や内容の検証より前に、再送された binding ダイジェストを永続化済みの行と比較する。）
         const source = reserveBodies.get(entry.sessionId);
         const headers = reserveHeaders.get(entry.sessionId);
         if (!source || !headers)
@@ -1100,6 +1223,9 @@ try {
     // recovery-blocked. Full detached-handle settlement after turn
     // completion stays the unlanded B1 arm — this arm pins OPEN + close +
     // the blocked state and names that dependency.
+    // （Arm 1 — background-reserve: 受理される。Linux 以外では ephemeral レーンに cgroup ルートが無いので開始は
+    // not_started で辞退され、ターンは recovery-blocked になる。ターン完了後の detached ハンドルの完全な確定は、
+    // 未着手の B1 arm のまま — この arm は OPEN + close + ブロック状態を固定し、その依存関係を明記する。）
     const alpha = config.sessions[0];
     await detachedArmOf(alpha, 0, 'background', {
       family: 'shell',
@@ -1114,6 +1240,9 @@ try {
     // background arm, pinned strict like its siblings. A refused admitted
     // Monitor reserve is a regression of the admission layers this witness
     // exists to pin, never a passing outcome the witness may journal green.
+    // （Arm 2 — monitor-reserve: 受理される。background arm と同じ detached ファミリーの連鎖で、兄弟と同様に厳密に固定する。
+    // 受理済み Monitor の reserve が拒否されたら、それはこの証人が固定するために存在する受理レイヤーの退行であり、
+    // 証人が緑として記録してよい合格結果では決してない。）
     const mu = config.sessions[1];
     await detachedArmOf(mu, 1, 'monitor', {
       family: 'monitor',
@@ -1131,6 +1260,12 @@ try {
     // the placement check stops a mismatched binding digest before
     // identity or payload validation (unit fixtures cover the field-shape
     // refusals).
+    // （Arm 3 — refusal-edges-live: 上の 2 つの detached arm に組み込まれている。形状レベルの純粋な否定例はターンが
+    // 出せない（正規化で取り除かれる）し、ダイジェストに束縛されたプロトコルは偽造バイトを識別の段階で拒否する。
+    // そこで各ファミリーは捕捉した OPEN の reserve を、同じ publicationId で requestDigest/argsDigest だけ偽造して、
+    // ブロック確定の前に再送する。400 の拒否理由は reservation replay conflict を名指ししなければならない —
+    // 配置チェックが、識別や内容の検証より前に、不一致の binding ダイジェストを止める（フィールド形状の拒否は単体テストの
+    // fixture が担う）。）
 
     // Arm 4 — foreground reserve on the same v3 lane: off-Linux the worker
     // declines it just like the detached families (no cgroup root, no
@@ -1138,6 +1273,10 @@ try {
     // byte-level foreground regression is HostedWorkspaceToolTurnIT (v2
     // lane, G5), which runs the same harness against the foreground chain
     // unchanged.
+    // （Arm 4 — 同じ v3 レーンでのフォアグラウンド reserve: Linux 以外ではワーカーが detached ファミリーと同様に辞退する
+    // （cgroup ルートもキャプチャのパブリッシャーも無い）ので、ターンは NOT_STARTED で close されてブロックする。
+    // バイト単位のフォアグラウンド回帰は HostedWorkspaceToolTurnIT（v2 レーン、G5）が担い、同じ harness を
+    // 変更なしのフォアグラウンド連鎖に対して実行する。）
     const sigma = config.sessions[2];
     await detachedArmOf(sigma, 2, 'foreground-v3');
     evidence.push(
@@ -1148,6 +1287,7 @@ try {
     await phase('PUBLICATION_DONE');
     console.log('HOSTED_BACKGROUND_PUBLICATION_OK');
     console.log(evidence.join('\n'));
+    // 【補足】以下は publication 以外の arm: direct（対照）/ bPreloaded（β 事前ロード）/ 既定（新規 β、必要なら γ）。
   } else if (direct) {
     await driveAControlTurn();
     const bClient = await createSession(
@@ -1163,6 +1303,8 @@ try {
   } else if (config.bPreloaded) {
     // Overlap variant: β already lives on the daemon with a healthy first
     // turn when α goes recovery-blocked; its next turn is the A2 probe.
+    // （重なり（overlap）版: α が recovery-blocked になる時点で、β は既に健全な最初のターンを済ませて daemon 上にいる。
+    // β の次のターンが A2 のプローブになる。）
     console.log('B_PRELOADED_HEALTHY_TURN_FIRST');
     const bClient = await createSession(
       bSession,
@@ -1198,6 +1340,7 @@ try {
     } else {
       // The rig reproduced twice in fresh sessions; probe a second fresh
       // session on the same daemon as well.
+      // （このリグは新規セッションで 2 回再現した。同じ daemon 上でもう 1 つ新規セッションをプローブする。）
       const cClient = await createSession(
         cSession,
         config.bToolProfile || cSession.toolProfile,
@@ -1220,6 +1363,8 @@ try {
     }
   }
 } catch (cause) {
+  // 【補足】失敗時: daemon の出力末尾と一時ルートを調査用に残し、証拠ファイルと DRIVER_FAILURE の段階を書き、
+  // 終了コードを 1 にする（例外を投げ直さず、finally で後片付けを確実に行う）。
   console.error('WEDGE_DRIVER_FAILURE', cause);
   console.error('daemon output tail:', daemon.output.slice(-4000));
   daemon.keepRoot = true;
@@ -1231,11 +1376,13 @@ try {
     );
   } catch {
     // best effort
+    // （ベストエフォート）
   }
   try {
     await phase('DRIVER_FAILURE');
   } catch {
     // best effort
+    // （ベストエフォート）
   }
   process.exitCode = 1;
 } finally {

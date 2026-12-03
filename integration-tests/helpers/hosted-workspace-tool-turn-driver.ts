@@ -4,6 +4,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Hosted ワークスペースのツールターン総合ゲートのドライバースクリプト（最も広範なシナリオ）。
+// HostedWorkspaceToolTurnIT.packagedHarnessUsesSavedWorkspacesThroughRealBrokerWorkerAndSqlStore()（Java）が
+// runDriver(["alpha","beta","shell","storage-failure","raw-reply-loss","cancel"], "workspace-tool-turn") で起動する。
+// sessions の index 0・1 はファイル系プロファイル（hosted-workspace-files/1）、index 2〜5 はシェル付きプロファイル
+// （hosted-workspace-shell/1）で、それぞれ次を検証する:
+// - index 0/1: ランタイム予熱（warm）と推論の並行、write_file/read_file/edit の実行と再生、シェル拒否、Java 側からの
+//   コールドロード、不正な絶対パスの拒否と修正、同一ワークスペースの 2 つ目のセッション、ファイル履歴（スナップショット）
+//   と rewind（巻き戻し）の衝突検出・冪等性。index 1 では Broker の状態応答を失わせた「結果不明の書き込み」で回復待ちになること。
+// - index 2: 100 MiB のシェル出力（プレビューは切り詰め、全量は保存）、Java コールドロード、封印（seal）破損時の拒否、
+//   Harness プロセス再起動後の復元、start 応答喪失。
+// - index 3: 出力コンテンツ保存の失敗（storage）、index 4: 出力パブリッシャーへの書き込み応答喪失（raw）、
+//   index 5: 実行中シェルのキャンセル。いずれも副作用（shell-once.txt への追記）は 1 回だけ。
+// 構成: daemon →（Broker 用 proxy / ストア用 storeProxy / シェル出力パブリッシャー用 publisherRelay）→ Spring。
+// 最後に、保持されたシェル出力の期待値を config.resultFile に書き、Java 側が hosted-shell-result-reader.ts で読み直して照合する。
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -33,6 +47,16 @@ const config = JSON.parse(await readFile(process.argv[2], 'utf8')) as {
     toolProfile: string;
   }>;
 };
+// 【補足】ドライバー全体の状態:
+// - starts: Broker の :start 要求 URL ごとの回数（実行がそれぞれ 1 回だけ開始されたことの確認。最終的に 21 件）。
+// - warmGate/releaseWarm/warmPending: 最初の runtimes:warm 要求を止めておくための Promise（手動で resolve する）。
+//   推論（TEXT_ONLY）が warm の完了を待たずに進むこと＝並行に行われることを確認する。
+// - loseStatus: true なら :start と GET（状態取得）に 409 runtime_broker_execution_unknown を返す（結果不明を作る）。
+// - droppedStart: 最初の :start の応答を捨てたか（start 応答喪失の再試行を検証）。
+// - shellFault: シェルのケース別障害（storage = 出力コンテンツ公開を 503 にする、raw = パブリッシャー書き込み応答を捨てる）。
+// - publisherTarget / rawWrites / rawReplyDropped: パブリッシャー中継の本来の宛先、書き込み（ID:ストリーム:オフセット）ごとの回数、応答を捨てたか。
+// - durableReceipts: コミットされた tool.receipt イベント（推論より前に永続化されたかの確認用）。
+// - shellExpected: Java 側のリーダーに渡すシェル出力の期待値。captureDiagnostics: 出力マニフェストの要約（失敗時の診断用）。
 const starts = new Map<string, number>();
 let releaseWarm!: () => void;
 const warmGate = new Promise<void>((resolve) => {
@@ -60,6 +84,9 @@ async function bytes(req: import('node:http').IncomingMessage) {
   for await (const chunk of req) chunks.push(Buffer.from(chunk));
   return Buffer.concat(chunks);
 }
+// 【補足】シェル出力パブリッシャー（Broker のワーカーが出力を書き込む先）の中継。raw ケースで、Broker への
+// :publisher 登録時に URL をこの中継に差し替える。最初に成功した write 操作の応答だけを捨て（接続切断）、
+// ワーカーの再試行が同じオフセットを二重に書かない（rawWrites が全て 1）ことを後で確認する。
 const publisherRelay = createServer(async (req, res) => {
   try {
     const payload = await bytes(req);
@@ -94,6 +121,9 @@ const publisherRelay = createServer(async (req, res) => {
   }
 });
 const publisherRelayUrl = await listen(publisherRelay);
+// 【補足】ストア用プロキシ。storage ケースでは出力コンテンツ（managed-tool-result-content）の公開を 503 で失敗させる。
+// それ以外は必要なヘッダー（テナント・ライタートークン・読み取り可能なストレージ版数）だけを付けて転送し、
+// マニフェスト公開の要約と、コミットに含まれる tool.receipt を記録する。
 const storeProxy = createServer(async (req, res) => {
   try {
     const payload = await bytes(req);
@@ -184,6 +214,9 @@ const storeProxy = createServer(async (req, res) => {
   }
 });
 const storeProxyUrl = await listen(storeProxy);
+// 【補足】Broker 用プロキシ。warm は warmGate で止め、raw ケースでは :publisher 登録の URL を差し替え、:start の回数を数える。
+// 最初の :start（droppedStart が false の間）は転送後に応答を捨てる（Broker 側では開始済み＝応答喪失）。
+// loseStatus 中は start/状態取得に「実行不明」の 409 を返す。
 const proxy = createServer(async (req, res) => {
   try {
     if (req.url?.endsWith('/runtimes:warm')) {
@@ -234,6 +267,7 @@ const proxy = createServer(async (req, res) => {
 await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve));
 const address = proxy.address();
 assert(address && typeof address !== 'string');
+// 【補足】current は現在のプロンプト文字列（＝シナリオ名）。フェイクモデルはこれで応答を切り替える。
 let current = 'TEXT_ONLY';
 let modelCalls = 0;
 const modelReply: FakeOpenAIHandler = ({ body }) => {
@@ -245,6 +279,13 @@ const modelReply: FakeOpenAIHandler = ({ body }) => {
   // the lead's team tools with them, since H4e-b3a their shutdown
   // request, and since #13803 (K4) the Workflow tool — its own kind
   // reader gates the advertisement, so a child Session still hides it.
+  //
+  // 日本語
+  // H4b 以降、子種別ゲートが有効な深さ 0 のシェル系 Session は、シェル系ツール群の横に Agent ツールを公開する。
+  // H4d-b 以降はその横に親側の send_message、H4e-b1 の有効化以降はリーダーのチーム系ツール、H4e-b3a 以降はその
+  // シャットダウン要求、#13803（K4）以降は Workflow ツールも公開する — Workflow は独自の種別リーダーが公開を制御するので、
+  // 子 Session では依然として隠される。
+  // 【補足】毎回のモデル要求で、プロファイルに応じた公開ツール一覧が期待どおりであることを確認している。
   assert.deepEqual(
     tools.map((tool) => tool.function.name).sort(),
     [
@@ -280,6 +321,21 @@ const modelReply: FakeOpenAIHandler = ({ body }) => {
       function: { name: string; arguments: string };
     }>;
   }>;
+  // 【補足】現在のシナリオ名を含む最後の user メッセージ以降の tool メッセージ（ツール結果）を数え、
+  // ターン内のどの段階か（初回 / ツール結果受領後）を判定する。以下、シナリオ別の応答:
+  // - SHELL_*（SHELL_REFUSAL 以外）: 初回は Node スクリプトを実行する run_shell_command。SHELL_LARGE は 100 MiB の
+  //   stdout と末尾マーカー、SHELL_CANCEL は無限に出力し続ける、*RELOADED/RESTARTED は shell-reloaded.txt に追記。
+  //   結果受領後は、続きの推論が許されるのは成功ケースだけで、tool.receipt が推論より前に永続化されていること、
+  //   大きな出力はプレビューが切り詰められ 64 KiB 未満であること（「全文を保存した」等の案内を含まない）を確認する。
+  // - HISTORY_FILES: write_file 2 つ → edit 1 つ（ファイル履歴の対象を作る）。
+  // - RUN_TOOLS_*: write_file → read_file + edit。結果の順序・内容と、edit 呼び出しの引数が履歴上で変わらないことを確認。
+  //   reasoning（思考内容）を返し、それが session_update に漏れないことを呼び出し側で確認する。
+  // - INVALID_FILE_PATH: 絶対パスの read_file（拒否される）と兄弟の write_file（未実行になる）→ 修正版の write_file。
+  //   拒否メッセージがモデル提供の絶対パスをそのまま返さないことも確認する。
+  // - HISTORY_AFTER_INVALID / HISTORY_CHECK: reload 後の履歴で、ツール呼び出しと結果が対になっていることを確認する。
+  // - SECOND_SESSION_FILE: 同じワークスペースの別セッションから corrected.txt が読めること。
+  // - SHELL_REFUSAL: ファイル系プロファイルでのシェル要求（拒否されてターンがエラーになる）。
+  // - UNKNOWN_WRITE: loseStatus 中の write_file（結果不明でブロックされる）。
   const lastPrompt = messages.findLastIndex(
     (message) =>
       message.role === 'user' &&
@@ -547,6 +603,9 @@ const model = await startFakeOpenAIServer((request) => {
 let cli = new HostedHarnessProcess();
 let sessionId = '';
 let clientId = '';
+// 【補足】javaLoad: Java 側（coldLoadUrl）に、Spring 経由でこの Harness へセッションをコールドロードさせる
+// （ツールプロファイルを指定しないロード）。damageSeal: 指定したマニフェストリソースの封印を Java 側で
+// 壊す / 元に戻す（damage=false）。
 async function javaLoad(expected = 200) {
   const response = await fetch(config.coldLoadUrl, {
     method: 'POST',
@@ -586,6 +645,9 @@ async function json(
   assert.equal(response.status, expected, text);
   return text ? JSON.parse(text) : undefined;
 }
+// 【補足】1 ターン実行してトランスクリプト全件を返す。expectedState は期待する結果:
+// 'end_turn' 等（turn_complete の stopReason）、'error'（turn_error）、'cancelled'、'blocked'（終端イベント無しで
+// recoveryBlocked=true）。SHELL_CANCEL ではシェルの副作用ファイルができた時点で /cancel を送る。
 async function prompt(text: string, expectedState = 'end_turn') {
   current = text;
   const blocks = [{ type: 'text', text }];
@@ -671,6 +733,8 @@ try {
     ],
   });
   await writeFile(path.join(cli.root, 'proof.txt'), 'decoy');
+  // 【補足】daemon のルートに decoy を置き、ツールが誤ってワークスペース外（daemon の cwd）で実行されないことを確認する。
+  // 以下、セッション（ケース）ごとのループ。シェル系（index 2〜5）は if (shellProfile) ブロックで処理して continue する。
   for (const [index, session] of config.sessions.entries()) {
     sessionId = session.sessionId;
     shellProfile = session.toolProfile === 'hosted-workspace-shell/1';
@@ -699,6 +763,7 @@ try {
         });
         clientId = loaded.clientId;
       }
+      // 【補足】index 2: 大出力（成功）、3: 保存失敗（blocked）、4: パブリッシャー応答喪失（blocked）、5: キャンセル。
       const scenario =
         index === 2
           ? 'SHELL_LARGE'
@@ -730,6 +795,9 @@ try {
             (receipt['sessionKey'] as { sessionId: string }).sessionId ===
             sessionId,
         )!;
+        // 【補足】保持されたシェル出力の期待値を作る: stdout = cwd + 改行 + 0x91 × 100 MiB + 'stdout-tail\0'、
+        // stderr = 'stderr-tail\0'。マニフェスト参照・実行呼び出し ID・ターン ID と一緒に shellExpected に積み、
+        // 最後に resultFile へ書く（hosted-shell-result-reader.ts が読み直して照合する）。
         const expected = createHash('sha256').update(session.directory + '\n');
         const unit = Buffer.alloc(1024 * 1024, 0x91);
         for (let n = 0; n < 100; n++) expected.update(unit);
@@ -772,6 +840,9 @@ try {
           ),
           'x',
         );
+        // 【補足】封印破損の検証: 最新の receipt のマニフェストを壊すと Java コールドロードが 409（回復が必要）になり、
+        // 実行もモデル呼び出しも増えないこと。元に戻した後、Harness プロセスを再起動（新しい bootId）して再ロードし、
+        // 次のシェルターン（SHELL_RESTARTED）で開始 1 回・モデル 2 回・副作用 1 回だけ増えることを確認する。
         if (index === 2) {
           const receipt = durableReceipts.findLast(
             (entry) =>
@@ -843,6 +914,10 @@ try {
       shellFault = undefined;
       continue;
     }
+    // 【補足】ファイル系（index 0/1）の流れ: (index 0 のみ) warm を止めたままテキストだけのターンが完了すること
+    // → RUN_TOOLS → シェル拒否 → タイトル設定 → detach → Java コールドロード → HISTORY_CHECK
+    // → (index 0 のみ) 不正パスの拒否と修正・reload・2 つ目のセッション → ファイル履歴と rewind の検証
+    // → (index 1 のみ) 結果不明の書き込みでブロックされ、新規プロンプトもロードも 409 になること。
     if (index === 0) {
       await prompt('TEXT_ONLY');
       assert(warmPending, 'Warmup was not started alongside inference');
@@ -935,6 +1010,12 @@ try {
       sessionId = originalSessionId;
       clientId = originalClientId;
     }
+    // 【補足】ファイル履歴と rewind（ターン単位の巻き戻し）の検証:
+    // 1. 既存ファイルを 'original' にしてから HISTORY_FILES ターン（既存を middle→final に、新規ファイルを作成）。
+    // 2. 履歴に保留ターンが無く、そのターンのスナップショットが 1 つあること。reload 後も履歴が同一であること。
+    // 3. 外部からファイルを書き換えた状態で rewind すると 409 conflict（何も変更しない）。
+    // 4. 元に戻して rewind すると既存ファイルは 'original'、新規ファイルは削除される。
+    // 5. 同じ requestId での再要求は同じ結果を返し（冪等）、新しい requestId での再 rewind は何も変更しない。
     await writeFile(
       path.join(session.directory, 'history-existing.txt'),
       'original',
@@ -1051,6 +1132,7 @@ try {
       );
     } else await json(`/session/${sessionId}/detach`, {}, 204);
   }
+  // 【補足】全体の最終確認: start 応答喪失が起きたこと、開始された実行が計 21 件で、どれも 1 回だけ開始されたこと。
   assert(droppedStart);
   assert.equal(starts.size, 21);
   assert.equal(shellExpected.length, 1);

@@ -11,7 +11,23 @@ import { backgroundContinuationRegistry } from '@qwen-code/core';
  * 会话对话状态与 core `query()` 驱动器：持有消息历史、uuid 索引、turn 计数、
  * 用量与 attachment 上下文，把 `QueryEvent` 投影成 `SDKMessage`。
  * 手动压缩的帧序由 `turn/compactWireFrames.ts` 维护。
+ *
+ * 日本語
+ * セッションの会話状態と core `query()` の駆動役（ドライバー）: メッセージ履歴、uuid インデックス、ターン数、
+ * 使用量（usage）、attachment のコンテキストを保持し、`QueryEvent` を `SDKMessage` に写像する。
+ * 手動圧縮（/compact）のフレーム順序は `turn/compactWireFrames.ts` が管理する。
  */
+
+// 【補足】このファイルの役割:
+// - 1 つのスレッドセッションにつき 1 つ作られ、ユーザー入力 1 回（submitMessage）ごとに core の query()
+//   （エージェントループ: LLM 呼び出し → ツール実行 → 再度 LLM … の繰り返し）を起動し、その出力イベントを
+//   query/queryProjection.ts で SDKMessage に変換して AsyncGenerator として返す。
+// - 生成元: thread-session/threadSession.ts の assembleQueryRunner()（`new SessionQueryRunner(runnerConfig)`）。
+// - 主な利用元: threadSession.ts の runTurn()（submitMessage）、pumpBackgroundSubagentEvents()（projectSubagentEvent）、
+//   turn/sessionHooks.ts、turn/sessionBroadcast.ts、contract/handlerContract.ts（型として参照）。
+// - 状態: 会話履歴 messages（query() と同じ配列を共有）、累積使用量、システムプロンプト上書き、圧縮、巻き戻し（rewind）、
+//   プロンプト提案（prompt suggestion）、トランスクリプト（会話ログ）への永続化など。
+// - 注意: 先頭の import が 2 つに分かれている（1 行目とコメントの後）が、ESM の import は巻き上げられるので動作は同じ。
 
 import { randomUUID } from 'node:crypto';
 import {
@@ -144,9 +160,11 @@ import {
 
 // ---------------------------------------------------------------------------
 // 配置与提交选项
+// （設定と送信オプション）
 // ---------------------------------------------------------------------------
 
-/** slash 命令派发口。形状与 core 的 `QueryEngineSlashCommandHandler` 结构相同。 */
+/** slash 命令派发口。形状与 core 的 `QueryEngineSlashCommandHandler` 结构相同。 （スラッシュコマンドの振り分け口。形は core の `QueryEngineSlashCommandHandler` と構造的に同じ） */
+// 【補足】戻り値 Promise<ProcessInputResult | false>: false は「スラッシュコマンドとして処理しなかった」を表す【推測】。
 export type SessionSlashCommandHandler = (
   input: string,
   precedingInputBlocks: readonly ModelInputContentBlock[],
@@ -159,7 +177,8 @@ export type SessionSlashCommandHandler = (
   },
 ) => Promise<ProcessInputResult | false>;
 
-/** 远端来源输入的安全门禁。 */
+/** 远端来源输入的安全门禁。 （リモート由来（bridge）の入力に対するセキュリティゲート） */
+// 【補足】戻り値は同期値でも Promise でもよいユニオン型。null は「判断しない（通常どおり処理）」の意味【推測】。
 export type SessionBridgeSlashCommandHandler = (
   input: string,
 ) =>
@@ -168,103 +187,121 @@ export type SessionBridgeSlashCommandHandler = (
   | { allow: false; message: string }
   | null;
 
-/** 回卷的就绪门禁：由调用方持有轮次修订号，回卷前断言会话空闲。 */
+/** 回卷的就绪门禁：由调用方持有轮次修订号，回卷前断言会话空闲。 （巻き戻し（rewind）の準備完了ゲート: ターンのリビジョン番号は呼び出し側が持ち、巻き戻し前にセッションがアイドルであることを確認する） */
 export interface SessionRewindGuard {
   getRevision(): number;
   assertReady(): void;
 }
 
-/** 一次提交的可选覆盖。 */
+/** 一次提交的可选覆盖。 （1 回の送信に対する任意の上書き設定） */
 export interface SessionSubmitOptions {
-  /** 内部合成输入没有宿主用户消息，不发布其未落盘回执。 */
+  /** 内部合成输入没有宿主用户消息，不发布其未落盘回执。 （内部で合成された入力にはホストのユーザーメッセージが無いので、その未永続化の受領通知は発行しない） */
   isSynthetic?: boolean;
   /** Internal attribution for a new query woken by a background result. */
   // バックグラウンドの結果によって起動された新しいクエリの、内部用の発生元情報。
   backgroundWakeBusinessId?: string;
   continuationId?: string;
-  /** 本次提交覆盖默认模型。 */
+  /** 本次提交覆盖默认模型。 （今回の送信でデフォルトモデルを上書きする） */
   model?: string;
-  /** fork 会话的运行时来源 session；只是调用级元数据，不落盘。 */
+  /** fork 会话的运行时来源 session；只是调用级元数据，不落盘。 （fork セッションの実行時の元セッション。呼び出し単位のメタデータで、永続化しない） */
   sourceSessionId?: string;
-  /** 透传给本次每个推理请求的不透明上下文。 */
+  /** 透传给本次每个推理请求的不透明上下文。 （今回の各推論リクエストにそのまま渡す不透明なコンテキスト） */
   customContext?: Record<string, string>;
-  /** 本次 prompt 的持久 user 消息元数据。 */
+  /** 本次 prompt 的持久 user 消息元数据。 （今回のプロンプトで永続化される user メッセージのメタデータ） */
   userMessage?: {
     uuid?: string;
     timestamp?: string;
     requestSetId?: string;
   };
-  /** 开启这一轮的 user 消息的来源标记。 */
+  /** 开启这一轮的 user 消息的来源标记。 （このターンを開始した user メッセージの発生元の印） */
   origin?: MessageOrigin;
-  /** 每轮请求标识，贯穿 hook、工具、统计与模型追踪。 */
+  /** 每轮请求标识，贯穿 hook、工具、统计与模型追踪。 （ターンごとのリクエスト識別子。hook、ツール、統計、モデルのトレースを通して使われる） */
   promptId?: string;
-  /** 外部中止信号，与会话内部控制器合并。 */
+  /** 外部中止信号，与会话内部控制器合并。 （外部からの中断シグナル。セッション内部のコントローラーと合成される） */
   signal?: AbortSignal;
   maxOutputTokens?: number;
   thinkingBudget?: number;
   reasoningEffort?: ReturnType<typeof parseReasoningEffortLevel>;
   contextWindow?: number;
-  /** result 之后尝试补发一条 prompt_suggestion。 */
+  /** result 之后尝试补发一条 prompt_suggestion。 （result の後に prompt_suggestion（次の入力候補）を 1 件追加送信してみる） */
   promptSuggestions?: boolean;
-  /** false 表示只把处理后的 user 消息写进 transcript，不发起模型请求。 */
+  /** false 表示只把处理后的 user 消息写进 transcript，不发起模型请求。 （false の場合、処理後の user メッセージをトランスクリプトに書くだけで、モデルへのリクエストは行わない） */
   shouldQuery?: boolean;
-  /** 用户随本轮输入选中的 Skill，处理时作为直接用户意图激活。 */
+  /** 用户随本轮输入选中的 Skill，处理时作为直接用户意图激活。 （ユーザーが今回の入力と一緒に選んだ Skill。処理時にユーザーの直接の意図として有効化される） */
   selectedSkills?: readonly SelectedSkillInput[];
-  /** 内部请求来源，用于模型路由与诊断。 */
+  /** 内部请求来源，用于模型路由与诊断。 （内部のリクエスト発生元。モデルのルーティングと診断に使う） */
   querySource?: string;
-  /** 投影/过滤之前的裸 `QueryEvent` 抽头。artifact 快照靠它观察。 */
+  /** 投影/过滤之前的裸 `QueryEvent` 抽头。artifact 快照靠它观察。 （写像/フィルタ前の生の `QueryEvent` を覗くタップ。artifact のスナップショットはこれで観測する） */
   onRawQueryEvent?: (event: QueryEvent) => void;
-  /** 标记来自 bridge（远端）的输入，用于安全门禁。 */
+  /** 标记来自 bridge（远端）的输入，用于安全门禁。 （bridge（リモート）から来た入力であることを示す印。セキュリティゲートに使う） */
   bridgeOrigin?: boolean;
-  /** 把开头的斜杠当字面模型输入。 */
+  /** 把开头的斜杠当字面模型输入。 （先頭のスラッシュをコマンドとして解釈せず、文字どおりモデルへの入力として扱う） */
   skipSlashCommands?: boolean;
   commandMode?: CommandMode;
-  /** true 时产出的 UserMessage 对模型可见但对 TUI 隐藏。 */
+  /** true 时产出的 UserMessage 对模型可见但对 TUI 隐藏。 （true のとき、生成される UserMessage はモデルには見えるが TUI には表示されない） */
   isMeta?: boolean;
-  /** 本轮以 stopHookActive=true 开始（异步唤醒轮）。 */
+  /** 本轮以 stopHookActive=true 开始（异步唤醒轮）。 （このターンを stopHookActive=true で開始する（非同期の起床ターン）） */
   stopHookActive?: boolean;
   /**
    * 宿主盖在 user 消息上的不透明元数据（含提交时间戳），原样透传给 query()。
    * 合成消息不携带；本层不做时钟域换算。
+   *
+   * 日本語
+   * ホストが user メッセージに付けた不透明なメタデータ（送信時刻を含む）で、そのまま query() に渡す。
+   * 合成メッセージには付かない。この層では時計の基準（clock domain）の変換はしない。
    */
   extra?: Record<string, unknown>;
   /**
    * 宿主附加的 请求头，只随本轮首个主模型请求（含重试）下发；
    * 合成消息不带，工具续跑与 subagent 也不继承。
+   *
+   * 日本語
+   * ホストが追加するリクエストヘッダー。このターン最初のメインモデルへのリクエスト（リトライを含む）にだけ付けて送る。
+   * 合成メッセージには付かず、ツール実行後の継続リクエストやサブエージェントにも引き継がれない。
    */
   extraHeaders?: Record<string, string>;
 }
 
+// 【補足】SessionQueryRunner のコンストラクタ引数。threadSession.ts の assembleQueryRunner() が組み立てる。
 export interface SessionQueryRunnerConfig {
-  /** 会话标识。 */
+  /** 会话标识。 （セッション識別子） */
   sessionId: string;
-  /** 进程级 query 事件运行时；缺省时本 runner 自建。 */
+  /** 进程级 query 事件运行时；缺省时本 runner 自建。 （プロセス単位の query イベントランタイム。省略時はこの runner が自前で作る） */
   queryEventRuntime?: QueryEventRuntime;
-  /** 拥有这个会话的产品面。 */
+  /** 拥有这个会话的产品面。 （このセッションを所有するプロダクトの面（surface）） */
+  // 【補足】Exclude<PromptSurface, 'local_tui'> はユニオン型から 'local_tui' を除いた型（ローカル TUI 以外の面）。
   promptSurface: Exclude<PromptSurface, 'local_tui'>;
   promptAssembler?: SystemPromptAssembler;
-  /** `--system-prompt`：设置时覆盖 assembler 的默认产出。 */
+  /** `--system-prompt`：设置时覆盖 assembler 的默认产出。 （`--system-prompt`: 指定時は assembler の既定の出力を上書きする） */
   customSystemPrompt?: string;
-  /** `--append-system-prompt`：追加在有效系统提示词之后。 */
+  /** `--append-system-prompt`：追加在有效系统提示词之后。 （`--append-system-prompt`: 有効なシステムプロンプトの後ろに追加する） */
   appendSystemPrompt?: string;
-  /** 会话 agent 定义；设置时它的 getSystemPrompt() 取代 assembler 默认。 */
+  /** 会话 agent 定义；设置时它的 getSystemPrompt() 取代 assembler 默认。 （セッションのエージェント定義。指定時はその getSystemPrompt() が assembler の既定に取って代わる） */
   mainThreadAgentDefinition?: AgentDefinitionLike;
   defaultModel: string;
   /**
    * 每次 `submitMessage` 的工具循环轮数上限。一次 turn = 一次模型请求 + 工具执行。
    * undefined 表示不设上限。
+   *
+   * 日本語
+   * `submitMessage` 1 回あたりのツールループの回数上限。1 ターン = 1 回のモデルリクエスト + ツール実行。
+   * undefined は上限なしを表す。
    */
   maxTurns?: number;
   transcriptWriter?: TranscriptWriterHandle;
   /**
    * 会话级 state store 工厂；缺省用本地加密 store，持久化策略由工厂落实。
    * 注入点让测试与参照实现使用同一个临时 store。
+   *
+   * 日本語
+   * セッション単位の state store のファクトリ。省略時はローカルの暗号化 store を使い、永続化の方針はファクトリ側で実現する。
+   * 注入口があることで、テストと参照実装が同じ一時 store を使える。
    */
   sessionStateStoreFactory?: (
     sessionId: string,
     options: { persist: boolean },
   ) => SessionStateStore;
-  /** 盖在运行时 user 消息上的权限模式，用于 transcript 对齐。 */
+  /** 盖在运行时 user 消息上的权限模式，用于 transcript 对齐。 （実行時の user メッセージに付ける権限モード。トランスクリプトの整合に使う） */
   permissionMode?: string;
   compressionPipeline?: CompressionPipeline;
   config: Config;
@@ -273,29 +310,39 @@ export interface SessionQueryRunnerConfig {
   hookCoordinator: HookCoordinatorAdapter;
   /**
    * 工具 schema registry 工厂：由会话提供，绑定根 agent 的工具表。
+   *
+   * 日本語
+   * ツールスキーマのレジストリのファクトリ: セッションが提供し、ルートエージェントのツール表に結び付ける。
    */
   toolRegistryFactory: ToolRegistryFactory;
-  /** 要不要把流式增量投成 SDKPartialAssistantMessage。默认关。 */
+  /** 要不要把流式增量投成 SDKPartialAssistantMessage。默认关。 （ストリーミングの差分を SDKPartialAssistantMessage として送るかどうか。デフォルトは無効） */
   includePartialMessages?: boolean;
-  /** 每轮构造 attachment 外部上下文的工厂。 */
+  /** 每轮构造 attachment 外部上下文的工厂。 （ターンごとに attachment の外部コンテキストを作るファクトリ） */
   buildAttachmentExternalContext?: () => AttachmentExternalContext;
-  /** 会话执行目录，同时记进 transcript 条目。默认 `Config.getWorkingDir()`。 */
+  /** 会话执行目录，同时记进 transcript 条目。默认 `Config.getWorkingDir()`。 （セッションの実行ディレクトリ。トランスクリプトの各項目にも記録される。デフォルトは `Config.getWorkingDir()`） */
   cwd?: string;
-  /** 写进 TranscriptMessage 的应用版本。 */
+  /** 写进 TranscriptMessage 的应用版本。 （TranscriptMessage に書き込むアプリのバージョン） */
   appVersion?: string;
-  /** 在 query 边界（start / end / error）被通知的观察者。 */
+  /** 在 query 边界（start / end / error）被通知的观察者。 （query の境界（start / end / error）で通知を受けるオブザーバー） */
   lifecycleObservers?: QueryLifecycleObserver[];
   /**
    * 内核捕获的原始错误（诊断用，不进 wire）。宿主可用于按输出格式补充诊断输出；
    * 缺省不上报。中止（Abort）不触发。
+   *
+   * 日本語
+   * カーネル（core）が捕捉した生のエラー（診断用で、wire には載せない）。ホストは出力形式に応じた診断出力の補足に使える。
+   * 省略時は報告しない。中断（Abort）では呼ばれない。
    */
   onQueryError?: (error: unknown) => void;
 }
 
 // ---------------------------------------------------------------------------
 // 内部工具
+// （内部ユーティリティ）
 // ---------------------------------------------------------------------------
 
+// 【補足】履歴から完了済みターン数を数える。content が文字列の user メッセージ＝人間の入力 1 回とみなしている
+// （tool_result を運ぶ user メッセージは content が配列なので数えない）。resume 時のターン数復元に使う【推測】。
 function countCompletedTurns(messages: readonly Message[]): number {
   return messages.filter(
     (message) =>
@@ -303,6 +350,8 @@ function countCompletedTurns(messages: readonly Message[]): number {
   ).length;
 }
 
+// 【補足】履歴を後ろから走査し、親子チェーン（parentUuid のつながり）に参加する最後のメッセージの uuid を返す。
+// 次に追加するメッセージの親として使う。
 function findLastChainParticipantUuid(
   messages: readonly Message[],
 ): string | null {
@@ -316,6 +365,13 @@ function findLastChainParticipantUuid(
 /**
  * `fireQueryEndEvent` 的兜底：保证每个轮次恰好触发一次 QueryEnd，
  * 异常路径也带上正确的终止原因。
+ *
+ * 日本語
+ * `fireQueryEndEvent` の保険（フォールバック）: どのターンでも QueryEnd がちょうど 1 回だけ発火し、例外経路でも
+ * 正しい終了理由が付くことを保証する。
+ *
+ * 【補足】claim() は「正常経路で QueryEnd を発火済み（または発火する責任を引き受けた）」ことを示し、以後 fire() は何もしない。
+ * fire() は handled フラグで 2 回目以降を無視する。continuationId があれば、バックグラウンド継続の登録も破棄する。
  */
 function createQueryEndFallback(
   config: Config,
@@ -358,6 +414,14 @@ function createQueryEndFallback(
  *
  * `fireBefore(promptId, prompt)` 与 `fireBefore(promptId, prompt, undefined)` 在下游
  * 不等价——协调器用 `arguments.length` 区分「没有图片」和「图片是 undefined」。
+ *
+ * 日本語
+ * hook コーディネーターを 1 枚包む。目的は `fireBefore` の第 3 引数を必要に応じて省略することだけ。
+ *
+ * `fireBefore(promptId, prompt)` と `fireBefore(promptId, prompt, undefined)` は下流で等価ではない——
+ * コーディネーターは `arguments.length` で「画像なし」と「画像が undefined」を区別している。
+ * 【補足】JS では関数に渡した引数の個数を実行時に arguments.length で取れるため、undefined を明示的に渡すことと
+ * 引数を省略することが区別されうる（Java のオーバーロードに近い挙動を 1 つの関数で実現している）。
  */
 function createSubmitHookCoordinator(
   hookCoordinator: HookCoordinatorAdapter,
@@ -387,27 +451,33 @@ function createSubmitHookCoordinator(
 // SessionQueryRunner
 // ---------------------------------------------------------------------------
 
+// 【補足】セッション 1 つ分の会話状態を持ち、core の query() を駆動するクラス（ファイル冒頭の説明参照）。
 export class SessionQueryRunner {
   private readonly cwdContext: CwdContext;
 
   /**
    * 会话历史。**这个数组引用直接交给 `query()`**：agent loop 读它、本类往里追加，
    * 两边看的是同一份，所以 `query()` 能看到本轮刚追加的消息。
+   *
+   * 日本語
+   * セッション履歴。**この配列の参照をそのまま `query()` に渡す**: エージェントループはこれを読み、このクラスは
+   * ここに追加する。両者は同じものを見ているので、`query()` はこのターンで追加されたばかりのメッセージも見られる。
+   * 【補足】Java でいえば同じ List インスタンスを共有している状態。配列を作り直すと共有が切れるので注意。
    */
   private messages: Message[];
-  /** `messages` 的 uuid 索引，用来 O(1) 判断某条消息是否已经记过。 */
+  /** `messages` 的 uuid 索引，用来 O(1) 判断某条消息是否已经记过。 （`messages` の uuid インデックス。あるメッセージが記録済みかを O(1) で判定するため） */
   private readonly messageUuids = new Set<string>();
   private sessionId: string;
   private turnCount = 0;
   private cumulativeUsage: NonNullableUsage;
 
-  /** 在途提交的控制器。 */
+  /** 在途提交的控制器。 （実行中の送信のコントローラー） */
   private activeAbortController: AbortController | undefined;
-  /** 本轮 prompt suggestion 的取消信号；新命令入队时取消，避免阻塞用户插话。 */
+  /** 本轮 prompt suggestion 的取消信号；新命令入队时取消，避免阻塞用户插话。 （このターンの prompt suggestion のキャンセル用。新しいコマンドがキューに入ったらキャンセルし、ユーザーの割り込み入力を妨げないようにする） */
   private promptSuggestionController: AbortController | undefined;
   private readonly compressionAbortControllers = new Set<AbortController>();
 
-  /** 最近一次渲染出的系统提示词，fork 子 agent 要拿它当父上下文。 */
+  /** 最近一次渲染出的系统提示词，fork 子 agent 要拿它当父上下文。 （直近に組み立てたシステムプロンプト。fork した子エージェントが親のコンテキストとして使う） */
   private lastPromptBuildResult: PromptBuildResult | undefined;
   private lastCacheSafeSnapshot: CacheSafeQuerySnapshot | null = null;
 
@@ -415,6 +485,11 @@ export class SessionQueryRunner {
    * 运行时系统提示词覆盖。
    * undefined = 不覆盖（用 assembler / customSystemPrompt）；'' = 显式替换成空正文
    * （强制前缀仍然生效）。
+   *
+   * 日本語
+   * 実行時のシステムプロンプト上書き。
+   * undefined = 上書きしない（assembler / customSystemPrompt を使う）。'' = 本文を明示的に空に置き換える
+   * （必須のプレフィックスは引き続き有効）。
    */
   private systemPromptOverride: string | undefined;
   private runtimeAppendSystemPrompt: string | undefined;
@@ -422,7 +497,7 @@ export class SessionQueryRunner {
     owner: 'native',
   });
   private sdkMemoryShapeKey = 0;
-  /** SDK 提供的服务端提示词路由配置，作用于主请求。 */
+  /** SDK 提供的服务端提示词路由配置，作用于主请求。 （SDK が提供するサーバー側プロンプトのルーティング設定。メインのリクエストに適用される） */
   private modelRequestPatches: ModelPromptPatches | undefined;
   private lastTranscriptParentUuid: string | null = null;
   /** Bumped when the active branch changes so CodeMode reloads persisted state. */
@@ -435,6 +510,12 @@ export class SessionQueryRunner {
   /**
    * attachment 管线上下文。**跨轮长存**——readFileState LRU、已发过的 skill 名、delta
    * 哈希这些去重状态必须在提交之间保留，每轮重建会导致重复注入。
+   *
+   * 日本語
+   * attachment パイプラインのコンテキスト。**ターンをまたいで長く保持する**——readFileState の LRU、送信済みの skill 名、
+   * delta のハッシュといった重複排除用の状態は送信間で保持しなければならず、毎ターン作り直すと同じ内容が重複して注入される。
+   * 【補足】attachment とは、ユーザー入力に自動で添付される追加コンテキスト（使える skill 一覧、plan モード通知、
+   * 変更されたファイルなど）のこと。
    */
   private attachmentCtx: AttachmentToolUseContext;
 
@@ -452,9 +533,17 @@ export class SessionQueryRunner {
   /**
    * 进程级共享的 host_action 完成关联存储；首次 staging 时惰性创建。
    * daemon 内 stage 的关联供 SDK 拉起的一次性 CLI 进程读取。
+   *
+   * 日本語
+   * プロセス単位で共有される host_action 完了の関連付けストア。最初に staging するときに遅延生成する。
+   * デーモン内で stage した関連付けは、SDK が起動する使い捨ての CLI プロセスが読み取る。
    */
   private hostActionStore?: HostActionStore;
 
+  // 【補足】コンストラクタの主な処理:
+  // 1. cwd（作業ディレクトリ）コンテキストを作り、cwd 変更時に hook システムへ通知するようにする。
+  // 2. ライフサイクルオブザーバー、履歴配列、累積使用量、attachment コンテキスト、state store、クレジット永続化を初期化する。
+  // 3. skill 変更・plan 状態変更を購読し、fork 子エージェント用のアクセサーとセッションランタイムの結合を Config に登録する。
   constructor(config: SessionQueryRunnerConfig) {
     this.runnerConfig = config;
     this.queryEventRuntime = config.queryEventRuntime;
@@ -484,6 +573,7 @@ export class SessionQueryRunner {
     this.sessionCreditsReady = this.bindSessionCreditsStore();
 
     // skill 文件变化时清掉「已发过的 skill 名」，下一轮的 attachment delta 才会重发清单。
+    // skill ファイルが変わったら「送信済みの skill 名」をクリアする。そうすることで次のターンの attachment delta が一覧を再送する。
     this.unsubSkillChange = config.config.onSkillChange(
       () => {
         this.attachmentCtx.sentSkillNames.clear();
@@ -492,6 +582,7 @@ export class SessionQueryRunner {
     );
 
     // fork 子 agent 通过这两个注册口够到父会话的历史、渲染好的系统提示词与工具 schema。
+    // fork した子エージェントは、この 2 つの登録口を通じて親セッションの履歴、組み立て済みのシステムプロンプト、ツールスキーマにアクセスする。
     config.config.registerForkContextAccessors({
       getConversationMessages: () => this.messages,
       getPromptBuildResult: () => this.lastPromptBuildResult,
@@ -503,6 +594,7 @@ export class SessionQueryRunner {
         this.runnerConfig.transcriptWriter?.getSessionFilePath(),
       synchronizeWorktreeRuntimeState: (state) => {
         // resume 与工具切换也可能发生在会话的 ALS 上下文之外，这里同步一次 cwd。
+        // resume やツールによる切り替えはセッションの ALS（AsyncLocalStorage）コンテキストの外で起きることもあるので、ここで cwd を 1 回同期する。
         this.cwdContext.cwd = this.runnerConfig.config.getWorkingDir();
         this.cwdContext.originalCwd = this.cwdContext.cwd;
         this.runnerConfig.transcriptWriter?.synchronizeWorktreeRuntimeState(
@@ -534,6 +626,8 @@ export class SessionQueryRunner {
 
     // plan 状态订阅（会话级事件，按本会话 sessionId 过滤）；实现与重订阅理由见
     // subscribePlanStateChange()。
+    // plan 状態の購読（セッション単位のイベントで、このセッションの sessionId で絞り込む）。実装と再購読の理由は
+    // subscribePlanStateChange() を参照。
     this.subscribePlanStateChange();
 
     runLogger.log('[session-runner] created', {
@@ -547,6 +641,11 @@ export class SessionQueryRunner {
    * 订阅 PlanStateChanged，驱动轮间 plan attachment。
    * coreEvents 是进程级总线，归属过滤必须用 onSessionEvent；退订放在 dispose，
    * resume 换 sessionId 后要重订阅。
+   *
+   * 日本語
+   * PlanStateChanged を購読し、ターン間の plan attachment を駆動する。
+   * coreEvents はプロセス全体のイベントバスなので、所属による絞り込みには onSessionEvent を使う必要がある。
+   * 購読解除は dispose で行い、resume で sessionId が変わったら購読し直す。
    */
   private subscribePlanStateChange(): void {
     this.unsubPlanStateChange?.();
@@ -567,9 +666,14 @@ export class SessionQueryRunner {
 
   // ===========================================================================
   // 提交
+  // （送信）
   // ===========================================================================
 
-  /** 提交一条用户 prompt 并驱动整个 agent loop，产出 `SDKMessage` 流。 */
+  /** 提交一条用户 prompt 并驱动整个 agent loop，产出 `SDKMessage` 流。 （ユーザーのプロンプトを 1 件送信してエージェントループ全体を駆動し、`SDKMessage` のストリームを生成する） */
+  // 【補足】`async *` は非同期ジェネレーター。呼び出し側は `for await (const m of runner.submitMessage(...))` で
+  // メッセージを 1 件ずつ受け取る（Java でいえば逐次 push される Stream/Flux に近い）。
+  // ここでは ID 類（userMessageUuid / promptId / requestSetId）を確定させてから submitMessageImpl() に処理を任せ、
+  // cwd コンテキストを結び付けたうえで result の直前に host_action の関連付けを行う。
   async *submitMessage(
     prompt: ModelStreamUserContent,
     options?: SessionSubmitOptions,
@@ -598,6 +702,8 @@ export class SessionQueryRunner {
 
     // 每个终态 result 出门前 stage host_action 完成关联；进程级共享 store 供
     // 一次性 CLI fallback 读取。best-effort，不影响 result 帧。
+    // 終端の result を送り出す前に、毎回 host_action の完了関連付けを stage する。プロセス共有のストアを、
+    // 使い捨て CLI のフォールバックが読み取る。ベストエフォートで、result フレームには影響しない。
     for await (const message of bindCwdContext(this.cwdContext, stream)) {
       if (message.type === 'result') {
         await this.stageHostActionCorrelation(message, requestSetId);
@@ -612,12 +718,20 @@ export class SessionQueryRunner {
    * daemon 对每个会话无条件宣告 host_action，而 SDK 的 fallback 进程按
    * (session_id, parent_result_uuid) 从共享 store 读关联，所以每个 result 都要 stage。
    * 失败只记日志，不影响 result 帧。
+   *
+   * 日本語
+   * 終端の result 1 件の完了関連付けを、プロセス共有の HostActionStore に書き込む。
+   *
+   * デーモンはどのセッションに対しても無条件に host_action を宣言し、SDK のフォールバックプロセスは
+   * (session_id, parent_result_uuid) で共有ストアから関連付けを読むので、すべての result を stage する必要がある。
+   * 失敗はログに残すだけで、result フレームには影響しない。
    */
   private async stageHostActionCorrelation(
     result: SDKResultMessage,
     requestSetId: string,
   ): Promise<void> {
     // 关联键是 (session_id, result_uuid)；任一缺失就无法被一次性 CLI 命中，直接跳过。
+    // 関連付けのキーは (session_id, result_uuid)。どちらかが欠けていれば使い捨て CLI から見つけられないので、そのままスキップする。
     if (!result.uuid || !result.session_id) return;
     try {
       this.hostActionStore ??= new HostActionStore();
@@ -639,6 +753,13 @@ export class SessionQueryRunner {
     }
   }
 
+  // 【補足】送信処理の本体（1 回のユーザー入力 → query() 実行 → result 送出まで）。大まかな流れ:
+  // 1. クレジット計量の準備を待ち、モデル・ID・ビジネス情報（課金/統計用）・QueryEnd の保険を用意する。
+  // 2. sessionIdContext にセッション ID を結び付け、キャンセル用スコープ（AbortSignal）を開始する。
+  // 3. 溜まっていたタスクイベントを吐き出し、ファイル履歴のスナップショットを取る。
+  // 4. executeUserInput() でユーザー入力を処理（スラッシュコマンド展開、attachment 付与、UserPromptSubmit hook など）。
+  // 5. query() を回して QueryEvent を受け取り、履歴への追加・累積・写像（SDKMessage 化）を行いながら yield する。
+  // 6. 最後に result（成功/エラー）を組み立てて送り、後始末（トランスクリプト書き込み、提案生成など）を行う。
   private async *submitMessageImpl(
     prompt: ModelStreamUserContent,
     options: SessionSubmitOptions,
@@ -681,6 +802,10 @@ export class SessionQueryRunner {
 
     // 把根会话 id 绑进异步上下文，子 agent 的模型调用不必逐层透传就能共享它。
     // 安全：每次 async generator 调用都有自己的 AsyncResource。
+    // ルートセッションの ID を非同期コンテキストに結び付ける。子エージェントのモデル呼び出しは、階層ごとに受け渡さなくても
+    // これを共有できる。安全性: 非同期ジェネレーターの呼び出しごとに独自の AsyncResource がある。
+    // 【補足】AsyncLocalStorage.enterWith() は、以降の同期・非同期処理すべてで値が見えるようにする（スレッドローカルの
+    // 非同期版のようなもの）。
     sessionIdContext.enterWith(this.sessionId);
     const cancellation = this.beginCancellationScope({
       externalSignal: options.signal,
@@ -742,6 +867,8 @@ export class SessionQueryRunner {
               origin: options.origin,
               // 选中 Skill 只能在批次首命令上（core executor 的位置校验）；
               // daemon 每次 submitMessage 只合成这一条命令，天然满足。
+              // 選択された Skill は、バッチの先頭のコマンドにしか付けられない（core の executor による位置チェック）。
+              // デーモンは submitMessage ごとにこの 1 コマンドだけを合成するので、自然に条件を満たす。
               selectedSkills: options.selectedSkills,
             },
           ],
@@ -784,6 +911,8 @@ export class SessionQueryRunner {
         ),
       );
 
+      // 【補足】入力処理の結果、モデルに問い合わせる必要があるか（例: ローカルで完結するスラッシュコマンドなら不要）。
+      // taskTrigger は「ユーザーの新しい依頼」か「継続（バックグラウンド結果での起床など）」かの区別。
       const shouldRunAgentQuery =
         processed.shouldQuery && options.shouldQuery !== false;
       const taskTrigger: TaskTrigger = isTaskTriggeringPrompt(
@@ -799,6 +928,9 @@ export class SessionQueryRunner {
       const processedTerminalReason = processed.terminalReason;
       const processedErrorCode = processed.errorCode;
 
+      // 【補足】処理済みメッセージを履歴に追加する。今回の送信の（meta でない）user メッセージにはビジネス情報
+      // （課金・統計用の識別子）を付ける。トランスクリプト書き込み失敗時に巻き戻せるよう、追加前の長さと
+      // 新規追加した uuid を覚えておく。
       const appendStart = this.messages.length;
       const appendedUuids: string[] = [];
       for (const msg of processed.messages) {
@@ -823,8 +955,12 @@ export class SessionQueryRunner {
       if (transcriptMessages.length > 0) {
         // 用户消息写在驱动 query 之前：immediate 立即落盘，消掉首 token 前的
         // 100ms 批量定时器等待；助手/工具消息仍走批量写（避免写放大）。
+        // ユーザーメッセージは query を駆動する前に書き込む: immediate で即座にディスクへ書き、最初のトークン前に発生する
+        // 100ms のバッチタイマー待ちをなくす。アシスタント/ツールのメッセージは引き続きバッチ書き込み（書き込みの増幅を避ける）。
         try {
           // writer 可能已写入正文后才报错；进入写入后不能再断言消息未落盘。
+          // writer は本文を書いた後でエラーを報告することもある。書き込みに入った以上、「メッセージは未永続化」とは断言できない。
+          // 【補足】このフラグは後の中断時に error_code「ユーザー入力未永続化」を付けるかどうかの判断に使われる。
           userInputWriteStarted = true;
           await this.recordTranscriptMessages(transcriptMessages, {
             immediate: true,
@@ -832,6 +968,9 @@ export class SessionQueryRunner {
         } catch (error) {
           // 落盘失败时本轮消息不能留在上下文：否则 transcript 里没有这一轮，
           // 下一轮却会把它当历史重放（含已声明的工具调用），造成副作用重复。
+          // 永続化に失敗したら、このターンのメッセージをコンテキストに残してはならない: 残すとトランスクリプトには
+          // このターンが無いのに、次のターンでは履歴として再生され（宣言済みのツール呼び出しも含む）、副作用が重複する。
+          // 【補足】配列の length に代入すると末尾が切り詰められる（JS 特有の書き方）。共有配列の参照は保ったまま戻せる。
           this.messages.length = appendStart;
           for (const uuid of appendedUuids) this.messageUuids.delete(uuid);
           throw error;
@@ -844,6 +983,8 @@ export class SessionQueryRunner {
       for (const msg of processedMessagesToProject) {
         // 后台续跑的输入是 meta 消息，但宿主需要它的 origin 来识别新一轮。
         // 只放行当前提交的通知，其他内部上下文仍按普通回放规则过滤。
+        // バックグラウンド継続の入力は meta メッセージだが、ホストは新しいターンを識別するためにその origin を必要とする。
+        // 今回送信された通知だけを通し、その他の内部コンテキストは通常の再生ルールでフィルタする。
         const isSubmittedTaskNotification =
           resultOrigin?.kind === 'task-notification' &&
           msg.type === 'user' &&
@@ -864,6 +1005,8 @@ export class SessionQueryRunner {
         );
       }
 
+      // 【補足】このターンでモデルが返したテキストの累積。ツール結果が来る/リセット指示が来るたびに空に戻すので、
+      // 最終的には「最後のツール実行後の回答テキスト」が result の本文になる。
       let cumulativeResponseText = '';
       const resetCumulativeResponseText = () => {
         cumulativeResponseText = '';
@@ -881,6 +1024,7 @@ export class SessionQueryRunner {
           options.reasoningEffort ?? processedEffort;
         queryEnd.setModel(effectiveModel);
 
+        // 【補足】バックグラウンド継続 ID があれば、中断済みなら破棄、そうでなければ「消費済み」として登録から外す。
         if (signal.aborted) {
           if (options.continuationId)
             backgroundContinuationRegistry.discard([options.continuationId]);
@@ -892,6 +1036,8 @@ export class SessionQueryRunner {
         );
 
         // hook、压缩与路由都在 query() 内部由传入的协作方处理，这里只驱动与投影。
+        // hook、圧縮、ルーティングはすべて query() 内部で、渡された協力オブジェクトが処理する。ここでは駆動と写像だけを行う。
+        // 【補足】`yield*` で driveQuery() が yield するメッセージをそのまま外へ流し、戻り値（Terminal）を受け取る。
         terminal = yield* this.driveQuery({
           businessInfo,
           prompt: promptText,
@@ -934,6 +1080,8 @@ export class SessionQueryRunner {
           this.buildLifecycleContext(promptId, requestSetId, effectiveModel),
         );
       } else {
+        // 【補足】モデルに問い合わせない場合（ローカルコマンドや hook によるブロック）の Terminal を手作りする。
+        // 'blocked by hook' を含むエラーメッセージがあればエラー扱い、hook が停止させた場合は hook_stopped を付ける。
         const blockingMessage = processedMessagesToProject.find(
           (message): message is Extract<Message, { type: 'system' }> =>
             message.type === 'system' &&
@@ -957,6 +1105,9 @@ export class SessionQueryRunner {
         queryEnd.claim();
       }
 
+      // 【補足】ターンの終了情報をセッション全体の累積（使用量・ターン数）に反映し、終了理由に応じた result を送る:
+      // error → 実行エラー / max_turns → ターン上限エラー / hook 停止や中断 → エラー文言付き / ローカル処理のエラー /
+      // それ以外 → 成功（必要なら続けて prompt suggestion を生成）。
       if (terminal) {
         resultAcc.lastStopReason =
           terminal.modelStopReason ?? resultAcc.lastStopReason;
@@ -1038,6 +1189,8 @@ export class SessionQueryRunner {
         const responseText = shouldRunAgentQuery
           ? cumulativeResponseText
           : (processedResultText ?? cumulativeResponseText);
+        // 【補足】提案生成の前に会話の状態（リビジョン、配列の参照、長さ、末尾要素）を控えておき、生成後に変わっていないか
+        // 確かめる。待っている間に新しい入力や巻き戻しがあった場合、古い提案を送らないようにするため。
         const revision = this.conversationRevision;
         const history = this.messages;
         const length = history.length;
@@ -1068,6 +1221,7 @@ export class SessionQueryRunner {
             if (!isPromptSuggestionPolicyCurrent(feature, config))
               controller.abort();
           });
+          // 【補足】提案はターンの中断、新しいコマンドの到着（suggestionSignal）、機能フラグの変更のいずれかで取り消される。
           const deliverySignal = AbortSignal.any([
             signal,
             suggestionSignal,
@@ -1102,6 +1256,8 @@ export class SessionQueryRunner {
             unsubscribe?.();
             // result 帧刻意在可选建议之前就快照了用量；之后产生的计量要在本次运行
             // 结束前补一次 flush。
+            // result フレームは任意の提案より前に使用量のスナップショットを取っている（意図的）。その後に発生した計量は、
+            // この実行が終わる前にもう一度 flush して反映する。
             await this.flushSessionUsageState();
           }
         }
@@ -1119,6 +1275,9 @@ export class SessionQueryRunner {
         messages: this.messages.length,
       });
     } catch (err: unknown) {
+      // 【補足】例外経路: 中断（abort）か通常のエラーかを判定し、QueryEnd hook・ライフサイクル通知・使用量 flush を行ってから
+      // エラーの result を送る。中断で、かつユーザー入力の書き込みにまだ入っていなかった通常の送信なら、
+      // error_code「userInputNotPersisted」を付けてホストに再送の余地を知らせる。
       const aborted =
         signal.aborted || (err instanceof Error && err.name === 'AbortError');
       await queryEnd.fire(aborted ? 'abort' : 'error');
@@ -1163,6 +1322,8 @@ export class SessionQueryRunner {
         yield buildSessionStateChanged('idle', this.sessionId);
       }
     } finally {
+      // 【補足】どの経路でも必ず実行される後始末。queryEnd.fire() は既に発火済みなら何もしないので、
+      // 「呼び出し側が途中でジェネレーターを破棄した（return() された）」場合にだけ abort として QueryEnd が出る。
       if (options.continuationId)
         backgroundContinuationRegistry.discard([options.continuationId]);
       await queryEnd.fire('abort');
@@ -1172,9 +1333,11 @@ export class SessionQueryRunner {
 
   // ===========================================================================
   // agent loop 驱动
+  // （エージェントループの駆動）
   // ===========================================================================
 
-  /** 驱动 core `query()` 并把 `QueryEvent` 投成 `SDKMessage`，返回本轮终态。 */
+  /** 驱动 core `query()` 并把 `QueryEvent` 投成 `SDKMessage`，返回本轮终态。 （core の `query()` を駆動して `QueryEvent` を `SDKMessage` に写像し、このターンの終端状態を返す） */
+  // 【補足】AsyncGenerator<SDKMessage, Terminal> は「yield する値の型が SDKMessage、最後に return する値の型が Terminal」の意味。
   private async *driveQuery(params: {
     businessInfo: Readonly<BusinessInfo>;
     prompt: ModelStreamUserContent;
@@ -1199,7 +1362,7 @@ export class SessionQueryRunner {
       newHistory: readonly Message[],
     ) => Promise<readonly Message[]>;
     skipInitialUserMessage?: boolean;
-    /** 跳过 BeforeAgent hook，**不**跳过 PreToolUse。见 agent-loop.ts。 */
+    /** 跳过 BeforeAgent hook，**不**跳过 PreToolUse。见 agent-loop.ts。 （BeforeAgent hook はスキップするが、PreToolUse はスキップ**しない**。agent-loop.ts を参照） */
     skipBeforeHook?: boolean;
     querySource?: string;
     taskTrigger?: TaskTrigger;

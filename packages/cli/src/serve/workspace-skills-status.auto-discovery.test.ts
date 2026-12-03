@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: workspace-skills-status.ts の createWorkspaceSkillsStatusProvider を
+// `autoDiscover: true`（設定画面用カタログの自動検出）で使ったときの挙動を検証するテスト。
+// 自動検出 = chokidar によるスキルディレクトリのファイル監視 + 一定間隔（1 秒）ごとの
+// バックグラウンド再検証（stale-while-revalidate）。主な利用元は server.ts のスキル設定画面用プロバイダー。
+// - chokidar の watch は EventEmitter ベースの偽 Watcher に差し替え、emit('all'/'error') で
+//   ファイルイベントや監視エラーを手動で発生させる。
+// - Date.now をスパイして now 変数で時刻を制御し、再検証間隔（1 秒）の境界を再現する。
+// - SkillManager.prototype.listSkills をスパイして「新規（cold）スキャン」の回数を数えたり、
+//   gate（deferred）でスキャンを途中で止めたりして、並行実行や順序の問題を再現する。
 import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
@@ -12,6 +21,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SkillManager } from '@qwen-code/qwen-code-core/skills/skill-manager.js';
 import { createWorkspaceSkillsStatusProvider } from './workspace-skills-status.js';
 
+// 【補足】chokidar の watch と stderr 出力をモックに差し替える。node:fs/promises は
+// 本物を返すだけのモックにしているが、こうすると vi.spyOn(fs, 'readdir') でモジュールの
+// エクスポートを差し替えられるようになる（ESM の名前空間オブジェクトは本来書き換え不可のため）。
 const { watch, stderr } = vi.hoisted(() => ({
   watch: vi.fn(),
   stderr: vi.fn(),
@@ -22,12 +34,15 @@ vi.mock('node:fs/promises', async (importOriginal) => ({
 }));
 vi.mock('../utils/stdioHelpers.js', () => ({ writeStderrLine: stderr }));
 
+// 【補足】chokidar の FSWatcher の代わり。EventEmitter なので emit でイベントを発火でき、
+// close はスパイとして呼び出し回数を検証できる。
 class Watcher extends EventEmitter {
   close = vi.fn(async () => {
     this.removeAllListeners();
   });
 }
 
+// 【補足】外から resolve できる Promise（テストでスキャンを一時停止させる「ゲート」として使う）。
 function deferred() {
   let resolve!: () => void;
   const promise = new Promise<void>((done) => {
@@ -44,6 +59,9 @@ describe('configuration catalog automatic discovery', () => {
   let providers: Array<ReturnType<typeof createWorkspaceSkillsStatusProvider>>;
   let watchers: Map<string, Watcher>;
 
+  // 【補足】各テストごとに一時ディレクトリにワークスペースと QWEN_HOME（ユーザーレベルの
+  // スキル置き場 home/skills）を作り、safe mode を無効、時刻を 1,000,000 に固定する。
+  // watch は呼ばれるたびに偽 Watcher を作り、ディレクトリ別に watchers に記録する。
   beforeEach(async () => {
     root = await fs.mkdtemp(path.join(os.tmpdir(), 'qwen-catalog-discovery-'));
     workspace = path.join(root, 'workspace');
@@ -74,6 +92,7 @@ describe('configuration catalog automatic discovery', () => {
     await fs.rm(root, { recursive: true, force: true });
   });
 
+  // 【補足】autoDiscover を有効にしたプロバイダーを作り、afterEach で dispose するために記録する。
   function create(
     options: Parameters<typeof createWorkspaceSkillsStatusProvider>[0] = {},
   ) {
@@ -85,6 +104,7 @@ describe('configuration catalog automatic discovery', () => {
     return provider;
   }
 
+  // 【補足】<cwd>/.qwen/skills/<name>/SKILL.md を書き出す（project レベルのスキル）。
   async function writeSkill(name: string, description = name, cwd = workspace) {
     const directory = path.join(cwd, '.qwen', 'skills', name);
     await fs.mkdir(directory, { recursive: true });
@@ -95,6 +115,9 @@ describe('configuration catalog automatic discovery', () => {
     return directory;
   }
 
+  // 【補足】GET（provider 呼び出し）が無くても、ファイル監視イベントだけで再検証が走ること、
+  // そしてスキャン実行中に来た追加イベントは 1 回の後続スキャンにまとめられる（合計 2 回）ことを検証する。
+  // 最後の読み取りで余計なスキャンが起きない（scans が 2 のまま）ことも確認する。
   it('refreshes from filesystem events without a GET and coalesces events during a scan', async () => {
     await writeSkill('existing');
     const provider = create();
@@ -131,6 +154,10 @@ describe('configuration catalog automatic discovery', () => {
     expect(scans).toBe(2);
   });
 
+  // 【補足】監視対象外（まだ存在しないディレクトリ等）の変更は、読み取り時の定期再検証で取り込むこと:
+  // 1. 前回から 999ms では再検証しない（スキャン 1 回のまま）。1000ms で再検証して新スキルが見える。
+  // 2. settings.json の無効化設定は、再スキャンを待たずにウォーム読み取りで即反映される。
+  // 3. 内容の編集・ディレクトリ削除も、その後の再検証ウィンドウで反映される。
   it('reconciles missing directories over successive windows and applies settings on warm reads', async () => {
     const provider = create();
     const original = SkillManager.prototype.listSkills;
@@ -181,6 +208,9 @@ describe('configuration catalog automatic discovery', () => {
     );
   });
 
+  // 【補足】ユーザーレベルのディレクトリ（home/skills）の監視は複数ワークスペースで 1 つを共有すること、
+  // 他ワークスペースのスキルが混ざらないこと、invalidate したワークスペース固有の監視だけが閉じられ
+  // 共有監視は残ること、dispose で全監視が閉じられ以後は未初期化を返すことを検証する。
   it('shares subscriptions across workspaces and releases only the removed workspace', async () => {
     const other = path.join(root, 'other');
     await fs.mkdir(other);
@@ -205,6 +235,13 @@ describe('configuration catalog automatic discovery', () => {
     expect((await provider(workspace)).initialized).toBe(false);
   });
 
+  // 【補足】未信頼ワークスペース（workspaceTrusted: false）で不活性なスキル一覧を表示する設定
+  // （includeUntrustedSkills: true）では、
+  // - ワークスペースの settings.json（無効化指定）を読まない（status が 'ok' のまま）
+  // - ファイル監視を作らず、定期再検証だけで新スキルを取り込む
+  // - .agents ディレクトリ等を勝手に作らない（ディスクに副作用を残さない）
+  // - safe mode に入ると bundled（同梱）スキルだけになり、その後もその方針を守る
+  // ことを検証する。
   it('keeps safe and inert untrusted catalogs inside their trust policy across cycles', async () => {
     await writeSkill('project');
     await fs.writeFile(
@@ -243,6 +280,7 @@ describe('configuration catalog automatic discovery', () => {
     expect(watch).not.toHaveBeenCalled();
   });
 
+  // 【補足】信頼済みワークスペースでも safe mode に入った瞬間に、既存の監視をすべて閉じること。
   it('drops trusted subscriptions immediately on entering safe mode', async () => {
     await writeSkill('project');
     const provider = create();
@@ -256,6 +294,8 @@ describe('configuration catalog automatic discovery', () => {
       expect(watcher.close).toHaveBeenCalledOnce();
   });
 
+  // 【補足】snapshot() 呼び出しや autoDiscover なしのプロバイダー（ランタイムのフォールバック用）では
+  // ファイル監視を開始しないことを検証する。
   it('does not start watchers for snapshots or non-config fallback callers', async () => {
     await writeSkill('project');
     const provider = create();
@@ -269,6 +309,9 @@ describe('configuration catalog automatic discovery', () => {
     expect(watch).not.toHaveBeenCalled();
   });
 
+  // 【補足】初回（cold）スキャンの途中で invalidate / dispose された場合、その古いスキャン結果を
+  // キャッシュに入れず監視も開始しない（フェンスする）こと。invalidate 後の読み取りは新規スキャンで
+  // 新しいスキルを返し、dispose 後は未初期化を返すことを検証する。
   it.each(['invalidate', 'dispose'] as const)(
     'fences a cold scan during %s',
     async (operation) => {
@@ -303,6 +346,8 @@ describe('configuration catalog automatic discovery', () => {
     },
   );
 
+  // 【補足】遅いバックグラウンドスキャンが進行中でも、同時に来た 20 件の読み取りは新たなスキャンを
+  // 起こさず（scans は 1 のまま）、キャッシュ済みの一覧を待たずに即返すことを検証する。
   it('shares a slow background scan without delaying concurrent readers', async () => {
     await writeSkill('retained');
     const provider = create();
@@ -337,6 +382,11 @@ describe('configuration catalog automatic discovery', () => {
     gate.resolve();
   });
 
+  // 【補足】バックグラウンドスキャンが 5 秒のタイムアウトを超えた場合の扱いを 3 シナリオで検証する。
+  // - late-success: 枠は解放されるが、遅れて成功した結果は（より新しい結果が無ければ）反映される。
+  // - newer-success: 枠の解放後に始まった新しいスキャンが先に反映されたら、遅い結果では上書きしない。
+  // - invalidate: 無効化後に完了した遅い結果は反映しない。
+  // タイムアウトが実時間で動くため、5.1 秒実際に待つ（テストのタイムアウトを 15 秒に延長）。
   it.each(['late-success', 'newer-success', 'invalidate'] as const)(
     'releases a timed-out slot and fences %s',
     async (scenario) => {
@@ -363,6 +413,7 @@ describe('configuration catalog automatic discovery', () => {
       await provider(workspace);
       await scanned.promise;
       // The timer is already running on real time; switching timers would lose it.
+      // タイマーは既に実時間で動いているので、ここで偽タイマーに切り替えるとそのタイマーが失われる。
       await new Promise((resolve) => setTimeout(resolve, 5100));
       if (scenario !== 'late-success') {
         await fs.rm(path.join(workspace, '.qwen', 'skills', 'slow'), {
@@ -394,6 +445,8 @@ describe('configuration catalog automatic discovery', () => {
     15000,
   );
 
+  // 【補足】スキルディレクトリが読めない（EACCES）一時的な障害時は、欠けた一覧を反映せず完全な
+  // 保持済みカタログを返し続け、エラーは stderr に記録する。回復後の再検証で新スキルが反映されることを検証する。
   it('retains a complete catalog after an unreadable directory and retries after recovery', async () => {
     await writeSkill('retained');
     const provider = create();
@@ -427,6 +480,8 @@ describe('configuration catalog automatic discovery', () => {
     );
   });
 
+  // 【補足】列挙中に読み取りエラーがあった（hasDiscoveryReadErrors が true）部分的なカタログは
+  // 反映せず古い一覧を維持し、後の完全なスキャンでは正しく置き換わる（削除・追加の両方が反映される）ことを検証する。
   it('rejects a partially discovered catalog and publishes a later complete scan', async () => {
     const directory = await writeSkill('retained');
     const provider = create();
@@ -451,6 +506,9 @@ describe('configuration catalog automatic discovery', () => {
     });
   });
 
+  // 【補足】監視が非同期にエラーを出した場合、その監視を閉じ、30 秒間は再作成しない
+  // （読み取りのたびに作り直して stderr を埋めない）こと、その間も読み取り時の再検証で変更を
+  // 取り込めること、30 秒後の読み取りで監視が再作成されることを検証する。
   it('recovers from asynchronous watcher failure using read reconciliation', async () => {
     await writeSkill('initial');
     const provider = create();

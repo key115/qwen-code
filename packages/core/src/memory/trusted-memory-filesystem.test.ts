@@ -14,9 +14,17 @@ import {
   resolveTrustedMemoryRoot,
 } from './trusted-memory-filesystem.js';
 
+// 【補足】このファイルの役割: ./trusted-memory-filesystem.ts（メモリ保存ディレクトリを「信頼できる起点
+// （trusted anchor）」の内側に閉じ込めて安全に読むための補助関数群）のテスト。
+// 本体は structured-scan.ts・store.ts・forget.ts などから呼ばれる。ここでは一時ディレクトリ tempDir を
+// anchor とし、その直下の projects/ を「スコープディレクトリ」に見立てて、シンボリックリンク
+// （symlink）で境界の外へ抜けるパスを拒否し、境界内に留まる別名（alias）は許可することを検証する。
+// Windows ではディレクトリの symlink に管理者権限が要るため、代わりに 'junction' を使っている。
+
 describe('trusted memory filesystem', () => {
   let tempDir: string;
 
+  // 【補足】テストごとに新しい一時ディレクトリを作り、終了時に削除する（テスト間の干渉を防ぐ）。
   beforeEach(async () => {
     tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'trusted-memory-'));
   });
@@ -25,6 +33,9 @@ describe('trusted memory filesystem', () => {
     await fs.rm(tempDir, { recursive: true, force: true });
   });
 
+  // 【補足】projects/alias → projects/canonical のように、同じ projects/ 内の別プロジェクトを指す
+  // symlink 経由でもメモリルートを解決・列挙できることを確認する。返るパスは実体（realpath）側で、
+  // 索引ファイル MEMORY.md は列挙対象から除外される（第 3 引数）。
   it('reads a shared project store through a sibling project alias', async () => {
     const projectsRoot = path.join(tempDir, 'projects');
     const canonicalProject = path.join(projectsRoot, 'canonical');
@@ -58,6 +69,8 @@ describe('trusted memory filesystem', () => {
     ]);
   });
 
+  // 【補足】projects/alias が projects/ の外（tempDir/outside）を指す場合は、
+  // 「trusted boundary の外に解決される」として例外で拒否されることを確認する。
   it('rejects a project alias that escapes the shared projects directory', async () => {
     const projectsRoot = path.join(tempDir, 'projects');
     const outsideProject = path.join(tempDir, 'outside');
@@ -75,6 +88,8 @@ describe('trusted memory filesystem', () => {
     ).rejects.toThrow('Memory root resolves outside its trusted boundary');
   });
 
+  // 【補足】projects/ ディレクトリ自体が anchor（tempDir）の外を指す symlink の場合も拒否されること。
+  // try/finally で anchor 外に作った一時ディレクトリを確実に後片付けする。
   it('rejects a shared projects directory that resolves outside the anchor', async () => {
     const outsideProjects = await fs.mkdtemp(
       path.join(os.tmpdir(), 'outside-projects-'),
@@ -101,6 +116,8 @@ describe('trusted memory filesystem', () => {
     }
   });
 
+  // 【補足】逆に projects/ が anchor 内の別ディレクトリ（shared-projects/）を指す symlink なら許可される。
+  // 前のテストと対で、「anchor 内に留まる移設」は正当な構成として扱うことを確認する。
   it('accepts a shared projects directory relocated within the anchor', async () => {
     const sharedProjects = path.join(tempDir, 'shared-projects');
     const memoryRoot = path.join(sharedProjects, 'canonical', 'memory');
@@ -119,6 +136,9 @@ describe('trusted memory filesystem', () => {
     ).resolves.toBe(await fs.realpath(memoryRoot));
   });
 
+  // 【補足】it.runIf(条件) は条件が真のときだけ実行するテスト（Windows ではバックスラッシュが
+  // パス区切りなので対象外）。POSIX ではファイル名に `\` を含められるため、列挙で得た relativePath を
+  // resolveTrustedMemoryFile に渡すと同じ実パスに戻る（区切り文字として誤変換しない）ことを確認する。
   it.runIf(process.platform !== 'win32')(
     'round-trips a POSIX filename containing a backslash',
     async () => {
@@ -140,6 +160,8 @@ describe('trusted memory filesystem', () => {
     },
   );
 
+  // 【補足】chmod 0 で読めなくしたサブディレクトリがあっても列挙全体は失敗せず、読めるファイルだけを
+  // 返すことを確認する。finally で権限を戻すのは、afterEach の削除が失敗しないようにするため。
   it.runIf(process.platform !== 'win32')(
     'skips an unreadable child directory during traversal',
     async () => {

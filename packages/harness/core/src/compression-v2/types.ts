@@ -285,7 +285,7 @@ export interface CompressionPipelineInput {
   resolveCompactSelection?: () => Promise<CompactSelectionResult>;
   compactModelSource?: CompactModelSource;
   policyLabels?: ModelPolicyLabels;
-  /** Full conversation history (Anthropic format). （会話履歴全体。Anthropic 形式） */
+  /** Full conversation history (Anthropic format). （会話履歴の全体。Anthropic の形式） */
   history: readonly Message[];
   /**
    * Exact ephemeral runtime messages prepended to the parent provider request.

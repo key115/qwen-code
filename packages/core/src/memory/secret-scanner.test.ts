@@ -119,6 +119,14 @@ describe('scanForSecrets', () => {
     // T3BlbkFJ alt can match (no marker). Unbounded {20,} quantifiers around
     // the absent T3BlbkFJ literal would backtrack O(n^2); the {20,512} bound
     // keeps this near-instant.
+    //
+    // 日本語
+    // `a-a-a-…` という入力: どの文字も OpenAI キーの文字クラスに含まれるが、英数字の連続は最長 1 文字なので、
+    // 旧形式 `sk-…{48}` の選択肢も T3BlbkFJ の選択肢（マーカーが無い）も一致しない。存在しない T3BlbkFJ
+    // リテラルの前後に上限なしの {20,} 量指定子があると O(n^2) のバックトラックが起きるが、
+    // {20,512} の上限を付けることでほぼ即座に終わる。
+    // 【補足】expectWithinLatencyBudget（../test-utils/latency-budget.ts）は経過時間が予算（1000ms）内か検証する。
+    // poolMultiplier: 20 は共有 CI 環境では予算を 20 倍に緩めて、それでも二乗時間の退行は検出できるようにする指定。
     const payload = `sk-${'a-'.repeat(50_000)}`;
     const start = performance.now();
     expect(scanForSecrets(payload)).toEqual([]);
@@ -127,6 +135,8 @@ describe('scanForSecrets', () => {
     });
   });
 
+  // 【補足】戻り値が { ruleId, label } のみで、シークレットの値を含まないことを確認する。
+  // 結果がログやエラーメッセージに出ても秘密が漏れないための重要なセキュリティ上の性質。
   it('never returns the matched secret value, only rule id and label', () => {
     const secret = `ghp_${'b'.repeat(36)}`;
     const [match] = scanForSecrets(secret);
@@ -134,6 +144,8 @@ describe('scanForSecrets', () => {
     expect(JSON.stringify(match)).not.toContain(secret);
   });
 
+  // 【補足】ユーザー向けメッセージに使うラベルが、ルール ID から人が読める表記（略語の大文字化・
+  // プロバイダー名の展開）に変換されていることを確認する。
   it('reports readable labels (acronyms and providers expanded)', () => {
     expect(scanForSecrets(`ghp_${'c'.repeat(36)}`)[0].label).toBe('GitHub PAT');
     expect(scanForSecrets('AKIAIOSFODNN7EXAMPLE')[0].label).toBe(
@@ -146,6 +158,8 @@ describe('scanForSecrets', () => {
 
   it('does not match a token one char short of the minimum length', () => {
     // 35-char body is just under the github-pat {36} floor.
+    // （35 文字の本文は github-pat の下限 {36} にちょうど 1 文字足りない。）
+    // 【補足】境界値テスト。末尾の空白は「後続文字で一致が延びない」ことを保証するため。
     expect(scanForSecrets(`ghp_${'a'.repeat(35)} `)).toEqual([]);
   });
 });

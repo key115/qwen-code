@@ -1,7 +1,8 @@
 // 【補足】このファイルの役割: ./named-session-manager.ts の NamedSessionManager の単体テスト。
 // NamedSessionManager はチャネルの「マルチセッション」機能で、1 人の所有者（チャネル × チャット × 送信者）ごとに
 // 名前付きのタスク（＝エージェントセッション）を最大 8 個管理し、アクティブなタスクへ通常メッセージを振り向ける。
-// ChannelBase.ts の `/session new|use|close|current|reset` や `/sessions` コマンド、通常メッセージ配送時の resolve() から使われる。
+// ChannelBase.ts の `/session new|use|close|current` や `/sessions` コマンド、`/clear`（`/reset`）の reset()、
+// 通常メッセージ配送時の resolve() から使われる。
 // 状態は JSON ファイル（named-sessions.json）に永続化され、実際のセッション作成・読み込みは SessionRouter 経由で
 // ChannelAgentBridge（デーモンとの通信）に委譲される。
 // テストでは本物の SessionRouter と、メモリ上で動く偽のブリッジ（createBridge）を組み合わせ、次の点を検証する:
@@ -1151,6 +1152,7 @@ describe('NamedSessionManager', () => {
     expect(released).toEqual([created.sessionId]);
   });
 
+  // 【補足】resumeReserved() に古い ID を渡しても、修復の前後どちらでも置き換え先の ID（session-2）を返すことを検証。
   it('reports the healed replacement session from a reserved reload', async () => {
     const filePath = join(dir, 'named-sessions.json');
     const firstManager = manager();
@@ -1159,6 +1161,8 @@ describe('NamedSessionManager', () => {
 
     // A queued turn is bound to the superseded id; the reload must hand back
     // the id the caller dispatches on, not just a success flag.
+    // キューに積まれたターンは置き換えられた ID に紐付いている。再読み込みは成功フラグだけでなく、呼び出し側が
+    // 実際に送信先として使う ID を返さなければならない。
     await expect(
       restarted.manager.resumeReserved(alice, created.sessionId),
     ).resolves.toBe('session-2');
@@ -1166,6 +1170,8 @@ describe('NamedSessionManager', () => {
     // are still bound to the superseded id. They must follow the task onto the
     // replacement instead of resolving to nothing and being dropped in
     // silence.
+    // 修復によってレジストリは書き換わったが、このチャットの「他の」キュー済みターンはまだ古い ID に紐付いている。
+    // それらは何にも解決されずに黙って捨てられるのではなく、タスクを追って置き換え先へ向かわなければならない。
     await expect(
       restarted.manager.resumeReserved(alice, created.sessionId),
     ).resolves.toBe('session-2');
@@ -1174,6 +1180,8 @@ describe('NamedSessionManager', () => {
     );
   });
 
+  // 【補足】通常メッセージの resolve() 中の修復は「ベストエフォート」: レジストリに書けなくても置き換え先のセッションを
+  // 返して使い続け、書けるようになった次回の resolve でレジストリを修復することを検証。
   it('keeps a healed load when the registry cannot persist the heal', async () => {
     const registryDir = join(dir, 'registry');
     const filePath = join(registryDir, 'named-sessions.json');
@@ -1194,6 +1202,8 @@ describe('NamedSessionManager', () => {
 
     // The redirect loaded, validated and routed the replacement, so an
     // unwritable registry must not be reported as a load that created none.
+    // リダイレクトは置き換え先を読み込み・検証・ルーティングまで済ませているので、レジストリに書けないことを
+    // 「何も作れなかった読み込み」として報告してはならない。
     await expect(
       restarted.manager.resolve(alice, (id) => {
         reserved.push(id);
@@ -1206,6 +1216,7 @@ describe('NamedSessionManager', () => {
     expect(released).toEqual([created.sessionId]);
     // The replacement keeps its route: detaching it would drop a live session
     // the caller is about to dispatch on.
+    // 置き換え先は経路を保持する: 切り離すと、呼び出し側がまさに送信しようとしている live なセッションを捨てることになる。
     expect(restarted.bridge.discardSession).not.toHaveBeenCalledWith(
       'session-2',
     );
@@ -1215,6 +1226,8 @@ describe('NamedSessionManager', () => {
 
     // The registry still names the superseded id — the state the router
     // tolerates — and the next load heals it once writing succeeds again.
+    // レジストリはまだ置き換えられた古い ID を指している — これはルーターが許容する状態であり、書き込みが
+    // 再び成功するようになれば次回の読み込みで修復される。
     rmSync(registryDir, { force: true });
     mkdirSync(registryDir, { recursive: true });
     await expect(restarted.manager.resolve(alice)).resolves.toBe('session-2');
@@ -1224,6 +1237,8 @@ describe('NamedSessionManager', () => {
     expect(persisted.owners[0]?.tasks[0]?.sessionId).toBe('session-2');
   });
 
+  // 【補足】一方、`/session use` による選択変更中の修復で保存に失敗した場合は、エラーにして置き換え先を切り離し、
+  // 選択を元のまま保つことを検証（上のテストとの違いに注意）。
   it('still detaches the replacement when a selection cannot persist a healed load', async () => {
     const registryDir = join(dir, 'registry');
     const filePath = join(registryDir, 'named-sessions.json');
@@ -1242,6 +1257,8 @@ describe('NamedSessionManager', () => {
 
     // A selection change commits itself, so it still fails closed and releases
     // the replacement it loaded; the best-effort heal must not swallow that.
+    // 選択の変更は自分自身で保存（コミット）するので、依然として安全側に失敗し、読み込んだ置き換え先を解放する。
+    // ベストエフォートの修復が、その失敗を握りつぶしてはならない。
     await expect(restarted.manager.use(alice, 'feature')).rejects.toThrow(
       'Failed to persist',
     );
@@ -1251,6 +1268,8 @@ describe('NamedSessionManager', () => {
     );
   });
 
+  // 【補足】workspaceCwd フィールドを持たない旧形式（shared タスクのみ）の v1 レジストリも読み込め、次の書き込みで
+  // 正規化したワークスペースのルートが追記されることを検証（後方互換性）。
   it('loads a legacy shared-only v1 registry and writes its workspace root next', async () => {
     const first = manager();
     await first.create(alice, 'review');
@@ -1277,6 +1296,7 @@ describe('NamedSessionManager', () => {
     );
   });
 
+  // 【補足】クローズ時のセッション切り離しが失敗して巻き戻った場合、逆引き索引の状態も open に戻ることを検証。
   it('restores the open presentation when close detachment rolls back', async () => {
     const named = manager();
     const review = await named.create(alice, 'review');
@@ -1292,6 +1312,9 @@ describe('NamedSessionManager', () => {
     );
   });
 
+  // 【補足】タスクを閉じると、次にアクティブになる代替（fallback）タスクを読み込む。その読み込みで fallback が修復された後に
+  // クローズ自体が失敗して巻き戻っても、確定済みの修復（healedId）は残り、閉じようとしたタスクは元の ID・open・アクティブの
+  // 状態に戻ることを検証。巻き戻しで修復まで取り消すと、存在しない古い ID を指すレジストリに戻ってしまうため。
   it('keeps a fallback session healed mid-close when detachment rolls back', async () => {
     const filePath = join(dir, 'named-sessions.json');
     const named = manager();
@@ -1301,6 +1324,8 @@ describe('NamedSessionManager', () => {
     // The fallback's session was superseded out of band, so loading it during
     // the close heals the registry onto the replacement before the detach of
     // the closing task fails and the snapshot is restored.
+    // fallback タスクのセッションは外部で置き換えられていたので、クローズ中にそれを読み込むとレジストリが置き換え先へ
+    // 修復される。その後、閉じようとしたタスクの切り離しが失敗し、スナップショットが復元される。
     router.handleSessionDied(fallback.sessionId);
     vi.mocked(bridge.loadSession).mockImplementation(
       async (sessionId: string) => {
@@ -1352,10 +1377,12 @@ describe('NamedSessionManager', () => {
     };
     const tasks = persisted.owners[0]?.tasks ?? [];
     // The committed heal survives the rollback ...
+    // 確定済みの修復は巻き戻し後も残り…
     expect(tasks.find((task) => task.name === 'fallback')?.sessionId).toBe(
       healedId,
     );
     // ... and the task that failed closed is restored under its original id.
+    // …クローズに失敗したタスクは元の ID のまま復元される。
     expect(tasks.find((task) => task.name === 'feature')).toMatchObject({
       sessionId: closing.sessionId,
       status: 'open',
@@ -1369,6 +1396,7 @@ describe('NamedSessionManager', () => {
     );
   });
 
+  // 【補足】shared タスクのリセットでは新しいセッションに置き換わり（worktreeKept: false）、逆引き索引も新しい ID に移ることを検証。
   it('replaces the indexed session ID when resetting a task', async () => {
     const named = manager();
     const review = await named.create(alice, 'review');
@@ -1383,6 +1411,8 @@ describe('NamedSessionManager', () => {
     );
   });
 
+  // 【補足】now が固定（同じ時刻）でタイムスタンプが同点になっても、アクティブなタスクを閉じたときは「直前に選択されていた」
+  // タスク（third）が次のアクティブになることを検証（内部で時刻を単調増加させて順序を保つ）。
   it('falls back to the most recently selected task when timestamps would tie', async () => {
     const named = manager();
     await named.create(alice, 'first');
@@ -1401,6 +1431,7 @@ describe('NamedSessionManager', () => {
     );
   });
 
+  // 【補足】アイドルなタスクを閉じるとき、次にアクティブになる代替タスクが実行中であっても許可されることを検証。
   it('allows a busy task to become the fallback when closing an idle task', async () => {
     const busySessions = new Set<string>();
     const named = manager((sessionId) => busySessions.has(sessionId));
@@ -1420,6 +1451,7 @@ describe('NamedSessionManager', () => {
     );
   });
 
+  // 【補足】ただし、実行中（または権限確認待ち）のタスク自体を閉じることは拒否されることを検証。
   it('still rejects closing the busy task itself', async () => {
     const busySessions = new Set<string>();
     const named = manager((sessionId) => busySessions.has(sessionId));
@@ -1431,6 +1463,9 @@ describe('NamedSessionManager', () => {
     );
   });
 
+  // 【補足】レジストリ内のタイムスタンプが Number.MAX_SAFE_INTEGER（JS の数値で正確に表せる最大整数）に達していて
+  // これ以上増やせない場合、セッションの作成・読み込みの前にエラーで拒否することを検証
+  // （副作用を起こしてから保存で失敗するのを避けるため）。
   it('rejects exhausted timestamps before creating or loading a session', async () => {
     const named = manager();
     await named.create(alice, 'review');
