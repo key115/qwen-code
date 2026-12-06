@@ -20,6 +20,19 @@ import { isInteractiveInvocation } from './interactive-mode.js';
 import { NPM_RUNTIME_CONTEXT } from './env-provenance.js';
 import { selectTuiRenderer } from '../ui/opentui/renderer-selection.js';
 
+// 【補足】このファイルの役割: npm-runtime.ts の単体テスト。npm-runtime.ts は、npm 公開版として
+// インストールされた qwen が OpenTUI レンダラーを使うとき、同梱の optionalDependencies にある
+// Bun ランタイム（@oven/bun-<platform>-<arch>）へ処理を引き継いで再起動（handoff）するかを判定する
+// selectNpmBunHandoff() と、Bun 上でも「npm を実行すべき元の Node.js」のパスを返す getNpmNodePath() を持つ。
+// 呼び出し元は packages/cli/src/llm.tsx（起動時）と updateCheck.ts / handleAutoUpdate.ts（更新時）。
+// テストの構成:
+//   - 'npm Bun runtime admission': どの条件で Bun へ引き継ぐか／引き継がないか／strict モードで失敗するか
+//   - 'npm interpreter identity': Bun に引き継いだ後も元の Node.js のパスを正しく保持できるか
+//   - 'shared interactive mode': 対話モード判定 isInteractiveInvocation() の組み合わせ
+// 実ファイルで偽の npm インストール構成（node_modules/@qwen-code/qwen-code など）を一時ディレクトリに作って検証する。
+
+// 【補足】テスト中に書き換える process のプロパティを退避し、afterEach で元に戻す。
+// roots は fixture() が作った一時ディレクトリの一覧で、各テスト後に削除する。
 const roots: string[] = [];
 const originalVersions = Object.getOwnPropertyDescriptor(process, 'versions')!;
 const originalExecPath = process.execPath;
@@ -35,12 +48,18 @@ afterEach(() => {
     rmSync(root, { recursive: true, force: true });
 });
 
+// 【補足】実行権限（0o755）付きでファイルを作るヘルパー。既定内容は何もしないシェルスクリプト。
 function file(path: string, content = '#!/bin/sh\nexit 0\n'): string {
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, content, { mode: 0o755 });
   return path;
 }
 
+// 【補足】npm でグローバルインストールされた状態を模したディレクトリ構成を作る。
+//   <outer>/node_modules/@qwen-code/qwen-code/{package.json, cli.js, cli-entry.js}
+//   <outer or root>/node_modules/@oven/bun-<platform>-<arch>/{package.json, bin/bun}
+// nested=true なら Bun パッケージを qwen-code の内側の node_modules に置く（npm の配置の揺れを再現）。
+// options は selectNpmBunHandoff() に渡す「引き継ぎ可能な」既定の入力（対話モード、OpenTUI 指定など）。
 function fixture({ nested = false, platform = 'darwin', arch = 'arm64' } = {}) {
   const outer = mkdtempSync(join(tmpdir(), 'qwen-npm-runtime-'));
   roots.push(outer);
@@ -75,6 +94,7 @@ function fixture({ nested = false, platform = 'darwin', arch = 'arm64' } = {}) {
   return { outer, root, script, name, bun, dependency, manifest, options };
 }
 
+// 【補足】Bun への引き継ぎ（handoff）可否の判定を検証するグループ。
 describe('npm Bun runtime admission', () => {
   it.each([
     ['darwin', 'arm64', false],
@@ -82,6 +102,9 @@ describe('npm Bun runtime admission', () => {
     ['linux', 'arm64', true],
     ['linux', 'x64', false],
   ] as const)(
+    // 【補足】各プラットフォーム／アーキテクチャで、インストール済みの Bun を選ぶこと。
+    // 子プロセスの環境変数 NPM_RUNTIME_CONTEXT に {node, bun, cli} の実パスを JSON で渡すことも確認する
+    // （Bun 側でこれを読んで元の Node.js を特定する）。
     'uses only the installed %s-%s runtime (nested=%s)',
     (platform, arch, nested) => {
       const f = fixture({ platform, arch, nested });
@@ -99,6 +122,7 @@ describe('npm Bun runtime admission', () => {
   );
 
   it.each(['26.4.0', '27.0.0'])(
+    // 【補足】新しい Node.js バージョン（26 / 27）でも同様に Bun へ引き継ぐこと。
     'hands Node %s npm OpenTUI to its installed private Bun',
     (node) => {
       const f = fixture();
@@ -118,6 +142,10 @@ describe('npm Bun runtime admission', () => {
     },
   );
 
+  // 【補足】「OpenTUI を使いたいが Bun へ引き継げない」ケースの一覧。Windows、未対応アーキテクチャ、
+  // musl libc、再起動の無効化、Node 固有のフラグ（Bun へ安全に引き継げない）、
+  // NODE_OPTIONS / BUN_OPTIONS（任意コードの preload につながる）など。
+  // `Partial<Parameters<typeof selectNpmBunHandoff>[0]>` は「関数の第 1 引数の型の、全プロパティ省略可能版」。
   const unavailableCases: Array<
     [string, Partial<Parameters<typeof selectNpmBunHandoff>[0]>]
   > = [
@@ -141,12 +169,16 @@ describe('npm Bun runtime admission', () => {
     ['whole-CLI sandbox', { sandbox: true }],
     ['inside sandbox', { env: { QWEN_TUI_RENDERER: 'opentui', SANDBOX: '1' } }],
     ['already Bun', { versions: { bun: '1.3.14', node: '24.3.0' } }],
+    // 【補足】上の配列は「そもそも引き継ぐ必要がない」ケース（Ink レンダラー、非対話、ACP などの
+    // プロトコルモード、サンドボックス、既に Bun 上など）。undefined（引き継がない）を返すこと。
   ])('does not hand off %s', (_name, override) => {
     const f = fixture();
     expect(selectNpmBunHandoff({ ...f.options, ...override })).toBeUndefined();
   });
 
   it.each(unavailableCases)(
+    // 【補足】引き継げないケースでは、通常は undefined を返して Node.js のまま続行（フォールバック）し、
+    // QWEN_TUI_RENDERER_STRICT=true のときは黙って妥協せず例外にすること。
     'falls back or fails strict for %s',
     (_name, override) => {
       const f = fixture();
@@ -165,6 +197,9 @@ describe('npm Bun runtime admission', () => {
     },
   );
 
+  // 【補足】Node 26/27 で引き継げない場合、レンダラー選択 selectTuiRenderer() も OpenTUI ではなく
+  // Ink を選ぶこと（両者の判断が食い違わないこと）、strict ではどちらも例外になることを確認する。
+  // 【推測】この Node バージョンでは OpenTUI を Node 上で直接動かせないため、Bun が必須になる。
   for (const node of ['26.4.0', '27.0.0']) {
     it.each(unavailableCases)(
       `keeps Node ${node} out of OpenTUI when handoff is unavailable: %s`,
@@ -192,6 +227,8 @@ describe('npm Bun runtime admission', () => {
   }
 
   it.each(['26.4.0', '27.0.0'])(
+    // 【補足】Bun パッケージ自体が未インストールの場合も同様に Ink に落ちる。strict 時のメッセージは
+    // 「optional dependency をインストールせよ」という対処法を示すもの。
     'keeps Node %s out of OpenTUI when its private Bun is missing',
     (node) => {
       const f = fixture();
@@ -211,6 +248,8 @@ describe('npm Bun runtime admission', () => {
     },
   );
 
+  // 【補足】process.report.getReport()（glibc/musl 判定に使える重い処理）を、
+  // OpenTUI を使わない通常起動では呼ばないこと。起動時間を悪化させないため。
   it('does not probe the host report for an ordinary startup', () => {
     const report = vi.spyOn(process.report, 'getReport');
     const f = fixture();
@@ -225,6 +264,7 @@ describe('npm Bun runtime admission', () => {
     expect(report).not.toHaveBeenCalled();
   });
 
+  // 【補足】--expose-gc だけは許可リストにあり、引き継ぎを妨げないこと。
   it('accepts expose-gc without forwarding arbitrary Node flags', () => {
     const f = fixture();
     expect(
@@ -234,6 +274,8 @@ describe('npm Bun runtime admission', () => {
   });
 
   it.each(['missing', 'wrong version', 'wrong name', 'unpinned'])(
+    // 【補足】Bun パッケージが無い・バージョン違い・名前違い・バージョンが固定されていない（^1.3.14）
+    // 場合は信頼できないので使わないこと。改ざんや想定外のバイナリ実行を防ぐ。
     'rejects an optional runtime that is %s',
     (problem) => {
       const f = fixture();
@@ -266,6 +308,7 @@ describe('npm Bun runtime admission', () => {
     },
   );
 
+  // 【補足】実行権限の無い bun は使わないこと（Windows には実行ビットが無いのでスキップ）。
   it.skipIf(process.platform === 'win32')(
     'rejects a non-executable private runtime',
     () => {
@@ -275,6 +318,8 @@ describe('npm Bun runtime admission', () => {
     },
   );
 
+  // 【補足】qwen-code のインストール位置より上位の node_modules にある Bun を拾わないこと
+  // （別プロジェクトの依存を誤って実行しないため）。
   it('does not use a dependency found above this installation', () => {
     const f = fixture();
     const nestedRoot = join(
@@ -289,6 +334,8 @@ describe('npm Bun runtime admission', () => {
     expect(selectNpmBunHandoff({ ...f.options, script })).toBeUndefined();
   });
 
+  // 【補足】ソースのビルド出力（dist）やスタンドアロン版の配置は npm インストールとみなさず、
+  // strict 指定でも例外にならず undefined を返すこと。
   it('does not turn source or standalone layouts into npm installs', () => {
     const f = fixture();
     for (const suffix of ['dist', 'standalone/lib']) {
@@ -306,7 +353,11 @@ describe('npm Bun runtime admission', () => {
   });
 });
 
+// 【補足】Bun に引き継いだ後のプロセスで、npm 実行用の Node.js パスを正しく求められるかを検証するグループ。
 describe('npm interpreter identity', () => {
+  // 【補足】Bun 上で起動した状態を再現するヘルパー。execPath / argv / versions.bun を偽装し、
+  // NPM_RUNTIME_CONTEXT を設定してから vi.resetModules() でモジュールを読み直す。
+  // npm-runtime.ts は読み込み時（boot 時）に一度だけ Node パスを確定するため、読み直しが必要。
   async function bootBun(context: string, f: ReturnType<typeof fixture>) {
     process.execPath = f.bun;
     process.argv = [f.bun, f.script];
@@ -319,6 +370,8 @@ describe('npm interpreter identity', () => {
     return import('./npm-runtime.js');
   }
 
+  // 【補足】起動後に環境変数が書き換えられても、起動時に確定した元の Node パスを返し続けること。
+  // また execPath / argv は Bun のまま変更しない（アプリの自己認識を壊さない）こと。
   it('captures original Node before env changes and keeps application identity intact', async () => {
     const f = fixture();
     const childEnv = selectNpmBunHandoff(f.options)!.childEnv;
@@ -334,6 +387,8 @@ describe('npm interpreter identity', () => {
     expect(process.argv[1]).toBe(f.script);
   });
 
+  // 【補足】元の Node.js が削除されていても、そのパスを返す（Bun で npm を動かすような
+  // 暗黙の切り替えをしない）こと。
   it('keeps a removed original Node path so npm cannot silently switch to Bun', async () => {
     const f = fixture();
     const removedNode = join(f.outer, 'removed-node');
@@ -349,6 +404,8 @@ describe('npm interpreter identity', () => {
   });
 
   it.each(['malformed', 'different CLI', 'different Bun'])(
+    // 【補足】NPM_RUNTIME_CONTEXT が壊れている・CLI や Bun のパスが現在のプロセスと一致しない場合は
+    // 信用せず、現在の実行ファイル（Bun）を返すこと。
     'does not accept %s context',
     async (problem) => {
       const f = fixture();
@@ -370,6 +427,8 @@ describe('npm interpreter identity', () => {
   );
 });
 
+// 【補足】isInteractiveInvocation(args, tty) の判定表。[引数, TTY かどうか, 期待値] の組で、
+// -p/--prompt や query 指定は非対話、-i/--prompt-interactive 指定は TTY なら対話になることを確認する。
 describe('shared interactive mode', () => {
   it.each([
     [{}, true, true],
