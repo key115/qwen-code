@@ -18,24 +18,8 @@
 
   Public HTTPS profiles require no entry here.
 -->
-<!--
-  Qwen Code Android シェルのネットワークセキュリティ設定。
-
-  デーモンへの接続には次の 3 通りがある。
-    1. ループバック（localhost / 127.0.0.1 / [::1]）。下の設定で明示的に許可する。
-    2. LAN（http://192.168.x.x、http://10.x.x.x など）。平文 HTTP には個別の許可が必要。
-    3. 公開 TLS エンドポイント（https://）。既定の設定で接続できる。
-
-  メンテナーの @wenshao が Issue #11704 で説明したとおり、Android は API 28 以降、
-  既定で平文通信を拒否する。LAN のプロファイルで HTTP を使う場合は専用の設定項目が必要になる。
-
-  平文通信は原則禁止し、開発用に明記したドメインまたは IP アドレスだけを許可する。
-  現在許可しているのは開発用のループバックだけで、LAN 内のデーモンに平文 HTTP で
-  接続する場合は運用者が接続先を追加する。公開 HTTPS に設定項目を追加する必要はない。
--->
 <network-security-config>
     <!-- Block cleartext globally (Android 9+ default, enforced on all APIs here). -->
-    <!-- すべての接続先で平文通信を拒否する。Android 9 以降の既定動作を、ここでは全対応 API に適用する。 -->
     <base-config cleartextTrafficPermitted="false">
         <trust-anchors>
             <certificates src="system" />
@@ -43,7 +27,6 @@
     </base-config>
 
     <!-- Allow cleartext for loopback — used in development / local daemon. -->
-    <!-- 開発用・ローカルのデーモンへの接続に使うループバックでだけ平文通信を許可する。 -->
     <domain-config cleartextTrafficPermitted="true">
         <domain includeSubdomains="false">localhost</domain>
         <domain includeSubdomains="false">127.0.0.1</domain>
@@ -58,9 +41,5 @@
             <domain includeSubdomains="false">192.168.1.100</domain>
         </domain-config>
       Or configure the daemon with a TLS certificate and key to use HTTPS.
-    -->
-    <!--
-      LAN 内のデーモンに平文 HTTP で接続する場合は、上の例のようにデーモンのホスト名または IP を追加する。
-      デーモンに TLS 証明書と鍵を設定して HTTPS を使うこともできる。
     -->
 </network-security-config>
