@@ -11,7 +11,23 @@
  *
  * Uses direct HTTP fetch with redirect handling, LRU content cache,
  * and secondary model processing via the session ModelProviderManager.
+ *
+ * 日本語
+ * WebFetch ツール — URL からコンテンツを取得し、HTML を Markdown に変換して、
+ * 読みやすい内容をそのまま返すか、ローカルに保存したソースファイル付きで要約して返す。
+ * リダイレクト処理付きの直接 HTTP 取得、LRU コンテンツキャッシュ、そしてセッションの
+ * ModelProviderManager 経由の二次モデル（secondary model）による処理を使う。
  */
+
+// 【補足】このファイルの役割: モデルが呼ぶ WebFetch ツール（引数: url と prompt）の実装。
+// 全体の流れ:
+// 1. URL 検証（長さ・認証情報の有無・ホスト形式）。http は https に格上げ。
+// 2. キャッシュ確認 → 無ければ fetch（リダイレクトは同一オリジンのみ自動追従、別ホストはモデルに通知）。
+// 3. HTML は turndown で Markdown 化し、web-fetch-source.ts の saveWebFetchSource() でファイル保存。
+// 4. 設定 webfetch_model_policy に従い、direct モードなら本文（先頭 5 万文字まで）をそのまま返し、
+//    summary モードなら二次モデル（要約用の別の LLM 呼び出し）に prompt に沿って要約させて返す。
+//    事前承認ホスト（web-fetch-preapproved.ts）かどうかは、要約プロンプトの引用制限の緩さに影響する。
+// ツール登録は tools/definitions/coreTools.ts（CORE_TOOL_SET）経由。結果型 WebFetchResult は tools.ts。
 
 
 import {
@@ -60,15 +76,19 @@ import { parseObjectGateValue } from '../config-service/features/gateParseUtils.
 
 // ---------------------------------------------------------------------------
 // Constants
+// 定数
+// 【補足】URL 長上限 2000 文字、レスポンス本文の上限 10MB、1 リクエストのタイムアウト 60 秒、
+// 全体（リダイレクト追従含む）のタイムアウト 120 秒、リダイレクト最大 10 回、
+// キャッシュは 15 分有効・合計 52MB まで。Markdown は 10 万文字、そのまま返す素材は 5 万文字まで。
 // ---------------------------------------------------------------------------
 
 const MAX_URL_LENGTH = 2000;
-const MAX_CONTENT_LENGTH = 10_485_760; // 10 MB
+const MAX_CONTENT_LENGTH = 10_485_760; // 10 MB （10MB）
 const FETCH_TIMEOUT_MS = 60_000;
 const TOTAL_TIMEOUT_MS = 120_000;
 const MAX_REDIRECTS = 10;
-const CACHE_TTL_MS = 900_000; // 15 min
-const MAX_CACHE_SIZE = 52_428_800; // 52 MB
+const CACHE_TTL_MS = 900_000; // 15 min （15 分）
+const MAX_CACHE_SIZE = 52_428_800; // 52 MB （52MB）
 const INVALID_SESSION_CONTEXT_MESSAGE =
   'WebFetch is unavailable because its model session context is invalid. Continue without WebFetch.';
 const MAX_MARKDOWN_LENGTH = 100_000;
@@ -79,10 +99,16 @@ const WEB_FETCH_MAX_OUTPUT_TOKENS = 8192;
 // While the secondary model summarizes the fetched page (which can take
 // ~15-25s with no intermediate output), emit a progress heartbeat this often so
 // the UI keeps showing forward motion instead of appearing frozen/stuck.
+// 二次モデルが取得ページを要約している間（途中出力なしで約 15〜25 秒かかることがある）、
+// この間隔で進捗のハートビートを出す。UI が固まった／止まったように見えず、
+// 進んでいることを示し続けられるようにするため。
 const PROGRESS_HEARTBEAT_MS = 1_000;
 const MAX_DIAGNOSTIC_CODE_LENGTH = 80;
 const TOOL_ERROR_DETAILS_SCHEMA_VERSION = 1;
 
+// 【補足】エラー時に ToolResult.data に入れる診断データ（テレメトリ用）。
+// stage＝どの段階で失敗したか（url_validation / fetch_request / content_size など）、
+// subtype＝失敗の分類（rate_limited / network_timeout など）、details_json＝詳細の JSON 文字列。
 interface WebFetchDiagnosticData extends Record<string, unknown> {
   tool_error_stage: string;
   tool_error_subtype: string;
@@ -97,6 +123,8 @@ interface WebFetchDiagnosticOptions {
   details?: Record<string, unknown>;
 }
 
+// 【補足】診断データを持ち運ぶための独自例外。深い処理で throw し、execute() の catch で
+// data を取り出して ToolResult.data に入れる。
 class WebFetchDiagnosticError extends Error {
   constructor(
     message: string,
@@ -107,6 +135,7 @@ class WebFetchDiagnosticError extends Error {
   }
 }
 
+// 【補足】値が undefined のキーを取り除いたコピーを返す（JSON を小さく保つため）。
 function compactDiagnosticObject(
   value: Record<string, unknown>,
 ): Record<string, unknown> {
@@ -145,6 +174,7 @@ function isWebFetchDiagnosticError(
   return error instanceof WebFetchDiagnosticError;
 }
 
+// 【補足】エラーコードを 80 文字以内の文字列に正規化する（数値は文字列化、それ以外は undefined）。
 function sanitizeDiagnosticCode(value: unknown): string | undefined {
   if (typeof value === 'string' && value.length > 0) {
     return value.slice(0, MAX_DIAGNOSTIC_CODE_LENGTH);
@@ -155,6 +185,8 @@ function sanitizeDiagnosticCode(value: unknown): string | undefined {
   return undefined;
 }
 
+// 【補足】エラーオブジェクトから code / errorCode / error_code を探す。見つからなければ
+// cause（Node.js の fetch は実際のネットワークエラーを error.cause に包む）も調べる。
 function getErrorCode(error: unknown): string | undefined {
   if (typeof error !== 'object' || error === null) return undefined;
   const record = error as Record<string, unknown>;
@@ -174,6 +206,8 @@ function getErrorCode(error: unknown): string | undefined {
   return undefined;
 }
 
+// 【補足】ここから 3 関数でエラーを分類する。優先順位は
+// HTTP ステータス → ネットワークエラーコード（UND_ERR_*＝undici、EAI_*＝DNS 解決失敗など）→ 'exception'。
 function classifyHttpStatus(status: number | undefined): string | undefined {
   if (status === undefined) return undefined;
   if (status === 429) return 'rate_limited';
@@ -209,6 +243,9 @@ function classifyErrorSubtype(error: unknown): string {
   );
 }
 
+// 【補足】取得処理中の例外から診断データを作る。既定は stage='fetch_request' だが、
+// このファイル内で投げるエラーメッセージ（'Invalid URL' / 'Response too large' 等）を見て
+// stage・subtype をより具体的なものに上書きする。
 function createFetchProcessingDiagnosticData(
   error: unknown,
 ): WebFetchDiagnosticData {
@@ -246,6 +283,13 @@ function createFetchProcessingDiagnosticData(
 // pages that return 403 or a 200 interstitial), so we state our identity.
 // Version comes from getVersion() (memoized) to match the other product UA
 // builders and pick up the same robust package.json fallback.
+// 外部への取得で使う、ブラウザを装わない User-Agent。ブラウザのふりをせず、
+// 自分が何者かと連絡先 URL を明示する（クローラーの作法）。
+// 空／undici 既定の UA やブラウザの UA は、UA ベースの WAF に引っかかることがある
+// （例: 403 を返すチャレンジページや、200 で返る中間ページ）。そのため身元を明示する。
+// バージョンは getVersion()（メモ化済み）から取り、他の製品 UA 生成処理と揃え、
+// 同じ堅牢な package.json フォールバックを利用する。
+// 【補足】結果は例えば "qwen/1.2.3 (+https://...)" のような形式になる。
 async function getWebFetchUserAgent(): Promise<string> {
   const version = await getVersion();
   return `${BRAND_CLI_BIN}/${version} (+${BRAND_WEBSITE_URL})`;
@@ -253,8 +297,13 @@ async function getWebFetchUserAgent(): Promise<string> {
 
 // ---------------------------------------------------------------------------
 // URL validation
+// URL の検証
 // ---------------------------------------------------------------------------
 
+// 【補足】次の場合は不正な URL として拒否する:
+// - 2000 文字超 / URL として解析できない
+// - user:pass@host のような認証情報を含む（資格情報の漏えい防止）
+// - ホスト名にドットが無い（localhost や社内の単一ラベル名などへのアクセス抑止）
 function validateURL(url: string): boolean {
   if (url.length > MAX_URL_LENGTH) return false;
   let parsed: URL;
@@ -270,8 +319,12 @@ function validateURL(url: string): boolean {
 
 // ---------------------------------------------------------------------------
 // Redirect helpers
+// リダイレクト関連のヘルパー
 // ---------------------------------------------------------------------------
 
+// 【補足】リダイレクト先を自動追従してよいかの判定。プロトコル・ポートが同じで、
+// 認証情報を含まず、先頭の "www." を除いたホスト名が一致すれば「同一オリジン」とみなす。
+// 例: https://example.com → https://www.example.com は追従可、別ドメインへは追従しない。
 function isSameOrigin(a: string, b: string): boolean {
   try {
     const urlA = new URL(a);
@@ -286,6 +339,7 @@ function isSameOrigin(a: string, b: string): boolean {
   }
 }
 
+// 【補足】Location ヘッダーが相対パス（例: "/new"）でも、元 URL を基準に絶対 URL に解決する。
 function resolveRedirectUrl(location: string, baseUrl: string): string {
   try {
     return new URL(location, baseUrl).toString();
@@ -296,6 +350,7 @@ function resolveRedirectUrl(location: string, baseUrl: string): string {
 
 // ---------------------------------------------------------------------------
 // LRU Content Cache
+// LRU（最も長く使われていないものから捨てる）方式のコンテンツキャッシュ
 // ---------------------------------------------------------------------------
 
 interface CacheEntry<V> {
@@ -304,6 +359,10 @@ interface CacheEntry<V> {
   expiresAt: number;
 }
 
+// 【補足】サイズ上限（バイト）と有効期限（TTL）付きのキャッシュ。
+// JavaScript の Map は「挿入順」を保持するため、アクセス時に delete → set で末尾へ移動すれば
+// 先頭が最も古いエントリになる（Java の LinkedHashMap(accessOrder=true) と同じ発想）。
+// 同じ URL を短時間に何度も取得するときのネットワーク往復を省く。
 class ContentCache<V> {
   private readonly map = new Map<string, CacheEntry<V>>();
   private totalBytes = 0;
@@ -325,6 +384,7 @@ class ContentCache<V> {
       return undefined;
     }
     // Move to end for LRU ordering
+    // LRU 順序を保つため末尾へ移動する
     this.map.delete(key);
     this.map.set(key, entry);
     return entry.value;
@@ -337,6 +397,8 @@ class ContentCache<V> {
       this.totalBytes -= existing.sizeBytes;
     }
     // Evict oldest entries until we have space
+    // 空きができるまで最も古いエントリから追い出す
+    // 【補足】`!` は「null/undefined ではない」とコンパイラに断言する非 null アサーション。
     while (this.totalBytes + sizeBytes > this.maxBytes && this.map.size > 0) {
       const oldest = this.map.keys().next().value!;
       const entry = this.map.get(oldest)!;
@@ -362,8 +424,10 @@ class ContentCache<V> {
 
 // ---------------------------------------------------------------------------
 // Content types
+// コンテンツの型
 // ---------------------------------------------------------------------------
 
+// 【補足】外部の取得サービス（WebFetchContentProvider）が返すページ内リンク・メディアの情報。
 export interface WebFetchPageLink {
   href: string;
   text?: string;
@@ -378,7 +442,9 @@ export interface WebFetchPageMedia {
   format?: string;
 }
 
-/** Optional product fetcher. Undefined keeps the original local fetch path. */
+/** Optional product fetcher. Undefined keeps the original local fetch path. （任意の製品側フェッチャー。未指定なら従来のローカル取得経路を使う） */
+// 【補足】製品（ホストアプリ）が独自のサーバー側取得サービスを差し込める仕組み。
+// WebFetchContentProvider が undefined を返す／未設定の場合は、このファイルの直接 fetch にフォールバックする。
 export interface WebFetchRemoteContent {
   fetchedAt?: string;
   content: string;
@@ -396,7 +462,10 @@ export type WebFetchContentProvider = (
   signal: AbortSignal,
 ) => Promise<WebFetchRemoteContent | undefined>;
 
-/** Supplement the page text with bounded textual references, never inline media bytes. */
+/** Supplement the page text with bounded textual references, never inline media bytes. （ページ本文に、上限付きのテキスト形式の参照情報を補う。メディアのバイト列は決して埋め込まない） */
+// 【補足】links / media の各エントリを "links.internal: {...}" のような 1 行 JSON にして列挙する。
+// JSON.stringify の replacer で 'data'（base64 などの中身）を除外し、budget（文字数予算）を
+// 超える行はスキップする。例: budget=500 なら合計 500 文字以内に収まる行だけ出力。
 function remoteReferences(
   content: WebFetchRemoteContent,
   budget = Infinity,
@@ -421,8 +490,11 @@ function remoteReferences(
   return lines.length ? header + lines.join('\n') : '';
 }
 
+// 【補足】Pick<T, K> は T から指定プロパティだけを抜き出した型を作るユーティリティ型。
 type WebFetchContext = Pick<AgentLoopContext, 'config' | 'promptId'>;
 
+// 【補足】取得・変換後のコンテンツ。content は Markdown（またはテキスト）、
+// references はユーザー/ファイル向けの参照情報、modelReferences はモデル向けに予算を絞った参照情報。
 interface FetchedContent {
   fetchedAt: string;
   references?: string;
@@ -433,14 +505,19 @@ interface FetchedContent {
   codeText: string;
 }
 
+// 【補足】モジュールスコープのキャッシュ（プロセス内で 1 つ、全セッション共有のシングルトン）。
 const cache = new ContentCache<FetchedContent>(MAX_CACHE_SIZE, CACHE_TTL_MS);
 
+// 【補足】キャッシュを空にする。主にテストやセッションリセットで使う。
 export function clearWebFetchCache(): void {
   cache.clear();
 }
 
 // ---------------------------------------------------------------------------
 // Lazy turndown singleton
+// turndown（HTML→Markdown 変換ライブラリ）の遅延初期化シングルトン
+// 【補足】動的 import() で初回使用時にだけ読み込み、起動時間を短く保つ。
+// `??=` は「左辺が null/undefined のときだけ代入する」演算子なので、Promise は一度だけ作られる。
 // ---------------------------------------------------------------------------
 
 type TurndownCtor = typeof import('turndown');
@@ -454,6 +531,9 @@ function getTurndownService(): Promise<InstanceType<TurndownCtor>> {
 
 // ---------------------------------------------------------------------------
 // Redirect info type
+// リダイレクト情報の型
+// 【補足】別オリジンへのリダイレクトは自動追従せず、この情報をモデルに返して
+// 「新しい URL で改めて WebFetch するか」をモデル（と権限確認）に委ねる。
 // ---------------------------------------------------------------------------
 
 interface RedirectInfo {
@@ -466,6 +546,9 @@ interface RedirectInfo {
 // Non-2xx HTTP response. Carried structurally so callers can short-circuit
 // before the secondary model — an error body is not worth summarizing, and
 // doing so wastes ~60s of model time on 404/500 pages.
+// 2xx 以外の HTTP 応答。構造化して返すことで、呼び出し側は二次モデルに渡す前に
+// 処理を打ち切れる。エラーページの本文は要約する価値がなく、404/500 ページで
+// 要約すると約 60 秒ものモデル時間が無駄になるため。
 interface HttpErrorInfo {
   type: 'http_error';
   statusCode: number;
@@ -488,8 +571,13 @@ function isHttpErrorInfo(
 
 // ---------------------------------------------------------------------------
 // Main fetch function
+// メインの取得関数
 // ---------------------------------------------------------------------------
 
+// 【補足】ローカル（このプロセスから直接）で URL を取得し、Markdown にして返す。
+// 戻り値は 3 種のいずれか: 取得成功（FetchedContent）/ 別オリジンへのリダイレクト（RedirectInfo）/
+// 2xx 以外の HTTP 応答（HttpErrorInfo）。URL 不正・リダイレクト過多・サイズ超過などは例外を投げる。
+// 呼び出し元は WebFetchToolInvocation.fetchContent()（製品側プロバイダーが無い／失敗した場合）。
 async function getURLMarkdownContent(
   url: string,
   signal: AbortSignal,
@@ -500,6 +588,7 @@ async function getURLMarkdownContent(
   }
 
   // Upgrade http → https
+  // http を https に格上げする（盗聴・改ざん対策）
   const urlObj = new URL(url);
   if (urlObj.protocol === 'http:') {
     urlObj.protocol = 'https:';
@@ -510,6 +599,9 @@ async function getURLMarkdownContent(
   runLogger.debug(`[WebFetch] fetching url=${upgradedUrl}`);
 
   // Check cache
+  // キャッシュを確認する
+  // 【補足】ヒット時はスプレッド構文 `{ ...cached }` で浅いコピーを返し、呼び出し側が
+  // オブジェクトを書き換えてもキャッシュ本体が汚れないようにしている。
   const cached = cache.get(upgradedUrl);
   if (cached) {
     runLogger.debug(
@@ -519,6 +611,11 @@ async function getURLMarkdownContent(
   }
 
   // Fetch with redirect handling
+  // リダイレクトを自前で処理しながら取得する
+  // 【補足】redirect: 'manual' で fetch の自動追従を無効化し、3xx を自分で判定する。
+  // 自動追従させると、許可していない別ホストへ黙って移動してしまうため。
+  // ループは「同一オリジンへのリダイレクト → URL を差し替えて continue」、
+  // 「別オリジン → RedirectInfo を返す」、「3xx 以外 → break」で終わる。
   let currentUrl = upgradedUrl;
   let redirectCount = 0;
   let response: Response;
@@ -540,6 +637,7 @@ async function getURLMarkdownContent(
     );
 
     // Handle redirects
+    // リダイレクトを処理する
     if ([301, 302, 307, 308].includes(response.status)) {
       const location = response.headers.get('location');
       if (!location) {
@@ -561,6 +659,7 @@ async function getURLMarkdownContent(
         continue;
       }
       // Cross-origin redirect — return info to caller
+      // 別オリジンへのリダイレクト — 情報を呼び出し側に返す
       runLogger.debug(
         `[WebFetch] cross-origin redirect detected: ${currentUrl} → ${redirectUrl}`,
       );
@@ -578,6 +677,10 @@ async function getURLMarkdownContent(
   // caching, or summarizing with the secondary model. Return a structured
   // error so the caller can report it immediately instead of spending ~60s
   // "analyzing" a 404/500 body.
+  // 2xx 以外は早期に打ち切る: エラーページは読む・変換する・キャッシュする・二次モデルで
+  // 要約する価値がない。構造化したエラーを返し、404/500 の本文を約 60 秒かけて
+  // 「分析」する代わりに、呼び出し側がすぐ報告できるようにする。
+  // 【補足】`response!` の `!` は、while(true) ループ後に必ず代入済みであることをコンパイラに伝える。
   if (response!.status < 200 || response!.status >= 300) {
     const retryAfterMs = readRetryAfterHeaderMs(response!.headers);
     runLogger.warn(
@@ -585,6 +688,9 @@ async function getURLMarkdownContent(
     );
     // Release the socket promptly — we never read this error body. Swallow
     // any rejection so it can't surface as an unhandled rejection after return.
+    // エラー本文は読まないので、ソケットをすぐ解放する。return 後に未処理の
+    // Promise 拒否（unhandled rejection）として表面化しないよう、拒否は握りつぶす。
+    // 【補足】`void` は「この Promise を await しない」ことを明示する書き方。
     void response!.body?.cancel().catch(() => undefined);
     return {
       type: 'http_error',
@@ -596,6 +702,9 @@ async function getURLMarkdownContent(
   }
 
   // Read body with streaming size limit
+  // ストリーミングでサイズ上限を守りながら本文を読む
+  // 【補足】10MB を超えた時点で読み込みを中止して例外（'Response too large' 系）にする。
+  // 巨大ファイルでメモリを使い果たさないため。
   const buffer = await readLimitedResponseBody(response!, MAX_CONTENT_LENGTH, {
     logTag: 'WebFetch',
   });
@@ -610,6 +719,7 @@ async function getURLMarkdownContent(
   );
 
   // HTML → Markdown conversion
+  // HTML を Markdown に変換する（タグが減ってトークン数を大きく節約できる）。HTML 以外はそのまま。
   let content: string;
   if (contentType.includes('text/html')) {
     content = (await getTurndownService()).turndown(bodyText);
@@ -622,6 +732,8 @@ async function getURLMarkdownContent(
 
   // Store in cache (use content string byte length, not raw HTTP buffer size,
   // since content may be much smaller after HTML→Markdown conversion)
+  // キャッシュに保存する（サイズは生の HTTP バッファではなく変換後の文字列のバイト長を使う。
+  // HTML→Markdown 変換後はずっと小さくなることがあるため）
   const contentBytes = Buffer.byteLength(content, 'utf-8');
   const fetchedAt = new Date().toISOString();
   cache.set(
@@ -638,8 +750,14 @@ async function getURLMarkdownContent(
 
 // ---------------------------------------------------------------------------
 // Secondary model prompt
+// 二次モデルに渡すプロンプト
 // ---------------------------------------------------------------------------
 
+// 【補足】二次モデル（要約用の別の LLM 呼び出し）へのプロンプトを組み立てる。
+// 構成: ページ本文 → （切り詰めた場合の注意書き）→ メインモデルが指定した prompt → ガイドライン。
+// 事前承認ドメイン（公式ドキュメント等）ではコード例や抜粋を自由に含めてよいが、
+// それ以外では著作権配慮のため「引用は 125 文字まで」「歌詞の再現禁止」などの制約を課す。
+// bodyTruncated を伝えるのは、本文の一部しか見ていないのに「情報が無い」と誤断させないため。
 function makeSecondaryModelPrompt(
   markdownContent: string,
   prompt: string,
@@ -669,10 +787,14 @@ ${guidelines}
 
 // ---------------------------------------------------------------------------
 // Parameters
+// 引数（パラメーター）
 // ---------------------------------------------------------------------------
 
 /**
  * Parameters for the WebFetch tool.
+ *
+ * 日本語
+ * WebFetch ツールの引数。url＝取得対象、prompt＝取得した内容から何を知りたいか（二次モデルへの指示）。
  */
 export interface WebFetchToolParams {
   url: string;
@@ -681,8 +803,11 @@ export interface WebFetchToolParams {
 
 // ---------------------------------------------------------------------------
 // Invocation
+// 呼び出し（1 回分の実行）
 // ---------------------------------------------------------------------------
 
+// 【補足】WebFetch の 1 回分の実行を担うクラス。contentProvider（製品側の取得サービス、任意）と
+// preapprovedHostChecker（事前承認ホスト判定。テストで差し替え可能）を注入できる。
 class WebFetchToolInvocation extends BaseToolInvocation<
   WebFetchToolParams,
   ToolResult
@@ -708,6 +833,8 @@ class WebFetchToolInvocation extends BaseToolInvocation<
     }
   }
 
+  // 【補足】推奨経路。ToolUseContext からセッション ID・モデルポリシー取得関数・モデルキーを
+  // 取り出して executeInternal() に渡す。旧来の execute() はこれらを持たない簡易経路。
   override executeWithContext(ctx: ToolUseContext): Promise<ToolResult> {
     return this.executeInternal(
       ctx.signal,
@@ -730,6 +857,12 @@ class WebFetchToolInvocation extends BaseToolInvocation<
     );
   }
 
+  // 【補足】「direct モード（ページ内容をそのまま返す）」か「summary モード（二次モデルで要約）」かを決める。
+  // 設定値 webfetch_model_policy は { direct: [モデル名...], summary: [モデル名...] } 形式。
+  // - 設定なし・形式不正・読み取り失敗 → direct（安全側の既定）
+  // - 現在のモデルが両方に入っている → 矛盾として警告し direct
+  // - summary に入っているときだけ summary モード
+  // direct の場合、executeOperation() は二次モデルを呼ばず、本文を 5 万文字で切り詰めて返す。
   private useDirectMode(modelKey?: string): boolean {
     try {
       const key = modelKey ?? this.context.config.getModel();
@@ -770,7 +903,15 @@ class WebFetchToolInvocation extends BaseToolInvocation<
   ): Promise<ToolResult> {
     const startTime = performance.now();
     // Snapshot once per call, including calls that reuse cached content.
+    // 呼び出しごとに 1 回だけ判定を確定させる（キャッシュ済みコンテンツを再利用する呼び出しも含む）。
     const direct = this.useDirectMode(modelKey);
+    // 【補足】全体タイムアウト（120 秒）の仕組み:
+    // 1. deadlineController をタイマーで abort する。
+    // 2. AbortSignal.any() でユーザーのキャンセル signal と合成し、取得・要約処理に渡す
+    //    （どちらが発火しても下流の fetch / モデル呼び出しが中断される）。
+    // 3. deadlineResult は abort 時にタイムアウトのエラー結果で resolve する Promise。
+    //    Promise.race で本処理と競わせ、先に終わった方を返す。
+    // unref() はこのタイマーだけが残っていても Node.js プロセスの終了を妨げないようにする指定。
     const deadlineController = new AbortController();
     const deadlineTimer = setTimeout(() => {
       deadlineController.abort(
@@ -831,6 +972,13 @@ class WebFetchToolInvocation extends BaseToolInvocation<
     }
   }
 
+  // 【補足】取得経路の切り替え:
+  // 1. 製品側の contentProvider があれば先にそれで取得する。内容が空・10MB 超なら不正として例外、
+  //    別オリジンへのリダイレクトなら RedirectInfo を返す。成功なら Markdown 化して返す
+  //    （links/media の参照情報も付ける。モデル向けは 2 万文字に制限）。
+  // 2. provider が無い / undefined を返した / 失敗した場合は、ローカル取得 getURLMarkdownContent() へ
+  //    フォールバックする（失敗内容はデバッグログのみ）。
+  // ただし中断（キャンセル・タイムアウト）された場合は throwIfAborted() で即座に例外にし、フォールバックしない。
   private async fetchContent(
     url: string,
     signal: AbortSignal,
@@ -897,6 +1045,7 @@ class WebFetchToolInvocation extends BaseToolInvocation<
     return getURLMarkdownContent(url, signal);
   }
 
+  // 【補足】取得から結果組み立てまでの本処理。executeInternal() が全体タイムアウトと競わせて呼ぶ。
   private async executeOperation(
     signal: AbortSignal,
     sessionId: string,
@@ -919,13 +1068,20 @@ class WebFetchToolInvocation extends BaseToolInvocation<
 
       // Emit an initial progress line so the UI shows forward motion during the
       // network fetch instead of a static "Fetching content from ..." label.
+      // 最初の進捗行を出す。ネットワーク取得中も静的な「Fetching content from ...」ラベルではなく、
+      // 処理が進んでいる様子を UI に示すため。
+      // 【補足】`updateOutput?.(...)` はオプショナルチェーン呼び出し。updateOutput が undefined なら何もしない。
       updateOutput?.(`Fetching content from ${parsedUrl.hostname}…`);
 
       // Fetch URL content with redirect handling and caching
+      // リダイレクト処理とキャッシュ付きで URL の内容を取得する
       const response: FetchedContent | RedirectInfo | HttpErrorInfo =
         await this.fetchContent(url, signal);
 
       // Handle cross-origin redirect
+      // 別オリジンへのリダイレクトを処理する
+      // 【補足】エラー扱いにはせず、「新しい URL で WebFetch を呼び直して」という案内文を
+      // llmContent として返す。モデルが次のツール呼び出しで追従する（その際に改めて権限確認が走る）。
       if (isRedirectInfo(response)) {
         const statusText =
           response.statusCode === 301
@@ -967,6 +1123,9 @@ To complete your request, I need to fetch content from the redirected URL. Pleas
       }
 
       // Non-2xx HTTP response — report immediately, skip the secondary model.
+      // 2xx 以外の HTTP 応答 — 二次モデルを使わず即座に報告する。
+      // 【補足】error フィールドは付けず、案内文（同じ URL で再試行しないこと、Retry-After があれば
+      // その秒数）を llmContent に入れて返す。モデルに別の情報源を探させるため。
       if (isHttpErrorInfo(response)) {
         const retryHint =
           response.retryAfterMs !== undefined
@@ -997,6 +1156,14 @@ To complete your request, I need to fetch content from the redirected URL. Pleas
         };
       }
 
+      // 【補足】ここから取得成功時の処理:
+      // 1. 本文＋参照情報（fullContent）を saveWebFetchSource() でローカルファイルに保存する。
+      //    失敗しても致命的ではない（警告のみ）。ただし中断・セッション ID 不整合は再 throw。
+      // 2. direct モード: 先頭 5 万文字をそのまま返す（超えたら切り詰めの注記を付ける）。
+      //    summary モード: 本文を 10 万文字の予算（参照情報の分を差し引く）に収めて二次モデルで要約。
+      //    要約に失敗しても、ソースが保存できていれば「保存先を Read/Grep で読んで」と案内して続行する。
+      // 3. 最後に保存先ファイルの案内（source.note）を付け、モデルが全文を後から読めるようにする。
+      // 【補足】`Awaited<ReturnType<typeof f>>` は「関数 f の戻り値 Promise の中身の型」を取り出す型演算。
       const { content } = response;
       const fullContent = content + (response.references ?? '');
       const directTruncated = fullContent.length > MAX_DIRECT_MATERIAL_LENGTH;
@@ -1093,6 +1260,10 @@ To complete your request, I need to fetch content from the redirected URL. Pleas
         data: summaryDiagnostic,
       };
     } catch (error: unknown) {
+      // 【補足】例外を ToolResult に変換する（このメソッドは例外を外に投げない）:
+      // - セッション ID 不整合 → 「WebFetch なしで続行して」とモデルに伝えるエラー結果
+      // - 中断（キャンセル）→ エラー扱いにしない「キャンセルされた」結果
+      // - その他 → 診断データ付きの WEB_FETCH_PROCESSING_ERROR
       if (isSessionIdInvariantError(error)) {
         runLogger.error(
           `[WebFetch] unavailable because the model session context is invalid: ${getErrorMessage(error)}`,
@@ -1141,6 +1312,16 @@ To complete your request, I need to fetch content from the redirected URL. Pleas
 
   /**
    * Applies the user prompt to the fetched content using a secondary model.
+   *
+   * 日本語
+   * 二次モデルを使って、取得したコンテンツに（メインモデルが指定した）prompt を適用する。
+   * 【補足】処理の流れ:
+   * 1. 要約用プロンプトを組み立てる。sessionId が空なら SessionIdInvariantError（不正状態）。
+   * 2. getModelPolicy('web_fetch', ...) があれば呼び、使うモデルの上書き指定を得る（pull 型のモデル選択）。
+   * 3. ModelProviderManager でモデルを選び、推論（reasoning/thinking）を無効化し出力上限 8192 トークンに設定。
+   * 4. 実行中は 1 秒ごとに経過秒数を updateOutput で UI に流す（ハートビート）。
+   * 5. manager.inference() で LLM を呼び、text ブロックを連結。max_tokens で止まったら注記を付ける。
+   * 6. 失敗時は診断データ付きの WebFetchDiagnosticError に包んで投げる（中断等はそのまま再 throw）。
    */
   private async applyPromptToMarkdown(
     prompt: string,
@@ -1164,6 +1345,7 @@ To complete your request, I need to fetch content from the redirected URL. Pleas
     );
 
     // Pull-mode model selection: call getModelPolicy with purpose 'web_fetch'
+    // プル型のモデル選択: 用途 'web_fetch' で getModelPolicy を呼ぶ
     if (sessionId.trim().length === 0) {
       throw new SessionIdInvariantError(
         'Utility model requests require a non-empty sessionId.',
@@ -1175,10 +1357,10 @@ To complete your request, I need to fetch content from the redirected URL. Pleas
       const policyResult = await getModelPolicy(
         'web_fetch',
         sessionId,
-        0, // turnIndex — not applicable for web fetch
-        undefined, // agentId
+        0, // turnIndex — not applicable for web fetch （turnIndex。web fetch では該当しない）
+        undefined, // agentId （エージェント ID）
         signal,
-        undefined, // extras
+        undefined, // extras （追加の情報はなし）
       );
       policyTaskId = policyResult?.labels?.taskId;
       if (policyResult?.model) {
@@ -1213,6 +1395,9 @@ To complete your request, I need to fetch content from the redirected URL. Pleas
     // The secondary model summarization can run ~15-25s with no intermediate
     // output. Emit an elapsed-time heartbeat so the tool call visibly advances
     // in the UI instead of looking stuck at "Fetching content from ...".
+    // 二次モデルの要約は途中出力なしで約 15〜25 秒かかることがある。経過時間のハートビートを出し、
+    // UI 上でツール呼び出しが「Fetching content from ...」で止まって見えず、進んでいると分かるようにする。
+    // 【補足】中断（abort）されたらハートビートを止め、finally でもリスナー解除と停止を行う（タイマーのリーク防止）。
     let heartbeat: ReturnType<typeof setInterval> | undefined;
     let stopHeartbeat: (() => void) | undefined;
     if (updateOutput) {
@@ -1228,6 +1413,7 @@ To complete your request, I need to fetch content from the redirected URL. Pleas
       emitProgress();
       heartbeat = setInterval(emitProgress, PROGRESS_HEARTBEAT_MS);
       // Don't let the heartbeat keep the process alive on its own.
+      // ハートビートだけが理由でプロセスが生き続けないようにする。
       heartbeat.unref?.();
       stopHeartbeat = () => {
         if (heartbeat) {
@@ -1242,6 +1428,9 @@ To complete your request, I need to fetch content from the redirected URL. Pleas
     let result: string;
     const secondaryStartedAt = performance.now();
     try {
+      // 【補足】request.qoder はテレメトリ／課金用の付帯情報（セッション ID、タスク ID、業務情報）。
+      // 親の業務情報（AsyncLocalStorage 等のコンテキスト由来）があればそれを引き継ぎ、
+      // 無ければ新しい ID で 'webfetch_summary' という業務を作る。【推測】製品側の利用量集計に使われる。
       const parentBusiness = getBusinessInfoFromContext();
       const businessVersion =
         parentBusiness?.version ??
@@ -1335,10 +1524,19 @@ To complete your request, I need to fetch content from the redirected URL. Pleas
 
 // ---------------------------------------------------------------------------
 // Tool class
+// ツールクラス
 // ---------------------------------------------------------------------------
 
 /**
  * A tool to fetch web content and process it using a secondary model.
+ *
+ * 日本語
+ * Web コンテンツを取得し、二次モデルで処理するツール。
+ * 【注意: 実装との差異】この JSDoc は直下の ContextWebFetchInvocation ではなく、
+ * その下の WebFetchTool クラスの説明と思われる。
+ * 【補足】ContextWebFetchInvocation は、ツール生成時に context（設定）を持たない WebFetchTool 用の
+ * 「遅延」Invocation。実行時の ToolUseContext に config があれば、それを使って本物の
+ * WebFetchToolInvocation を build し直して実行する。config が無ければエラー。
  */
 class ContextWebFetchInvocation extends BaseToolInvocation<
   WebFetchToolParams,
@@ -1373,6 +1571,8 @@ export class WebFetchTool extends BaseDeclarativeTool<
   override get maxResultSizeChars(): number {
     // WebFetch bounds its preview and persists the full source itself. Keep the
     // source path and read instructions visible instead of truncating them again.
+    // WebFetch は自分でプレビューを上限内に収め、全文も自前で保存する。共通の切り詰めを
+    // 再度かけて末尾のソースパスや読み方の案内が消えないよう、切り詰め対象外（Infinity）にする。
     return Infinity;
   }
 
@@ -1388,11 +1588,13 @@ export class WebFetchTool extends BaseDeclarativeTool<
       CORE_TOOL_SET.WebFetch.description!,
       Kind.Fetch,
       CORE_TOOL_SET.WebFetch.parametersJsonSchema,
-      true, // isOutputMarkdown
-      true, // canUpdateOutput
+      true, // isOutputMarkdown （結果を Markdown として描画）
+      true, // canUpdateOutput （実行中の進捗表示に対応）
     );
   }
 
+  // 【補足】実行時コンテキストに config があれば、その config を持つ新しい WebFetchTool を
+  // その場で作って build する（セッションごとの設定・ストレージを使うため）。無ければ通常の build。
   override build(
     params: WebFetchToolParams,
     context?: ToolUseContext,
@@ -1412,6 +1614,9 @@ export class WebFetchTool extends BaseDeclarativeTool<
 
   /**
    * Validates the parameters for the WebFetch tool.
+   *
+   * 日本語
+   * WebFetch ツールの引数を検証する（url と prompt が空でないこと、プロトコルが http/https であること）。
    */
   protected override validateToolParamValues(
     params: WebFetchToolParams,
@@ -1433,6 +1638,8 @@ export class WebFetchTool extends BaseDeclarativeTool<
     return null;
   }
 
+  // 【補足】context（設定）を持たないツールインスタンスなら遅延用の ContextWebFetchInvocation を、
+  // 持っていれば実処理を行う WebFetchToolInvocation を返す。
   protected createInvocation(
     params: WebFetchToolParams,
     _toolName?: string,
@@ -1457,7 +1664,9 @@ export class WebFetchTool extends BaseDeclarativeTool<
   }
 
   // === Permission Pipeline methods ===
+  // === 権限パイプライン用のメソッド ===
 
+  // 【補足】自動モードの AI 分類器には "URL: prompt" の形で渡し、どこから何を取得しようとしているかを判定させる。
   override toClassifierInput(input: WebFetchToolParams): unknown {
     return input.prompt ? `${input.url}: ${input.prompt}` : input.url;
   }

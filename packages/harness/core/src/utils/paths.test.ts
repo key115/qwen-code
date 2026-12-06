@@ -5,6 +5,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: paths.ts（パス操作ユーティリティ群）の単体テスト。
+// シェル用エスケープ（escapePath / unescapePath）、配下判定（isSubpath）、表示用短縮（shortenPath）、
+// 実パス解決（resolveToRealPath）、~ 展開（expandPath）、設定ディレクトリ（~/.qwen 等）の決定
+// （getConfigHomeDir）、プロジェクトキー生成（sanitizePath）、表示用パス（displayPathForWorkspace）を検証する。
+// paths.ts はツール・権限判定・セッション保存など core 全体から使われる基盤モジュール。
+// OS ごとに挙動が違うため、mockPlatform で process.platform を差し替えたり、
+// describe.skipIf で実行 OS に応じてテストを飛ばしたりしている。
+//
 import { ENV_CLI_HOME, ENV_CONFIG_DIR } from '../config/brand.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
@@ -29,6 +37,8 @@ import {
   displayPathForWorkspace,
 } from './paths.js';
 
+// 【補足】node:fs をモックし、realpathSync だけを「入力をそのまま返す」実装に差し替える
+// （importOriginal で本物の他の関数は残す）。シンボリックリンク解決の影響を受けずにテストするため。
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof fs>();
   return {
@@ -37,6 +47,8 @@ vi.mock('node:fs', async (importOriginal) => {
   };
 });
 
+// 【補足】process をプロトタイプ継承した偽オブジェクトを vi.stubGlobal でグローバルに設定し、
+// platform プロパティだけを指定値に見せかける（process.platform は読み取り専用で直接書き換えられないため）。
 const mockPlatform = (platform: string) => {
   vi.stubGlobal(
     'process',
@@ -48,6 +60,8 @@ const mockPlatform = (platform: string) => {
   );
 };
 
+// 【補足】escapePath: シェルで特殊な意味を持つ文字（空白、括弧など）をバックスラッシュでエスケープする。
+// LLM やユーザーが入力したパスを安全にシェルコマンドへ渡すため。Windows では挙動が異なる。
 describe('escapePath', () => {
   afterEach(() => vi.unstubAllGlobals());
 
@@ -124,6 +138,7 @@ describe('escapePath', () => {
   });
 });
 
+// 【補足】unescapePath: escapePath の逆変換。エスケープ済みのパスを元に戻す。
 describe('unescapePath', () => {
   afterEach(() => vi.unstubAllGlobals());
 
@@ -188,6 +203,8 @@ describe('unescapePath', () => {
   });
 });
 
+// 【補足】isSubpath(parent, child): child が parent 自身またはその配下かを判定する。
+// ワークスペース境界チェック（権限判定）などに使われる重要な関数。
 describe('isSubpath', () => {
   it('should return true for a direct subpath', () => {
     expect(isSubpath('/a/b', '/a/b/c')).toBe(true);
@@ -227,6 +244,7 @@ describe('isSubpath', () => {
   });
 });
 
+// 【補足】Windows では大文字小文字を区別せず、ドライブレターや混在した区切り文字も考慮する。実 Windows 環境でのみ実行。
 describe.skipIf(process.platform !== 'win32')('isSubpath on Windows', () => {
   afterEach(() => vi.unstubAllGlobals());
 
@@ -294,6 +312,8 @@ describe.skipIf(process.platform !== 'darwin')('isSubpath on Darwin', () => {
   });
 });
 
+// 【補足】shortenPath(path, maxLen): UI 表示用に長いパスを「先頭 + ... + 末尾」の形で maxLen 以内に縮める。
+// 最後のセグメント（ファイル名）はできるだけ残し、収まらない場合は段階的に切り詰める。
 describe('shortenPath', () => {
   describe.skipIf(process.platform === 'win32')('on POSIX', () => {
     it('should not shorten a path that is shorter than maxLen', () => {
@@ -509,11 +529,14 @@ describe('shortenPath', () => {
   });
 });
 
+// 【補足】resolveToRealPath: file:// URL や %20 などの URI エンコードを解いたうえで、
+// シンボリックリンクを解決した実パスを返す。ファイルが存在しなくても（ENOENT 等）デコード済みパスを返す。
 describe('resolveToRealPath', () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】it.each にオブジェクトの配列を渡すと、テスト名の $description にプロパティ値が埋め込まれる。
   it.each([
     {
       description:
@@ -614,6 +637,7 @@ describe('resolveToRealPath', () => {
   });
 });
 
+// 【補足】Git Bash / Cygwin 形式の /d/... や /cygdrive/c/... を Windows のドライブパス（D:\...）に書き換える処理の検証。
 describe('posix drive path rewrite', () => {
   afterEach(() => {
     vi.restoreAllMocks();
@@ -626,6 +650,7 @@ describe('posix drive path rewrite', () => {
         'C:\\Users\\u',
       );
       // Non-drive shapes are untouched.
+      // ドライブ形式でないパスは変更しない
       expect(rewritePosixDrivePath('relative/path')).toBe('relative/path');
       expect(rewritePosixDrivePath('/dir/name')).toBe('/dir/name');
     });
@@ -637,6 +662,8 @@ describe('posix drive path rewrite', () => {
     it('resolveToRealPath resolves /d/... against drive D', () => {
       // Without the rewrite path.resolve pins the input to the current drive
       // and the permission layer sees a fabricated mirror path.
+      // この書き換えが無いと、path.resolve は入力を「現在のドライブ」に固定してしまい、
+      // 権限判定レイヤーは実在しない鏡像のパス（例: C:\d\Codes\x.txt）を見ることになる。
       vi.spyOn(fs, 'realpathSync').mockImplementation((p) => p.toString());
       expect(resolveToRealPath('/d/Codes/x.txt')).toBe('D:\\Codes\\x.txt');
     });
@@ -649,6 +676,7 @@ describe('posix drive path rewrite', () => {
   });
 });
 
+// 【補足】makeRelative(target, root): root からの相対パスを返す。既に相対パスならそのまま。
 describe('makeRelative', () => {
   describe.skipIf(process.platform === 'win32')('on POSIX', () => {
     it('should return relative path if targetPath is already relative', () => {
@@ -697,6 +725,8 @@ describe('makeRelative', () => {
   });
 });
 
+// 【補足】normalizePath: 比較用にパスを正規化する（絶対パス化、/ 区切り、Windows/macOS では小文字化）。
+// macOS・Windows のファイルシステムは通常大文字小文字を区別しないため、比較のぶれを防ぐ。
 describe('normalizePath', () => {
   it('should resolve a relative path to an absolute path', () => {
     const result = normalizePath('some/relative/path');
@@ -752,6 +782,8 @@ describe('normalizePath', () => {
   });
 });
 
+// 【補足】expandPath(path, baseDir): ~ をホームディレクトリに展開し、相対パスを baseDir 基準の絶対パスにする。
+// 前後の空白除去、Unicode の NFC 正規化、ヌルバイト（\0）を含むパスの拒否（パス切り詰め攻撃対策）も行う。
 describe('expandPath', () => {
   afterEach(() => {
     vi.unstubAllEnvs();
@@ -781,7 +813,9 @@ describe('expandPath', () => {
 
   it('should return NFC-normalized strings', () => {
     // NFC normalization: é as composed (NFC) vs decomposed (NFD)
-    const nfdPath = '/path/caf\u0065\u0301'; // decomposed é
+    // NFC 正規化: é の合成済み形（NFC）と分解形（NFD）の違い
+    // 【補足】macOS のファイル名は NFD で返ることがあり、同じ見た目でも文字列比較が一致しない問題を防ぐ。
+    const nfdPath = '/path/caf\u0065\u0301'; // decomposed é （分解形の é）
     const result = expandPath(nfdPath);
     expect(result).toBe(result.normalize('NFC'));
   });
@@ -827,6 +861,12 @@ describe('expandPath', () => {
   });
 });
 
+// 【補足】getConfigHomeDir: 設定ディレクトリ（既定は ~/.qwen）を決める。優先順位は
+//   1. プロセス内オーバーライド（setConfigHomeDirOverride。CLI フラグ由来）
+//   2. 環境変数 ENV_CONFIG_DIR（設定ルートそのものを指す）
+//   3. 環境変数 ENV_CLI_HOME（ホームの代わり。その下に CONFIG_DIR を付ける）
+//   4. OS のホームディレクトリ + CONFIG_DIR
+// 結果はキャッシュされるため、オーバーライド変更時にキャッシュが破棄されることも検証する。
 describe('getConfigHomeDir', () => {
   afterEach(() => {
     vi.unstubAllEnvs();
@@ -864,6 +904,8 @@ describe('getConfigHomeDir', () => {
     );
   });
 
+  // 【補足】Symbol.for(...) はプロセス内で共有されるグローバルなシンボル。別バンドル（別モジュールインスタンス）間でも
+  // 同じオーバーライド値を参照できるよう、globalThis にこのキーで公開している。
   it('reads an override published under the shared CLI key', () => {
     (globalThis as Record<symbol, string | undefined>)[
       Symbol.for('cli.configHomeDirOverride')
@@ -912,6 +954,8 @@ describe('getConfigHomeDir', () => {
   });
 });
 
+// 【補足】sanitizePath: パスをファイル名として安全な文字列に変換する（英数字以外をハイフンに置換）。
+// セッション保存先のプロジェクトキーなどに使われ、長すぎる場合は切り詰めてハッシュを付ける。
 describe('sanitizePath', () => {
   const projectKeyFixture = JSON.parse(
     fs.readFileSync(
@@ -950,10 +994,13 @@ describe('sanitizePath', () => {
       true,
     );
     // Hash suffix must differentiate otherwise-identical prefixes
+    // ハッシュの接尾辞により、切り詰め後に同一となる接頭辞同士でも区別できなければならない
     const other = '/' + 'a'.repeat(MAX_SANITIZED_LENGTH + 50) + 'b';
     expect(sanitizePath(long)).not.toBe(sanitizePath(other));
   });
 
+  // 【補足】別ランタイム（別言語実装の SessionStore 等）と同じキーを生成するという契約を、
+  // 共有のフィクスチャ JSON（__fixtures__/session-store-project-keys.json）で検証する。
   it('matches the cross-runtime SessionStore project-key contract', () => {
     expect(projectKeyFixture.algorithm).toBe(
       'ascii-replacement-plus-32-bit-djb2-xor-over-utf16-code-units',
@@ -964,6 +1011,8 @@ describe('sanitizePath', () => {
   });
 });
 
+// 【補足】displayPathForWorkspace: ユーザー表示用のパス。ワークスペース内なら相対パス、
+// ホーム配下なら ~/...、それ以外は絶対パスで表示する。os.homedir() をモックして結果を固定している。
 describe('displayPathForWorkspace', () => {
   const mockHomeDir =
     process.platform === 'win32' ? 'C:\\Users\\testuser' : '/Users/testuser';
@@ -1002,10 +1051,12 @@ describe('displayPathForWorkspace', () => {
   it('resolves relative traversal and does not display ../..', () => {
     const workspaceRoot = path.join(mockHomeDir, 'projects', 'myapp');
     // ../other/file.ts from /Users/testuser/projects/myapp → /Users/testuser/projects/other/file.ts
+    // /Users/testuser/projects/myapp から見た ../other/file.ts → /Users/testuser/projects/other/file.ts
     const filePath = path.join('..', 'other', 'file.ts');
     const result = displayPathForWorkspace(filePath, workspaceRoot);
     expect(result).not.toContain('..');
     // Should resolve to ~/projects/other/file.ts since it's under home
+    // ホーム配下なので ~/projects/other/file.ts に解決されるはず
     expect(result).toBe(
       path.sep === '/'
         ? '~/projects/other/file.ts'
@@ -1048,6 +1099,8 @@ describe('displayPathForWorkspace', () => {
   it('does not misclassify internal path starting with ".." in segment name', () => {
     const workspaceRoot = path.join(mockHomeDir, 'repo');
     // A directory named "..cache" inside the workspace
+    // ワークスペース内にある "..cache" という名前のディレクトリ
+    // 【補足】文字列が ".." で始まるだけで「ワークスペース外」と誤判定しないことを確かめる。
     const filePath = path.join(workspaceRoot, '..cache', 'a.ts');
     expect(displayPathForWorkspace(filePath, workspaceRoot)).toBe(
       path.join('..cache', 'a.ts'),

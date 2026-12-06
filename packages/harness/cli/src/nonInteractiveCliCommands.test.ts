@@ -13,6 +13,19 @@ import { CommandKind, type SlashCommand } from './ui/commands/types.js';
 import { handleSlashCommand } from './nonInteractiveCliCommands.js';
 import { renameCommand } from './ui/commands/renameCommand.js';
 
+// 【補足】このファイルの役割: nonInteractiveCliCommands.ts の handleSlashCommand() の単体テスト。
+// ヘッドレス実行（qwen -p）・SDK・デーモンのスレッドセッションなど非対話経路で
+// スラッシュコマンドを入力したとき、結果が次のどれに分類されるかを確認する:
+//   - query: モデルに送るプロンプト（コマンドが submit_prompt を返した場合）
+//   - direct_output: モデルを呼ばずにそのまま出力（message / void / tool / 中断 / エラー表示）
+//   - unknown_command_fallback: 未知のコマンドだが、コマンド一覧を添えてモデルに判断を任せる
+//   - undefined: スラッシュコマンドではなく通常テキスト（例: '/etc/hosts ...' のようなパス）
+// CommandService.create を vi.spyOn で差し替え、各テストで用意したコマンド定義だけを返させる。
+// 主な呼び出し元: src/thread-manager/thread-session/turn/sessionSlashCommands.ts。
+
+// 【補足】起動ゲート（スキル・プラグイン読み込みなどの完了待ち）を何もしない関数に置き換え、
+// コマンド解決と結果変換のロジックだけを検証できるようにする。
+
 vi.mock('./startup/startupModePolicy.js', () => ({
   waitForCommandCatalogReady: vi.fn(),
   waitForSlashCommandReady: vi.fn(),
@@ -27,6 +40,9 @@ describe('handleSlashCommand', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】'/goal set demo' のような入れ子コマンドでは、action に渡る invocation の name が
+  // 親（goal）ではなく末端のサブコマンド（set）、args が 'demo' になることを確認する。
+  // submit_prompt の結果は query に変換され、呼び出しごとの UUID（commandInvocationId）が付く。
   it('executes a nested command with its leaf invocation identity', async () => {
     const action = vi.fn(async () => ({
       type: 'submit_prompt' as const,
@@ -80,6 +96,10 @@ describe('handleSlashCommand', () => {
     });
   });
 
+  // 【補足】中断（AbortController.abort()）の扱い: action 実行中に親が中断したら、例外ではなく
+  // 空の direct_output を返す。action は abortSignal の 'abort' イベントで resolve する Promise を返し、
+  // started が設定される（= action が実際に始まった）のを vi.waitFor で待ってから abort() する。
+  // こうしないと action が始まる前に中断してしまい、検証したい経路を通らない。
   it('returns empty direct output when the parent aborts a command action', async () => {
     let started: (() => void) | undefined;
     const action = vi.fn(
@@ -124,6 +144,8 @@ describe('handleSlashCommand', () => {
     });
   });
 
+  // 【補足】action が何も返さない（undefined）コマンドは「処理済み」とみなし、モデルへ問い合わせない。
+  // ここで未知コマンド扱いにしてモデルに回すと、実行済みのコマンドに対して余計な応答が生成されてしまう。
   it('treats a matched void action as handled without querying the model', async () => {
     const action = vi.fn(async () => undefined);
     const commands: readonly SlashCommand[] = [
@@ -149,6 +171,8 @@ describe('handleSlashCommand', () => {
     expect(action).toHaveBeenCalledOnce();
   });
 
+  // 【補足】message 結果はテキストをそのまま出力し、messageType が 'error' なら isError: true を付ける
+  // （呼び出し側で終了コードやエラー表示に反映される）。
   it('returns message actions as direct output', async () => {
     const commands: readonly SlashCommand[] = [
       {
@@ -180,6 +204,7 @@ describe('handleSlashCommand', () => {
     });
   });
 
+  // 【補足】tool 結果で postSubmitPrompt（続けてモデルに送るプロンプト）が無い場合は、空の direct_output。
   it('treats tool actions without a follow-up prompt as handled', async () => {
     const commands: readonly SlashCommand[] = [
       {
@@ -207,6 +232,8 @@ describe('handleSlashCommand', () => {
     expect(result).toEqual({ type: 'direct_output', resultText: '' });
   });
 
+  // 【補足】action を持たずサブコマンドだけを持つ親コマンドを単独で呼んだ場合、未知コマンドとして
+  // モデルへ「素通り（fall through）」させず、「サブコマンドが必要」というエラーを直接返す。
   it('does not fall through when a matched parent requires a subcommand', async () => {
     const commands: readonly SlashCommand[] = [
       {
@@ -240,7 +267,11 @@ describe('handleSlashCommand', () => {
       isError: true,
     });
   });
+  // 【補足】実際の組み込みコマンド renameCommand を使った結合寄りのテスト。
+  // 非対話モードには「会話内容からセッション名を自動生成する」UI が無いため、引数なしはエラーになる。
   describe('/rename', () => {
+    // 【補足】renameCommand は context.services.agentContext.config 経由で Config を参照するため、
+    // getter `config` で自分自身を返す自己参照オブジェクトにしている。persistSessionTitle が保存処理のモック。
     function renameConfig() {
       const persistSessionTitle = vi.fn().mockResolvedValue(undefined);
       const config = {
@@ -296,6 +327,8 @@ describe('handleSlashCommand', () => {
     });
   });
 
+  // 【補足】一致するコマンドが無いスラッシュ入力の扱い。用意するコマンドは
+  // スキル 2 つ（モデルが呼び出せる）と、hidden な組み込みコマンド compact。
   describe('unresolved slash input', () => {
     beforeEach(() => {
       vi.spyOn(CommandService, 'create').mockResolvedValue({
@@ -320,6 +353,10 @@ describe('handleSlashCommand', () => {
       } as unknown as CommandService);
     });
 
+    // 【補足】'/16 总地址…'（数字で始まる質問文）は未知コマンドとしてモデルに回す。その際
+    // availableCommandNames には組み込み以外（モデルが呼べる）のコマンド名だけ、
+    // availableCommandCount には hidden を除いた表示可能なコマンド数が入る。
+    // 近い候補が無いので suggestion プロパティは付かない（toEqual で厳密に確認）。
     it('falls back to the model with the visible command inventory', async () => {
       const config = {
         getSessionId: () => 'fallback-session',
@@ -340,6 +377,7 @@ describe('handleSlashCommand', () => {
       });
     });
 
+    // 【補足】タイプミス '/simplfy' は編集距離（レーベンシュタイン距離）1 なので 'simplify' を提案する。
     it('suggests the closest command within edit distance two', async () => {
       const config = {
         getSessionId: () => 'fallback-suggestion-session',
@@ -359,6 +397,8 @@ describe('handleSlashCommand', () => {
       });
     });
 
+    // 【補足】'/etc/hosts' のようなパスに見える入力はコマンドとして扱わず undefined を返し、
+    // 呼び出し側は通常のプロンプトとしてそのままモデルに送る。
     it('still treats path-like input as plain text', async () => {
       const config = {
         getSessionId: () => 'fallback-path-session',

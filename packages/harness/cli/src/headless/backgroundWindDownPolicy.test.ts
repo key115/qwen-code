@@ -7,6 +7,15 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+// 【補足】このファイルの役割: ./backgroundWindDownPolicy.ts の readPrintBackgroundWindDownPolicy() の
+// テスト。ヘッドレス（-p / print）実行の終了時、バックグラウンドタスクの完了をどれだけ待つかを
+// 環境変数 <ブランド>CLI_PRINT_BG_WAIT_CEILING_MS から読む（呼び出し元: ./headlessSession.ts）。
+// - 未設定・不正値 → 既定ポリシー（待機上限 600 秒＋ハード上限 10 秒）
+// - 0 以上の正しい整数 → その値だけを使い、既定のハード上限は付けない（0 は無期限）
+// - 環境変数名はブランド接頭辞（QWEN_ / EXAMPLE_ など）から作り、他ブランドの変数は無視
+
+// 【補足】BRAND_FIXED_ENV_PREFIX をゲッター付きでモックし、テストごとに brand.prefix を
+// 書き換えるとモック値が変わるようにしている（vi.hoisted でモックファクトリーから参照可能にする）。
 const brand = vi.hoisted(() => ({ prefix: 'QWEN_' }));
 vi.mock('@qwen-code/core', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@qwen-code/core')>()),
@@ -15,6 +24,8 @@ vi.mock('@qwen-code/core', async (importOriginal) => ({
   },
 }));
 
+// 【補足】接頭辞を設定 → vi.resetModules() でモジュールキャッシュを捨てる → 動的 import で
+// 読み直す、という手順で、モジュール読み込み時に決まる環境変数名を接頭辞ごとに作り直す。
 async function readPolicy(prefix: string, env: NodeJS.ProcessEnv) {
   brand.prefix = prefix;
   // The environment variable name is derived once when the module is loaded.
@@ -28,6 +39,8 @@ async function readPolicy(prefix: string, env: NodeJS.ProcessEnv) {
 
 afterEach(() => vi.resetModules());
 
+// 【補足】各行は [接頭辞, 読まれるべき変数名, 無視されるべき他ブランドの変数名]。
+// 不正値の例: 空文字、単位付き '10s'、負数、小数、前後空白、安全な整数範囲を超える巨大値。
 describe.each([
   ['QWEN_', 'QWENCLI_PRINT_BG_WAIT_CEILING_MS', 'EXAMPLECLI_PRINT_BG_WAIT_CEILING_MS'],
   ['EXAMPLE_', 'EXAMPLECLI_PRINT_BG_WAIT_CEILING_MS', 'QWENCLI_PRINT_BG_WAIT_CEILING_MS'],

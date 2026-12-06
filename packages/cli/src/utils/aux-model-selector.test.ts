@@ -13,6 +13,16 @@ import {
   publicAuxModelSelectorValue,
 } from './aux-model-selector.js';
 
+// 【補足】このファイルの役割: aux-model-selector.ts の単体テスト。
+// 補助モデル設定（visionModel / fastModel など）は `authType:モデルID\0baseUrl` 形式で保存され、
+// baseUrl に `user:sk-xxx@` のような認証情報が含まれ得る。このモジュールはその値を外部に出す
+// （ACP 応答・serve の API・/settings ダイアログ・システム情報表示）前に認証情報を除去する。
+// 主な利用元: serve/routes/workspace-settings.ts、acp-integration/acpAgent.ts、
+// ui/components/SettingsDialog.tsx、ui/systemInfo.ts。
+// テストの中心は「どんな細工をした入力でも 'sk-secret' が出力に残らないこと（fail closed: 疑わしければ捨てる）」。
+// 例: `https://gw/v1<区切り文字>https://user:sk-secret@other/v1` のように、2 つ目の URL をパスに紛れ込ませる攻撃形。
+
+// 【補足】設定キーの判定: 5 つの補助モデルキーだけが対象で、ネストしたキーや似た名前は対象外。
 describe('AUX_MODEL_SELECTOR_SETTING_KEYS', () => {
   it('covers the five aux-model selector settings', () => {
     for (const key of [
@@ -34,6 +44,9 @@ describe('AUX_MODEL_SELECTOR_SETTING_KEYS', () => {
   });
 });
 
+// 【補足】publicAuxModelSelectorValue(): 外部（API/ACP）へ返す値を作る関数。
+// 安全と分かる値はバイト単位で同一のまま返し（クライアント側の === 比較を壊さないため）、
+// 認証情報・クエリ・フラグメントは除去し、公開できない接尾部は丸ごと落とす。
 describe('publicAuxModelSelectorValue', () => {
   it('passes a plain selector without a suffix through unchanged', () => {
     expect(publicAuxModelSelectorValue('openai:gpt-x')).toBe('openai:gpt-x');
@@ -79,6 +92,7 @@ describe('publicAuxModelSelectorValue', () => {
     ).toBe('openai:gpt-x\0https://api.example.com/v1');
   });
 
+  // 【補足】http/https 以外の接尾部は安全に整形できないので、接尾部ごと捨ててセレクター部分だけ返す。
   it('drops a non-http(s) suffix rather than emitting it', () => {
     expect(
       publicAuxModelSelectorValue('openai:gpt-x\0ftp://user:sk-secret@host/'),
@@ -88,6 +102,8 @@ describe('publicAuxModelSelectorValue', () => {
     );
   });
 
+  // 【補足】制御文字・空白類・URL で特殊な記号など、区切りに使われ得る文字を 1 つずつ試すパラメータ化テスト。
+  // [ラベル, 区切り文字] の組で、ラベルはテスト名の %s に入るだけ（`_label` は未使用の意味）。
   it.each([
     ['a second NUL (C0)', '\0'],
     ['DEL', '\u007f'],
@@ -120,6 +136,8 @@ describe('publicAuxModelSelectorValue', () => {
     expect(publicAuxModelSelectorValue(hidden)).toBe('openai:gpt-x');
   });
 
+  // 【補足】上のテストの補完。入力文字の列挙ではなく「出力しようとする文字列を検証する」方式が
+  // 機能していることを、列挙リストに無い区切り文字で確かめる。
   it.each([
     ['a plain slash', '/'],
     ['an opening brace', '{'],
@@ -181,6 +199,9 @@ describe('publicAuxModelSelectorValue', () => {
   });
 });
 
+// 【補足】formatAuxModelSelectorForDisplay(): 画面表示用の整形。`selector (baseUrl)` 形式で見せ、
+// 生の NUL 文字は端末表示を乱すので出さない（解析できない値は NUL を「バックスラッシュ + 0」の 2 文字に置き換える）。
+// 公開用と同じく認証情報は必ず除去する。
 describe('formatAuxModelSelectorForDisplay', () => {
   it('shows a plain selector as-is', () => {
     expect(formatAuxModelSelectorForDisplay('openai:gpt-x')).toBe(
@@ -208,6 +229,7 @@ describe('formatAuxModelSelectorForDisplay', () => {
     );
   });
 
+  // 【補足】NUL が 2 つある細工された値では、接尾部を表示せずセレクターだけにする。
   it('emits neither a raw NUL nor the credential for a two-NUL suffix', () => {
     const twoNul =
       'openai:gpt-x\0https://gw.example/v1\0https://user:sk-secret@other.example/v1';
@@ -230,6 +252,7 @@ describe('formatAuxModelSelectorForDisplay', () => {
     expect(formatAuxModelSelectorForDisplay(undefined)).toBe('');
   });
 
+  // 【補足】セレクター部分が空（先頭が NUL）の不正な値は、NUL を `\0` の 2 文字に置き換えて表示する（従来の表示形式を維持）。
   it('keeps the NUL-escaped rendering for unparseable values', () => {
     expect(formatAuxModelSelectorForDisplay('\0https://a.example/v1')).toBe(
       '\\0https://a.example/v1',
@@ -266,6 +289,8 @@ describe('formatSettingRowValue', () => {
   // 日本語
   // `/settings` の 2 つの表示処理は、ともにインライン行を同じヘルパーに渡す。
   // どちらのダイアログでも、認証情報を含む接尾部を加工せずに再表示できない。
+  // 【補足】formatSettingRowValue(key, value) は /settings 画面の 1 行分の値表示を作る。
+  // 補助モデルキーかつ文字列なら上の表示整形を通し、それ以外は従来どおり String(value) で表示する。
   const credentialSelector = 'o:f\0https://user:sk-secret@h.example/v1';
 
   it('redacts userinfo from every aux-model selector row', () => {

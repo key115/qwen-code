@@ -1754,6 +1754,8 @@ describe('qwen resolve workflow', () => {
     expect(packageBlock).not.toContain('${{');
     expect(verifyBlock).not.toContain('${{');
 
+    // 【補足】gitEnv: コミット作者を固定し、開発者のグローバル/システム git 設定（署名やフック等）の影響を
+    // 遮断した環境。git() は失敗したら stdout/stderr 付きで例外を投げ、成功時は stdout を返す小さなヘルパー。
     const gitEnv = {
       ...process.env,
       GIT_AUTHOR_NAME: 'fixture',
@@ -1775,6 +1777,7 @@ describe('qwen resolve workflow', () => {
     const root = mkdtempSync(path.join(tmpdir(), 'qwen-resolve-split-'));
     try {
       // Origin: main and a PR head that conflict on a.txt; main also adds c.txt.
+      // 日本語: origin: a.txt で競合する main と PR の head を用意する。main は c.txt も追加する。
       const origin = path.join(root, 'origin.git');
       const seed = path.join(root, 'seed');
       git(root, 'init', '-q', '--bare', origin);
@@ -1795,6 +1798,11 @@ describe('qwen resolve workflow', () => {
       git(seed, 'push', '-q', 'origin', 'main', 'feature:refs/pull/1/head');
 
       // Agent side: the checkout the agent resolved in, plus its WORKDIR.
+      // 日本語: エージェント側: エージェントが解決作業をした checkout と、その WORKDIR。
+      // 【補足】merge --no-commit で競合状態を作り、resolveWith() が「エージェントの解決」（a.txt を書き換えてコミット）
+      // を模倣する。extraFile を渡すと競合範囲外のファイルも混入させられる（ケース (e) 用）。
+      // pkg() は 'Package resolution' を、verify() は毎回新しいクローン上で 'Resolution check' を実行し、
+      // GITHUB_OUTPUT に書かれた outcome=... / failure_kind=... を outputs として返す。
       const agent = path.join(root, 'agent');
       git(root, 'clone', '-q', origin, agent);
       git(
@@ -1878,6 +1886,7 @@ describe('qwen resolve workflow', () => {
 
       // (a) The happy path: the bundle imports, descends from the head, and
       // every structural check passes on the publish side.
+      // 日本語: (a) 正常系: bundle が取り込め、head の子孫であり、publish 側で構造的な検査がすべて通る。
       const w1 = path.join(root, 'w1');
       const p1 = pkg(w1);
       expect(p1.status, p1.stdout + p1.stderr).toBe(0);
@@ -1899,6 +1908,8 @@ describe('qwen resolve workflow', () => {
       // resolved from — built on main alone, as a prompt-injected agent that
       // abandoned the PR branch would produce — is refused before any
       // content check runs.
+      // 日本語: (b) エージェントが起点とした head の子孫ではないコミットの bundle — PR ブランチを放棄して main だけを
+      // 土台にしたもの、つまりプロンプトインジェクションを受けたエージェントが作りうる形 — は、内容の検査より前に拒否される。
       const w2 = path.join(root, 'w2');
       mkdirSync(w2, { recursive: true });
       git(agent, 'checkout', '-q', '-B', 'stray', 'origin/main');
@@ -1923,6 +1934,8 @@ describe('qwen resolve workflow', () => {
 
       // (b2) A bundle whose prerequisite the publish runner has never seen
       // (an agent-local commit) fails `git bundle verify` outright.
+      // 日本語: (b2) publish 側ランナーが一度も見たことのない前提コミット（エージェントのローカルだけのコミット）を
+      // 要求する bundle は、`git bundle verify` の時点で失敗する。
       const w2b = path.join(root, 'w2b');
       mkdirSync(w2b, { recursive: true });
       git(agent, 'checkout', '-q', '-B', 'local-only', headSha);
@@ -1947,6 +1960,7 @@ describe('qwen resolve workflow', () => {
       git(agent, 'checkout', '-q', '-B', 'qwen-resolve/pr-1', resolvedSha);
 
       // (c) No bundle (the agent changed nothing) plus no-action.md → noop.
+      // 日本語: (c) bundle なし（エージェントは何も変更しなかった）＋ no-action.md → noop（何もしない成功）。
       const w3 = path.join(root, 'w3');
       const p3 = pkg(w3, { HEAD_SHA: resolvedSha });
       expect(p3.status).toBe(0);
@@ -1956,6 +1970,8 @@ describe('qwen resolve workflow', () => {
       // A no-op is only accepted when the head really merges cleanly: verify
       // against a base the head does not conflict with (the merge-tree check
       // runs first and refuses a no-action.md on a still-conflicting head).
+      // 日本語: noop が受け入れられるのは head が本当にきれいにマージできる場合だけ: head と競合しないベース（base2）
+      // に対して検証する（merge-tree の検査が先に走り、まだ競合している head での no-action.md は拒否される — v3c で確認）。
       git(seed, 'push', '-q', 'origin', `${headSha}:refs/heads/base2`);
       const v3 = verify(w3, { BASE_REF: 'base2' });
       expect(v3.status, v3.stdout + v3.stderr).toBe(0);
@@ -1971,6 +1987,10 @@ describe('qwen resolve workflow', () => {
       // to hit when the download missed the artifact. Classify the lost
       // artifact, never the agent run: the infra comment would blame a run
       // that succeeded and forbid the re-run that re-produces the artifact.
+      // 日本語: (d) エージェントのステップは「成功」したがアーティファクトが無い（アップロード失敗または期限切れ）—
+      // 部分的な「Re-run failed jobs」でダウンロードがアーティファクトを取り逃していた頃に起きていた形。
+      // 分類対象は失われたアーティファクトであって、エージェントの実行ではない: インフラ用コメントだと、成功した実行を
+      // 責め、アーティファクトを作り直せる再実行を禁じてしまう。
       const v4 = verify(path.join(root, 'missing'));
       expect(v4.status).toBe(1);
       expect(v4.outputs).toContain('outcome=failed');
@@ -1979,6 +1999,8 @@ describe('qwen resolve workflow', () => {
 
       // (d2) A non-success agent step keeps the infra contract whatever the
       // artifact state: the never-ran block fires before the import.
+      // 日本語: (d2) エージェントのステップが success でなければ、アーティファクトの状態にかかわらず infra の取り決めを維持する:
+      // never-ran ブロックが取り込みより前に発動する。
       const v4b = verify(path.join(root, 'missing'), {
         RESOLVE_OUTCOME: 'failure',
       });
@@ -1988,6 +2010,8 @@ describe('qwen resolve workflow', () => {
 
       // (e) The scope guard still bites on the imported bundle: an extra file
       // outside the base-changed set travels in the bundle and is refused.
+      // 日本語: (e) 取り込んだ bundle にも範囲ガードは効く: ベース側の変更集合の外にある余分なファイルが bundle に
+      // 含まれていると拒否される。
       git(agent, 'reset', '-q', '--hard', headSha);
       spawnSync('git', ['merge', '--no-commit', 'origin/main'], {
         cwd: agent,
@@ -2009,6 +2033,7 @@ describe('qwen resolve workflow', () => {
   });
 
   it('supports dry-run and workflow_dispatch', () => {
+    // 【補足】手動起動（workflow_dispatch, command=resolve）と、push せずに結果だけ報告する dry-run 入力が残っていることを確認。
     expect(workflow).toContain('github.event.inputs.dry_run');
     expect(workflow).toContain('in dry-run mode');
     expect(workflow).toContain("github.event_name == 'workflow_dispatch'");
@@ -2020,6 +2045,9 @@ describe('qwen resolve workflow', () => {
     // changes; a token without the `workflow` scope is rejected, and that gets its
     // own actionable reason. A 403 (maintainer-edits off / org-owned fork / PAT
     // lacking push) and a stale force-with-lease are reported differently too.
+    // 日本語: 解決ではベースをマージするので、push にはベース側のワークフローファイル変更も含まれる。`workflow` スコープの
+    // ないトークンは拒否され、それには専用の対処可能な理由を付ける。403（maintainer による編集の許可がオフ /
+    // 組織所有のフォーク / push 権限のない PAT）と、古くなった force-with-lease（head が動いた）も別々に報告する。
     expect(publishJob).toContain("push_fail_reason='workflow_scope'");
     expect(publishJob).toContain('grant that scope to the push bot');
     expect(publishJob).toContain("push_fail_reason='permission'");
@@ -2035,6 +2063,16 @@ describe('qwen resolve workflow', () => {
 // (17 resolutions lost), fork PRs the bot cannot push to (10 agent runs
 // wasted), transient permission-API errors (silent denials), and the draft
 // gate (182 skip comments on explicit requests).
+//
+// 日本語
+// /resolve のリクエストは、エージェントが成功した後でも push が拒否されれば失われ、事前チェック（preflight）が
+// 拒否すればエージェントが動く前に失われる。下のスイートは、そうした損失のうち最大のもの
+// （2026-06-25〜08-27、839 件のリクエスト）に対して追加した回復経路を固定する: 実行中の head の移動
+// （17 件の解決が消失）、bot が push できないフォーク PR（10 回のエージェント実行が無駄に）、権限 API の一時エラー
+// （黙った拒否）、ドラフトのゲート（明示的なリクエストに対する 182 件のスキップコメント）。
+// 【補足】head が動いた場合は「replay（再適用）」: エージェントの解決結果を新しい head の上に機械的に
+// 載せ直して再 push を試みる。replay_* 関数群は 'Report result' ステップ内に定義されたシェル関数で、
+// replayFunctions() で切り出して本物の git フィクスチャ上で実行する。
 describe('qwen resolve workflow: recovering requests that used to be lost', () => {
   const workflow = readFileSync(
     path.join(repoRoot, '.github/workflows/qwen-code-pr-review.yml'),
@@ -2049,6 +2087,8 @@ describe('qwen resolve workflow: recovering requests that used to be lost', () =
 
   // The replay functions, dedented out of the `run: |-` block so a real git
   // fixture can exercise them exactly as the runner will.
+  // 日本語: replay 用の関数群。本物の git フィクスチャがランナーと全く同じ形で実行できるよう、`run: |-` ブロックから
+  // 字下げを除去して切り出す（replay_give_up() { から `if [ "$OUTCOME" = "fixed" ]` の手前まで）。
   function replayFunctions() {
     return extractBlock(
       reportStep,
@@ -2085,6 +2125,11 @@ describe('qwen resolve workflow: recovering requests that used to be lost', () =
   // on branch qwen-resolve/pr-1 holding the agent's resolution of a.txt (the
   // conflicted file) merged on top of the ORIGINAL head; and a contributor
   // clone that can move the head. Returns the paths and the original head SHA.
+  // 日本語: 次のものを構築する: `main` と refs/pull/1/head を持つ bare の origin、元の head の上にエージェントによる
+  // a.txt（競合ファイル）の解決をマージした qwen-resolve/pr-1 ブランチの runner checkout、そして head を動かせる
+  // コントリビューターのクローン。パスと元の head SHA を返す。
+  // 【補足】resolveWith でエージェントの解決の仕方（編集 'edit'・削除など）を切り替え、options.conflicted で競合ファイル名、
+  // options.sibling で隣接ファイルを指定できる（パス名の扱いの検証用）。
   function makeFixture(resolveWith = 'edit', options = {}) {
     const { conflicted = 'a.txt', sibling = null } = options;
     const root = mkdtempSync(path.join(tmpdir(), 'qwen-resolve-replay-'));
@@ -2137,6 +2182,7 @@ describe('qwen resolve workflow: recovering requests that used to be lost', () =
       'refs/remotes/origin/qwen-resolve/pr-1/head',
     );
     // The agent's merge: a.txt conflicts, resolved to a line neither side had.
+    // 日本語: エージェントのマージ: a.txt が競合し、どちらの側にもなかった行で解決する。
     spawnSync('git', ['merge', '--no-commit', 'origin/main'], {
       cwd: runner,
       env: gitEnv,
@@ -2145,6 +2191,8 @@ describe('qwen resolve workflow: recovering requests that used to be lost', () =
       // Deleting the conflicted file IS the agent's resolution of it.
       // Literal pathspecs: a glob-named file must not take its wildcard
       // siblings with it.
+      // 日本語: 競合ファイルを削除すること自体がエージェントによる解決。パス指定はリテラル扱い（GIT_LITERAL_PATHSPECS）:
+      // glob 文字を含む名前のファイルが、ワイルドカードにマッチする隣のファイルまで巻き込んではならない。
       spawnSync('git', ['rm', '-q', '--', conflicted], {
         cwd: runner,
         env: { ...gitEnv, GIT_LITERAL_PATHSPECS: '1' },
@@ -2161,6 +2209,8 @@ describe('qwen resolve workflow: recovering requests that used to be lost', () =
     return { root, origin, contributor, runner, originalHead, resolvedCommit };
   }
 
+  // 【補足】コントリビューターが PR の head に新しいコミットを push した状況（エージェント実行中の head 移動）を再現し、
+  // 新しい head SHA を返す。
   function moveHead(fixture, file, content) {
     git(fixture.contributor, 'checkout', '-q', 'feature');
     writeFileSync(path.join(fixture.contributor, file), content);
@@ -2187,6 +2237,11 @@ describe('qwen resolve workflow: recovering requests that used to be lost', () =
     // replay runs (#10428): no .git/config — so no `origin` remote and no
     // user.name/email — and no global config. Reproduce that state so the
     // replay must carry its own identity and fetch by URL.
+    // 日本語: 本番のステップでは replay の実行前にワークスペースが掃除済み（#10428）: .git/config がない — つまり
+    // `origin` リモートも user.name/email もない — し、グローバル設定もない。その状態を再現し、replay が自前の
+    // コミット者情報を持ち、URL で fetch しなければならないようにする。
+    // 【補足】スクリプトは replay_on_moved_head を実行し、結果（rc, 更新後の HEAD_SHA, replayed_on, HEAD, ブランチ,
+    // 作業ツリー状態）を `key=value` 行で出力する。それを Object.fromEntries でオブジェクト化して返す。
     const replayEnv = { ...gitEnv };
     for (const key of [
       'GIT_AUTHOR_NAME',
@@ -2219,6 +2274,7 @@ describe('qwen resolve workflow: recovering requests that used to be lost', () =
         REPO: 'QwenLM/qwen-code',
         // The replay fetches by URL (the scrub removes the `origin` remote
         // with .git/config); point it at the fixture's bare repository.
+        // 日本語: replay は URL で fetch する（掃除で .git/config ごと `origin` リモートが消えるため）。フィクスチャの bare リポジトリを指す。
         RESOLVE_ORIGIN_URL: fixture.origin,
       },
       encoding: 'utf8',
@@ -2235,6 +2291,8 @@ describe('qwen resolve workflow: recovering requests that used to be lost', () =
   }
 
   it('replays the resolution when the head moved in files the conflict did not touch', () => {
+    // 【補足】head が競合と無関係なファイル（b.txt）だけを変えて動いた場合、エージェントの解決を新しい head 上に
+    // 載せ直せる（replay 成功）ことを検証する。エージェントを再実行せずに解決を救えるのがポイント。
     const fixture = makeFixture();
     try {
       const newHead = moveHead(
@@ -2245,12 +2303,15 @@ describe('qwen resolve workflow: recovering requests that used to be lost', () =
       const out = runReplay(fixture);
       expect(out.rc, out.stdout + out.stderr).toBe('0');
       // The lease for the second push is taken on the NEW head.
+      // 日本語: 2 回目の push のリース（force-with-lease の期待値）は「新しい」head に対して取る。
       expect(out.HEAD_SHA).toBe(newHead);
       expect(out.replayed_on).toBe(newHead);
       expect(out.status).toBe('');
       // The replayed commit sits on the new head, merges the base, keeps the
       // agent's resolution and the contributor's new change, and reuses the
       // agent's commit message (CI rejects git's default merge message).
+      // 日本語: replay したコミットは新しい head の上にあり、ベースをマージし、エージェントの解決とコントリビューターの
+      // 新しい変更の両方を保ち、エージェントのコミットメッセージを再利用する（CI は git 既定のマージメッセージを拒否する）。
       const parents = git(
         fixture.runner,
         'log',
@@ -2277,10 +2338,13 @@ describe('qwen resolve workflow: recovering requests that used to be lost', () =
       // The scrub removed user.name/email with .git/config; the replay must
       // bring the bot identity itself (the author is reused from the agent's
       // commit by -C).
+      // 日本語: 掃除で .git/config ごと user.name/email が消えているので、replay は bot の身元を自分で持ち込む必要がある
+      // （作者 author は -C によってエージェントのコミットから再利用する）。
       expect(
         git(fixture.runner, 'log', '-1', '--format=%cn <%ce>', out.head),
       ).toBe('qwen-code-dev-bot <qwen-code-dev-bot@users.noreply.github.com>');
       // Only base-changed files differ from the new head: the scope guard holds.
+      // 日本語: 新しい head との差分はベース側で変わったファイルだけ: 範囲ガードが保たれている。
       expect(
         git(fixture.runner, 'diff', '--name-only', newHead, out.head)
           .split('\n')
@@ -2292,6 +2356,7 @@ describe('qwen resolve workflow: recovering requests that used to be lost', () =
   });
 
   it('gives up, and restores the original resolution, when the new head touched a conflicted file', () => {
+    // 【補足】新しい head が競合ファイル（a.txt）自体を変えていた場合、機械的な再適用は安全でないので諦める（rc=1）。
     const fixture = makeFixture();
     try {
       moveHead(fixture, 'a.txt', 'feature side, edited again\n');
@@ -2304,6 +2369,9 @@ describe('qwen resolve workflow: recovering requests that used to be lost', () =
       // rewrote, the lease SHA is untouched, and the checkout is back on the
       // original resolution with a clean tree — the artifact and the "moved"
       // comment describe exactly what exists.
+      // 日本語: コントリビューターが書き換えたファイルについてエージェントのマージから何も持ち込まず、リースの SHA は
+      // そのまま、checkout はきれいな作業ツリーで元の解決に戻っている — アーティファクトと「moved」コメントが
+      // 実在するものを正確に表すようにするため。
       expect(out.HEAD_SHA).toBe(fixture.originalHead);
       expect(out.replayed_on).toBe('');
       expect(out.branch).toBe('qwen-resolve/pr-1');
@@ -2315,6 +2383,7 @@ describe('qwen resolve workflow: recovering requests that used to be lost', () =
   });
 
   it('gives up when the head did not move at all (the push failed for another reason)', () => {
+    // 【補足】head が動いていないのに呼ばれた場合（push 失敗の原因が別）は replay しても意味がないので諦める。
     const fixture = makeFixture();
     try {
       const out = runReplay(fixture);
@@ -2328,17 +2397,20 @@ describe('qwen resolve workflow: recovering requests that used to be lost', () =
   });
 
   it('wires the replay into the push path with a lease on the new head, and never re-runs the agent', () => {
+    // 【補足】push 失敗理由が moved のときだけ replay → 再 push する配線になっていることを静的に確認する。
     expect(reportStep).toContain(
       '[ "$push_fail_reason" = "moved" ] && replay_on_moved_head && push_resolution',
     );
     // The lease still names ${HEAD_SHA}; the replay moves that variable to the
     // new head instead of pushing with a bare --force.
+    // 日本語: リースは引き続き ${HEAD_SHA} を指す。replay は素の --force で push する代わりに、その変数を新しい head に移す。
     expect(reportStep).toContain(
       '--force-with-lease="refs/heads/${HEAD_REF}:${HEAD_SHA}"',
     );
     expect(reportStep).toContain('HEAD_SHA="$new_sha"');
     expect(reportStep).not.toContain('--force ');
     // The replay re-applies the structural checks of 'Resolution check'.
+    // 日本語: replay は 'Resolution check' の構造的検査（競合マーカー、merge-tree、範囲の比較）をもう一度適用する。
     const replay = replayFunctions();
     expect(replay).toContain("grep -InE -e '^(<<<<<<<|>>>>>>>) '");
     expect(replay).toContain(
@@ -2348,6 +2420,8 @@ describe('qwen resolve workflow: recovering requests that used to be lost', () =
     expect(replay).not.toContain('qwen-code-action');
     // The credentialed steps remove the workspace .git/config — and with it
     // the `origin` remote — before they run, so the replay must fetch by URL.
+    // 日本語: 認証情報付きのステップは実行前にワークスペースの .git/config — と一緒に `origin` リモート — を削除するので、
+    // replay は URL で fetch しなければならない。
     expect(replay).toContain(
       'git fetch "${RESOLVE_ORIGIN_URL:-https://github.com/${REPO}.git}"',
     );
@@ -2355,6 +2429,8 @@ describe('qwen resolve workflow: recovering requests that used to be lost', () =
     // And the comment says a replay happened, and where the pushed tree is:
     // the first artifact holds the ORIGINAL resolution (uploaded before the
     // replay ran), so a replay records what it pushed for a second upload.
+    // 日本語: さらにコメントは replay が行われたことと、push したツリーの場所を伝える: 最初のアーティファクトには
+    // 「元の」解決（replay 前にアップロード）が入っているので、replay は push した内容を記録して 2 回目のアップロードに回す。
     expect(reportStep).toContain('the resolution was replayed on top of it');
     expect(reportStep).toContain(
       'git diff "origin/${BASE_REF}...HEAD" > "${WORKDIR}/pushed/pushed.diff"',
@@ -2367,6 +2443,8 @@ describe('qwen resolve workflow: recovering requests that used to be lost', () =
     expect(pushedUpload).toContain("path: '${{ env.WORKDIR }}/pushed/'");
     // always() (not the resolve-pr prepare gate, which has no meaning here);
     // quote style is the workflow author's choice, so match either.
+    // 日本語: 条件は always()（resolve-pr の prepare ゲートはこのジョブでは意味を持たない）。引用符の種類は
+    // ワークフロー作者の好みなので、どちらにもマッチさせる。
     expect(pushedUpload).toMatch(/if:\s*['"]\$\{\{ always\(\) \}\}['"]/);
     expect(pushedUpload).not.toContain('steps.prepare.outputs.decision');
     expect(publishJob.indexOf("- name: 'Upload pushed tree'")).toBeGreaterThan(
@@ -2379,6 +2457,12 @@ describe('qwen resolve workflow: recovering requests that used to be lost', () =
     // aborts the step at first use. The replay was shipped once with BASE_REF
     // missing from 'Report result' — the fixture test injected it, so nothing
     // noticed. Cover every run block of the job, not just that one.
+    // 日本語: ステップは `set -u` の下で動くので、env ブロックで定義されていない ${NAME} は最初の使用時にステップを
+    // 中断させる。replay は一度 'Report result' に BASE_REF が無いまま出荷された — フィクスチャテストが値を注入して
+    // いたので誰も気づかなかった。その 1 ステップだけでなく、ジョブのすべての run ブロックを対象にする。
+    // 【補足】手順: (1) ジョブレベル env（インデント 6）とステップレベル env（インデント 10）の変数名を集める、
+    // (2) run 本文内で `NAME=` と代入される変数を集める、(3) `$NAME`/`${NAME}` で参照される大文字変数から
+    // GITHUB_* と組み込み変数（builtins）を除き、どこにも定義のないものを missing として報告する。
     const builtins = new Set([
       'GITHUB_OUTPUT',
       'GITHUB_REPOSITORY',
@@ -2431,12 +2515,16 @@ describe('qwen resolve workflow: recovering requests that used to be lost', () =
     }
     // And the one that shipped missing is now there (the replay lives in the
     // publish job, whose refs come from the agent job's outputs).
+    // 日本語: そして以前欠けたまま出荷された変数が、今は存在する（replay は publish ジョブにあり、その ref は
+    // エージェントジョブの出力から来る）。
     expect(step(publishJob, 'Report result')).toContain(
       "BASE_REF: '${{ needs.resolve-pr.outputs.base_ref }}'",
     );
   });
 
   it('refuses fork PRs the bot cannot push to before spending an agent run', () => {
+    // 【補足】フォーク PR で「Allow edits by maintainers」がオフだと bot は push できない。エージェントを動かす前
+    // （prepare ステップ）に断ることで、無駄な実行（過去に 10 回）を防ぐ。
     expect(prepareStep).toContain('maintainerCanModify');
     expect(prepareStep).toContain(
       '[ "$head_repo" != "$REPO" ] && [ "$maintainer_can_modify" != "true" ]',
@@ -2444,6 +2532,8 @@ describe('qwen resolve workflow: recovering requests that used to be lost', () =
     expect(prepareStep).toContain('**Allow edits by maintainers** off');
     // Same-repo PRs report maintainerCanModify=false too; the fork check must
     // be conjoined with the head-repo comparison or every in-repo PR is refused.
+    // 日本語: 同一リポジトリの PR でも maintainerCanModify=false が返る。フォーク判定は head リポジトリの比較と
+    // AND で組み合わせなければ、リポジトリ内のすべての PR が拒否されてしまう。
     expect(prepareStep).not.toMatch(
       /\n\s+if \[ "\$maintainer_can_modify" != "true" \]; then/,
     );
@@ -2452,6 +2542,8 @@ describe('qwen resolve workflow: recovering requests that used to be lost', () =
   it('no longer refuses draft PRs', () => {
     // /resolve is an explicit request by a writer; a draft with conflicts is
     // where resolving is cheapest. The automatic review lane keeps its gate.
+    // 日本語: /resolve は書き込み権限を持つ人による明示的なリクエストであり、競合のあるドラフトこそ解決コストが
+    // 最も安い段階。自動レビューのレーンはドラフトのゲートを維持する。
     expect(prepareStep).not.toContain('is draft.');
     expect(prepareStep).not.toContain('isDraft');
     expect(job(workflow, 'delay-automatic-review')).toContain('is draft.');
@@ -2465,9 +2557,12 @@ describe('qwen resolve workflow: recovering requests that used to be lost', () =
     // The strings above stay put if the loop itself regresses: the bound,
     // the backoff, and the retry branch are pinned by the behavioural tests
     // below, and their YAML anchors here.
+    // 日本語: 上の文字列はループ自体が退行しても残りうる: 回数上限・バックオフ・リトライ分岐は下の振る舞いテストで固定し、
+    // ここではその YAML 上の目印を固定する。
     expect(authorizeJob).toContain('[ "$attempt" -lt 3 ]');
     expect(authorizeJob).toContain('sleep $((attempt * 5))');
     // After the retries the original fail-closed denial is unchanged.
+    // 日本語: リトライを使い切った後は、従来どおり安全側に倒した拒否（should_review=false）のまま。
     expect(authorizeJob).toContain(
       '::error::Permission API call failed for ${principal}: ${api_error}',
     );
@@ -2477,11 +2572,17 @@ describe('qwen resolve workflow: recovering requests that used to be lost', () =
   });
 
   // --- classify_push_failure: order pin + behaviour against real push logs ---
+  // 日本語: --- classify_push_failure: 判定順の固定と、実際の push ログに対する振る舞い ---
+  // 【補足】classify_push_failure は 'Report result' 内のシェル関数で、push ログ（$push_log）を読んで
+  // push_fail_reason を workflow_scope / moved / permission / other のいずれかに設定する。
 
   it('tests the lease-decline signature before the permission patterns', () => {
     // git echoes the destination branch into the push log; the permission
     // patterns are substrings of plausible branch names, the moved patterns
     // are server phrases a branch name cannot contain. Order is the guard.
+    // 日本語: git は push ログに宛先ブランチ名をそのまま出力する。permission のパターン（"403" や "permission" 等）は
+    // ありがちなブランチ名の部分文字列になりうるが、moved のパターンはブランチ名に含まれえないサーバーの文言。
+    // だから判定の順序（workflow_scope → moved → permission）そのものがガードになる。
     const scope = reportStep.indexOf("push_fail_reason='workflow_scope'");
     const moved = reportStep.indexOf("push_fail_reason='moved'");
     const permission = reportStep.indexOf("push_fail_reason='permission'");
@@ -2490,6 +2591,9 @@ describe('qwen resolve workflow: recovering requests that used to be lost', () =
     expect(moved).toBeLessThan(permission);
   });
 
+  // 【補足】classifyFunction: ワークフローから classify_push_failure() の定義を切り出す。
+  // classifyScript: 与えた行を push.log に書き、関数定義＋scriptLines を bash で実行する。
+  // classifyLog: 1 回分類して reason=... の値を返す簡易版。staleInfoLog: リース拒否（stale info）の典型的な push ログ。
   function classifyFunction() {
     return extractBlock(
       reportStep,
@@ -2543,6 +2647,9 @@ describe('qwen resolve workflow: recovering requests that used to be lost', () =
     // real reason last on the line, and the moved arm anchors to end-of-line.
     // These also pin the parenthesised patterns against a bare-word
     // regression, which every one of these branch names would trip.
+    // 日本語: moved の理由を表す文言を名前に「含むだけ」のブランチ — ref 名として合法な括弧付きであっても — は
+    // リース拒否ではない: git は本当の理由を行の最後に出力し、moved の分岐は行末に固定（アンカー）している。
+    // これらは括弧付きパターンを素の単語マッチに戻す退行も防ぐ（そう退行すると、ここのどのブランチ名でも誤判定する）。
     expect(
       classifyLog([
         ' ! [remote rejected] HEAD -> x(non-fast-forward)y (protected branch hook declined)',
@@ -2561,6 +2668,8 @@ describe('qwen resolve workflow: recovering requests that used to be lost', () =
     ).toBe('permission');
     // Genuine access problems still classify as permission, the workflow-scope
     // arm keeps its priority over both, and unknown failures stay 'other'.
+    // 日本語: 本物のアクセス問題は引き続き permission と分類され、workflow スコープの分岐は両者より優先され、
+    // 未知の失敗は 'other' のまま。
     expect(
       classifyLog([
         "fatal: unable to access 'https://github.com/contributor/repo.git/': The requested URL returned error: 403",
@@ -2578,6 +2687,8 @@ describe('qwen resolve workflow: recovering requests that used to be lost', () =
     // After a failed replay push, classify_push_failure runs a second time;
     // the reported reason must come from the second push's log, not the stale
     // 'moved' from the first.
+    // 日本語: replay 後の push が失敗すると classify_push_failure が 2 回目に実行される。報告する理由は、1 回目の古い
+    // 'moved' ではなく 2 回目の push のログから得たものでなければならない（前回の値が残らないこと）。
     const result = classifyScript(
       staleInfoLog('feature'),
       [
@@ -2601,6 +2712,8 @@ describe('qwen resolve workflow: recovering requests that used to be lost', () =
     // The artifact's pr.diff is computed before the replay runs; the pushed
     // tree is the replay. The comment must say so, and must not claim files
     // were taken from the agent's merge when the replay merged clean.
+    // 日本語: アーティファクトの pr.diff は replay の実行前に計算され、push したツリーは replay の結果。コメントはそう伝え、
+    // replay がきれいにマージできた場合に「ファイルをエージェントのマージから持ってきた」と主張してはならない。
     const armStart = reportStep.indexOf('elif [ -n "$replayed_on" ]; then');
     expect(armStart).toBeGreaterThan(-1);
     const arm = reportStep.slice(
@@ -2617,10 +2730,13 @@ describe('qwen resolve workflow: recovering requests that used to be lost', () =
   });
 
   // --- replay fixtures: the empty-merge give-up and deletion resolutions ---
+  // 日本語: --- replay のフィクスチャ: 空マージでの断念と、削除による解決 ---
 
   // The contributor merges the base into their PR branch while the agent
   // runs; the replay's re-merge of the base then changes nothing, so the
   // lane must give up cleanly instead of committing an unchanged tree.
+  // 日本語: エージェント実行中に、コントリビューターがベースを自分の PR ブランチにマージする。すると replay での
+  // ベースの再マージは何も変えないので、変更のないツリーをコミットせずにきれいに諦めなければならない。
   function mergeMainIntoHead(fixture) {
     git(fixture.contributor, 'checkout', '-q', 'feature');
     const merge = spawnSync('git', ['merge', '--no-edit', 'main'], {
@@ -2630,6 +2746,7 @@ describe('qwen resolve workflow: recovering requests that used to be lost', () =
     });
     // a.txt still conflicts between feature and main; the contributor keeps
     // their side and completes the merge themselves.
+    // 日本語: a.txt は feature と main の間でまだ競合する。コントリビューターは自分の側を残してマージを自分で完了させる。
     expect(merge.status).not.toBe(0);
     writeFileSync(
       path.join(fixture.contributor, 'a.txt'),
@@ -2679,6 +2796,7 @@ describe('qwen resolve workflow: recovering requests that used to be lost', () =
       expect(out.replayed_on).toBe(newHead);
       // The agent's version of a.txt IS its deletion: the pushed tree must
       // not have the file back, and the scope guard still holds.
+      // 日本語: エージェントにとっての a.txt の解決は「削除」そのもの: push したツリーにファイルが復活してはならず、範囲ガードも保たれる。
       expect(existsSync(path.join(fixture.runner, 'a.txt'))).toBe(false);
       expect(
         git(fixture.runner, 'ls-tree', '--name-only', out.head),
@@ -2696,6 +2814,9 @@ describe('qwen resolve workflow: recovering requests that used to be lost', () =
   // Conflicted filenames legally carry glob characters; the replay's per-file
   // diff/checkout/rm pathspecs must stay literal (GIT_LITERAL_PATHSPECS) or a
   // file named `a[1].txt` widens every one of them to its sibling `a1.txt`.
+  // 日本語: 競合ファイル名には glob 文字が合法的に含まれうる。replay がファイルごとに使う diff/checkout/rm のパス指定は
+  // リテラルのまま（GIT_LITERAL_PATHSPECS）でなければならない。さもないと `a[1].txt` という名前のファイルが、
+  // それらすべてを隣の `a1.txt` にまで広げてしまう（`[1]` が文字クラスとして解釈されるため）。
   it('replays when the head moved only in a glob sibling of the conflicted file', () => {
     const fixture = makeFixture('edit', {
       conflicted: 'a[1].txt',
@@ -2713,6 +2834,7 @@ describe('qwen resolve workflow: recovering requests that used to be lost', () =
       expect(out.replayed_on).toBe(newHead);
       // Both files intact: the agent's resolution of the conflicted file and
       // the new head's edit of its wildcard sibling.
+      // 日本語: 両方のファイルが無傷: 競合ファイルに対するエージェントの解決と、ワイルドカード上の隣ファイルへの新しい head の編集。
       expect(readFileSync(path.join(fixture.runner, 'a[1].txt'), 'utf8')).toBe(
         'resolved by agent\n',
       );
@@ -2741,6 +2863,7 @@ describe('qwen resolve workflow: recovering requests that used to be lost', () =
       expect(out.replayed_on).toBe(newHead);
       // The agent deleted a[1].txt; `git rm` must not have staged its
       // wildcard sibling along with it.
+      // 日本語: エージェントは a[1].txt を削除した。`git rm` がワイルドカード上の隣ファイルまで一緒にステージしていてはならない。
       expect(existsSync(path.join(fixture.runner, 'a[1].txt'))).toBe(false);
       expect(readFileSync(path.join(fixture.runner, 'a1.txt'), 'utf8')).toBe(
         'sibling edited by the new head\n',
@@ -2754,7 +2877,11 @@ describe('qwen resolve workflow: recovering requests that used to be lost', () =
   });
 
   // --- authorize retry loop: behaviour against a scripted gh ---
-
+  // 日本語: --- authorize のリトライループ: 台本どおりに応答する gh スタブに対する振る舞い ---
+  // 【補足】runAuthorizeRetry(plan) の仕組み:
+  //   1. plan の各行（`ok:<出力>` か `fail:<エラー>`）を n 回目の gh 呼び出しの応答として順に返す gh スタブを置く。
+  //   2. sleep をシェル関数で上書きし、実際には待たずに秒数を sleeps.log に記録する（テストを速く保つ）。
+  //   3. authorize ステップのリトライ部分を bash で実行し、GITHUB_OUTPUT・サマリー・呼び出し履歴・sleep 履歴を返す。
   function authorizeRetryBlock() {
     return extractBlock(
       authorizeStep,
@@ -2835,6 +2962,8 @@ describe('qwen resolve workflow: recovering requests that used to be lost', () =
 
   const TRANSIENT_503 = 'fail:HTTP 503: No server is currently available';
 
+  // 【補足】以下 3 つ: 一時的な 503 は 5 秒・10 秒のバックオフで最大 3 回まで試行して成功すれば許可、
+  // 3 回とも失敗なら拒否（fail closed）、404 のような一時的でないエラーはリトライせず即拒否、を検証する。
   it('retries a transient permission-API error twice, then allows the writer', () => {
     const out = runAuthorizeRetry([TRANSIENT_503, TRANSIENT_503, 'ok:write']);
     expect(out.status, out.stdout + out.stderr).toBe(0);

@@ -5,6 +5,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: pathCorrector.ts の correctPath() の単体テスト。
+// correctPath は LLM が指定した不完全なファイルパス（例: 'file.txt' だけ）を、ワークスペース内を
+// 幅優先探索（bfsFileSearchSync）して実在する絶対パスへ補正する。見つからない／複数候補があれば失敗を返す。
+// 戻り値は success で判別するユニオン型（判別可能なユニオン / discriminated union）で、
+// `if (result.success)` の中では correctedPath に、else では error に型安全にアクセスできる。
+// 【補足】現時点の packages 配下に correctPath のテスト以外の呼び出し元は見当たらない。
+// テストは OS の一時ディレクトリに実ファイルを作成して行い、afterEach で削除する。
+//
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -27,6 +35,8 @@ describe('pathCorrector', () => {
     fs.mkdirSync(rootDir, { recursive: true });
     fs.mkdirSync(otherWorkspaceDir, { recursive: true });
 
+    // 【補足】Config は巨大なクラスなので、correctPath が使うメソッドだけを持つ偽オブジェクトを作り、
+    // `as unknown as Config` で型を合わせている。ワークスペースは rootDir と otherWorkspaceDir の 2 つ。
     mockConfig = {
       getTargetDir: () => rootDir,
       getWorkspaceContext: () =>
@@ -44,6 +54,7 @@ describe('pathCorrector', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】ターゲットディレクトリ直下に一意に存在するファイルは、その絶対パスに補正される。
   it('should correct a relative path if it is unambiguous in the target dir', () => {
     const testFile = 'unique.txt';
     fs.writeFileSync(path.join(rootDir, testFile), 'content');
@@ -56,6 +67,7 @@ describe('pathCorrector', () => {
     }
   });
 
+  // 【補足】ファイル名だけでも、別のワークスペースディレクトリのサブフォルダ内に一意に存在すれば見つけ出せる。
   it('should correct a partial relative path if it is unambiguous in another workspace dir', () => {
     const subDir = path.join(otherWorkspaceDir, 'sub');
     fs.mkdirSync(subDir);
@@ -71,6 +83,7 @@ describe('pathCorrector', () => {
     }
   });
 
+  // 【補足】どこにも存在しない場合はエラー。else 側の expect.fail は「成功してしまった」ケースを確実に失敗させるため。
   it('should return an error for a relative path that does not exist', () => {
     const result = correctPath('nonexistent.txt', mockConfig);
     expect(result.success).toBe(false);
@@ -83,6 +96,7 @@ describe('pathCorrector', () => {
     }
   });
 
+  // 【補足】同名ファイルが複数のディレクトリにある場合は、誤ったファイルを操作しないよう「曖昧（ambiguous）」として失敗させる。
   it('should return an error for an ambiguous path', () => {
     const ambiguousFile = 'component.ts';
     const subDir1 = path.join(rootDir, 'module1');

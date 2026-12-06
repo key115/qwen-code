@@ -4,6 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Hosted ハーネスセッションで MCP（Model Context Protocol）サーバーを使う
+// 「hosted-workspace-mcp/1」等のツールプロファイルの振る舞いを HTTP 経由で検証するテスト。
+// 主な観点:
+// - MCP プロファイルで使えない API（ファイル履歴など）の拒否と、Plan モードの拒否
+// - MCP の生操作（/mcp/operations: resource_read / prompt_get）が「結果不明（outcome_unknown）」になったときの
+//   リカバリー（recoveryBlocked）と、その間の入力受付（admission）の締め出し
+// - 初回プロンプト時の MCP 初期化（mcp-configure → mcp-discover）中のキャンセル・期限切れ
+// - セッション close 中や構成変更中のプロンプト拒否、Broker 再起動後のオーナー復元
+// - 入力文字列の検証（空文字・不正なサロゲートペア）、MCP pin 数の上限（16 個）
+// 【補足】mcpApp()（hosted-harness-session.test-helper.ts）は Broker の control() をモック化し、
+// MCP 操作要求を requests 配列に記録、replies マップで応答を差し替えられるようにしたうえでセッションを作成する。
+// 実装側の主なルートは hosted-harness-session/configuration-routes.ts と hosted-mcp-session.ts。
 import {
   BOOT_ID,
   PROMPT_ID,
@@ -29,9 +41,13 @@ import { LocalManagedSessionResourceStore } from '@qwen-code/qwen-code-core/mana
 import { HostedWorkspaceBroker } from './hosted-workspace-broker.js';
 import * as stdio from '../utils/stdioHelpers.js';
 
+// 【補足】useHostedTextSession() は各テスト前後に一時ディレクトリやモデルモックを用意・片付けする共通セットアップ。
 describe('Hosted Harness no-tool session', () => {
   useHostedTextSession();
 
+  // 【補足】MCP 専用プロファイルではワークスペースのファイル履歴が無いので、files/history と files/rewind は
+  // 409 hosted_file_history_unavailable で拒否される。ただし拒否してもセッションがリカバリー待ち
+  // （recoveryBlocked）にならず、Broker の fileHistory も呼ばれないことを確認する。
   it('refuses file history APIs on the MCP profile without blocking its session', async () => {
     const { server, authorize } = await mcpApp();
     const history = await authorize(
@@ -54,6 +70,10 @@ describe('Hosted Harness no-tool session', () => {
     );
   });
 
+  // 【補足】Shell プロファイル + MCP の組み合わせでは、ファイル履歴は利用可能（まだ履歴が無いので null）。
+  // 一方 planMode: true の承認選択は 400 で拒否され、その判定は MCP 初期化（Broker への要求）より前に行われる
+  // （requests が空のまま）。最後の DELETE は Shell プロファイルではライフサイクル手続きが必要なため 409
+  // hosted_lifecycle_required になる。
   it('admits ordinary Shell with MCP, keeps file history available and refuses Plan before MCP starts', async () => {
     const { server, authorize, requests } = await mcpApp(
       false,
@@ -84,6 +104,14 @@ describe('Hosted Harness no-tool session', () => {
     expect(close.body.code).toBe('hosted_lifecycle_required');
   });
 
+  // 【補足】ジャーナルに「定義 pin（serverRevision / definitionDigest）を持たない MCP 構成レコード」が
+  // 紛れ込んだセッションを load すると、復元検証（restore_verification_failed）で 409 になることを確認する。
+  // 手順:
+  // 1. openManagedSession() で MCP サーバーを持たないセッションを直接作成する。
+  // 2. core の契約フィクスチャ（managed-mcp-record-v1.fixtures.json）から mcp_configuration レコードを
+  //    commitExtensionRecord で書き込む（定義 pin が無いので不正な状態）。
+  // 3. サーバー経由で load → 409、stderr に「Hosted MCP configuration is not pinned.」が出ることを確認。
+  // pin で固定されていない構成を受け入れると、どの定義の MCP サーバーを起動すべきか確定できないため。
   it.each(['hosted-workspace-files/1', 'hosted-workspace-shell/1'])(
     'refuses MCP configuration records without definition pins on %s',
     async (toolProfile) => {
@@ -129,6 +157,7 @@ describe('Hosted Harness no-tool session', () => {
           createdBy: 'hosted-harness',
         },
       });
+      // 【補足】try/finally で、検証の成否にかかわらずセッション（ジャーナルのロック）を必ず閉じる。
       try {
         const fixture = JSON.parse(
           await readFile(
@@ -137,6 +166,7 @@ describe('Hosted Harness no-tool session', () => {
             ),
             'utf8',
           ),
+          // 【補足】import('...').型名 はインライン型インポート。ファイル先頭で import せずに型だけ参照できる。
         ) as {
           templates: {
             mcp_configuration: import('@qwen-code/qwen-code-core/managed-runtime/managed-session-records.js').ManagedSessionJsonValue;
@@ -159,6 +189,7 @@ describe('Hosted Harness no-tool session', () => {
         await managed.close();
       }
       const server = await app(true);
+      // 【補足】stderr 出力をスパイし、拒否理由のログ行を検証できるようにする。
       const log = vi
         .spyOn(stdio, 'writeStderrLineSafe')
         .mockImplementation(() => {});
@@ -174,6 +205,11 @@ describe('Hosted Harness no-tool session', () => {
     },
   );
 
+  // 【補足】MCP の resource_read 操作が outcome_unknown（Broker 側で実行されたか不明）になると、
+  // セッションは recoveryBlocked となり、新しい MCP 操作もプロンプトも 409 で拒否される（二重実行を避けるため）。
+  // その後、元の operationId を GET で照会して settled が得られたらブロックが解除され、次の操作が通ることを確認する。
+  // restartBroker=true では Broker 再起動（オーナー情報の消失）を模し、照会時にオーナーが復元されることも確認する。
+  // 最後に、mcp-invoke が 2 回・mcp-configure が 1 回だけ（再構成していない）であることを検証する。
   it.each([false, true])(
     'unblocks MCP resource requests after the original unknown operation settles (Broker restarted: %s)',
     async (restartBroker) => {
@@ -241,6 +277,13 @@ describe('Hosted Harness no-tool session', () => {
     },
   );
 
+  // 【補足】初回プロンプトでは、モデルを呼ぶ前に MCP サーバーを順に構成（mcp-configure）する。
+  // 'demo' の構成が保留中のうちにキャンセル（cancel）または期限切れ（deadline）が起きた場合:
+  // 1. プロンプトは 503 で終わり、入力（submitInput）は受け付けられず、モデルも呼ばれない。
+  // 2. 'demo' の構成結果が不明なので recoveryBlocked となり、次のプロンプトは hosted_mcp_recovery_required、
+  //    detach も 503 になる。2 台目の 'second' の構成にも進まない。
+  // 3. 保留していた構成が完了（finish）した後は、次のプロンプトが 202 で受理され、'second' も構成され、
+  //    モデルがちょうど 1 回呼ばれる。
   it.each(['cancel', 'deadline'] as const)(
     'stops first-prompt MCP initialization after %s without admitting input or configuring another server',
     async (ending) => {
@@ -248,12 +291,16 @@ describe('Hosted Harness no-tool session', () => {
         'demo',
         'second',
       ]);
+      // 【補足】mcpApp が入れた既定のモック実装（original）を取り出し、'demo' の mcp-configure だけ
+      // 「応答を outcome_unknown にして pending で止める」ラッパーで包む。
       const control = vi.mocked(HostedWorkspaceBroker.prototype.control);
       const original = control.getMockImplementation()!;
       const admit = vi.spyOn(
         LocalManagedSessionAuthority.prototype,
         'submitInput',
       );
+      // 【補足】let finish!: の ! は確定代入アサーション（definite assignment）。Promise コンストラクター内で
+      // 代入されることを TypeScript に伝える。
       let finish!: () => void;
       const pending = new Promise<void>((resolve) => {
         finish = resolve;
@@ -368,6 +415,10 @@ describe('Hosted Harness no-tool session', () => {
         await submitted;
         // Cleanup, not proof: a wedged turn must still report the try block's
         // assertion rather than this wait's timeout.
+        //
+        // 日本語
+        // 後片付けであって検証ではない: ターンが固まった場合でも、この待機のタイムアウトではなく
+        // try ブロック側のアサーション失敗が報告されるようにする。
         await vi.waitFor(
           async () => {
             const status = await authorize(
@@ -384,6 +435,9 @@ describe('Hosted Harness no-tool session', () => {
     },
   );
 
+  // 【補足】MCP 初期化が終わった後、入力（managed-input リソース）の公開（publish）中にキャンセルが届いた場合も、
+  // 入力をジャーナルに受け付けず（submitInput 未呼び出し）、503 で終えることを確認する。
+  // publish と submitInput の間の隙間でキャンセルを取りこぼすと、キャンセル済みのはずのターンが実行されてしまう。
   it('does not admit input when cancellation arrives during publication after MCP initialization', async () => {
     const { server, authorize } = await mcpApp();
     const original = LocalManagedSessionResourceStore.prototype.publish;
@@ -392,6 +446,8 @@ describe('Hosted Harness no-tool session', () => {
       finish = resolve;
     });
     let publishing = false;
+    // 【補足】ResourceStore.publish を包み、'managed-input' の公開時だけ pending で停止させる。
+    // original.apply(this, args) で本物の処理は実行してから止めている。
     vi.spyOn(
       LocalManagedSessionResourceStore.prototype,
       'publish',
@@ -446,6 +502,9 @@ describe('Hosted Harness no-tool session', () => {
     }
   });
 
+  // 【補足】結果不明の MCP 操作に対する status 照会 / cancel を、元の mcp-invoke のディスパッチ中に受け付けられること、
+  // そして両方が終わるまでは detach やプロンプト受付が 409 で締め出されることを確認する。
+  // invoking / recovering の 2 つの Promise で、invoke とリカバリー要求をそれぞれ途中で止めて順序を制御している。
   it.each(['status', 'cancel'] as const)(
     'serves MCP %s during dispatch and keeps admissions fenced until both finish',
     async (kind) => {
@@ -554,6 +613,9 @@ describe('Hosted Harness no-tool session', () => {
     },
   );
 
+  // 【補足】セッション削除（DELETE）が進行中（mcp-release で停止中）の間は、プロンプト・MCP 構成変更・
+  // MCP 操作・操作状態の照会・キャンセルのすべてが 409 で拒否されることを確認する。
+  // 閉じかけのセッションに新しい作業を受け入れると、解放後のランタイムに処理が残ってしまうため。
   it('refuses every MCP operation and prompt admission while close is pending', async () => {
     const { server, authorize } = await mcpApp();
     const resource = () =>
@@ -640,6 +702,9 @@ describe('Hosted Harness no-tool session', () => {
     expect((await closed).status).toBe(204);
   });
 
+  // 【補足】MCP 構成変更（mcp-configure）やセッション削除（mcp-release）が実行中の間にプロンプトが来たら、
+  // それぞれ固有のエラーコード（hosted_mcp_operation_active / hosted_session_closing）で 409 になることを確認する。
+  // as const は配列をリテラル型のタプルとして固定し、各要素の型を正確に推論させるための指定。
   it.each([
     [
       'an MCP configuration',
@@ -677,6 +742,7 @@ describe('Hosted Harness no-tool session', () => {
         }
         return original.call(this, operation);
       });
+      // 【補足】.then の第 2 引数で reject も undefined に変換し、未処理の Promise 拒否（unhandled rejection）を防ぐ。
       const running = (
         trigger === 'Session deletion'
           ? headers(supertest(server).delete(`/session/${SESSION_ID}`))
@@ -711,6 +777,8 @@ describe('Hosted Harness no-tool session', () => {
     },
   );
 
+  // 【補足】アイドル中に Broker が再起動した（brokerOwners.clear() で所有情報を消して模擬）後でも、
+  // 次の invoke や detach（close）の前にランタイムのオーナーを復元して正常に処理できることを確認する。
   it.each(['invoke', 'close'])(
     'restores the owner before %s after an idle Broker restart',
     async (next) => {
@@ -737,6 +805,9 @@ describe('Hosted Harness no-tool session', () => {
     },
   );
 
+  // 【補足】MCP 操作の文字列検証。空文字・空白だけの URI / prompt 名、および単独のサロゲート（\ud800 など、
+  // 対になっていない UTF-16 コード単位）を含む値は、ジャーナルへのコミットや Broker へのディスパッチより前に
+  // 400 で拒否されることを確認する。不正な Unicode は JSON 化や外部プロセスとの受け渡しで壊れるため、入口で弾く。
   it.each([
     { kind: 'resource_read', uri: '' },
     { kind: 'resource_read', uri: '   ' },
@@ -771,6 +842,10 @@ describe('Hosted Harness no-tool session', () => {
     },
   );
 
+  // 【補足】ターン開始時の MCP ツール探索（mcp-discover）が失敗した場合のテスト。
+  // 'unknown' は Broker が例外（503 相当）を投げるケース、'failed' は確定的な接続失敗エラーを返すケース。
+  // どちらでも、ターンは turn_error で決着し（モデルは呼ばれない）、次のプロンプトでは再試行に成功し、
+  // detach 後に再 load もできることを確認する。
   it.each(['unknown', 'failed'] as const)(
     'settles a turn after %s discovery and can retry and reload',
     async (failure) => {
@@ -794,6 +869,8 @@ describe('Hosted Harness no-tool session', () => {
         },
       );
       let modelRequests = 0;
+      // 【補足】モデルモックはツール宣言（declarations）を取得してからカウントする。
+      // 宣言取得の際に mcp-discover が走るので、探索失敗時はここで例外となりカウントされない。
       state.model.mockImplementation(async ({ toolTurn }) => {
         await toolTurn!.declarations(new AbortController().signal);
         modelRequests++;
@@ -864,6 +941,10 @@ describe('Hosted Harness no-tool session', () => {
     },
   );
 
+  // 【補足】MCP セッションの再 load は、明示的なツールプロファイルと MCP サーバー pin の一致を必須とし、
+  // ワークスペース専用のコールド検証（assertWritable）は走らせないことを確認する。
+  // toolProfile 無し → hosted_tool_profile_conflict、mcpServers 無し → invalid_hosted_mcp_servers、
+  // リビジョン違い → hosted_tool_profile_conflict、完全一致 → 200。
   it('keeps MCP load explicit and outside Workspace-only cold validation', async () => {
     const { server, authorize } = await mcpApp();
     await authorize(
@@ -878,6 +959,7 @@ describe('Hosted Harness no-tool session', () => {
     await authorize(
       supertest(server).post(`/session/${SESSION_ID}/detach`),
     ).expect(204);
+    // 【補足】assertWritable が呼ばれたら失敗するように仕込み、「呼ばれないこと」を確かめる。
     state.assertWritable.mockRejectedValue(
       new Error('Workspace-only validation must not run'),
     );
@@ -913,6 +995,8 @@ describe('Hosted Harness no-tool session', () => {
       .expect(204);
   });
 
+  // 【補足】正しい Unicode（漢字・絵文字を含むキーと値）は、生 MCP 操作の受付時に改変されず、
+  // そのまま Broker への mcp-invoke 要求に渡ることを確認する（前のテストの裏返し）。
   it('keeps valid Unicode arguments intact through raw MCP admission', async () => {
     const { server, authorize, requests } = await mcpApp();
     const request = {
@@ -934,6 +1018,11 @@ describe('Hosted Harness no-tool session', () => {
     ).toBe(204);
   });
 
+  // 【補足】モデル実行中のターンと、明示的な MCP 構成変更（configRevision 2）が重なった場合のテスト。
+  // 構成変更中に探索すると binding_conflict となりターンは turn_error で終わるが、それによって
+  // recoveryBlocked が「ラッチ（固定）」されず、構成完了後の次のターンは正常に決着することを確認する。
+  // 手順: モデルを modelBarrier で止める → 構成変更を開始し configurationBarrier で止める →
+  // モデルを再開（探索が衝突して turn_error）→ 構成を完了 → 次のプロンプトが成功。
   it('settles a turn overlapping explicit configuration without latching recovery', async () => {
     const { server, authorize, requests } = await mcpApp();
     await authorize(
@@ -1058,6 +1147,8 @@ describe('Hosted Harness no-tool session', () => {
     }
   });
 
+  // 【補足】セッション作成時の MCP pin 数の上限（16）を確認する。16 個は 200、17 個以上は 400
+  // invalid_hosted_mcp_servers。モデルは呼ばれない。
   it.each([
     [16, 200],
     [17, 400],
@@ -1086,6 +1177,9 @@ describe('Hosted Harness no-tool session', () => {
     },
   );
 
+  // 【補足】一方で、上限導入前に作られた既存セッション（17 個・32 個の pin）は、load と detach ができることを確認する。
+  // 上限を既存データにも適用すると、過去のセッションが開けなくなる（後方互換性の維持）。
+  // openManagedSession() でジャーナルを直接作成してから load する。
   it.each([17, 32])(
     'loads and detaches an existing %i-pin MCP Session',
     async (count) => {
@@ -1159,6 +1253,10 @@ describe('Hosted Harness no-tool session', () => {
     },
   );
 
+  // 【補足】ランタイムの MCP 接続枠（quota）が尽きた場合、プロンプト・構成変更・リソース操作のどの入口からでも
+  // 409 managed_mcp_connection_quota を返し、入力受付もモデル呼び出しもしないことを確認する。
+  // mockImplementationOnce で最初の mcp-configure だけ quota エラーを返し、その後は元の実装に戻す。
+  // prompt の場合は、枠が戻った後の再送で正常にターンが完了することまで確認する。
   it.each(['prompt', 'configuration', 'resource'])(
     'reports exhausted Runtime capacity from the MCP %s entry point',
     async (entryPoint) => {
@@ -1240,6 +1338,11 @@ describe('Hosted Harness no-tool session', () => {
     },
   );
 
+  // 【補足】mcpApp(true) で初回の mcp-configure を outcome_unknown にする。このとき:
+  // 1. 最初のプロンプトは 503、入力は受け付けられない。
+  // 2. 明示的な構成置き換えも 503 hosted_mcp_recovery_required で拒否（結果不明の構成の上書きは危険）。
+  // 3. 同じプロンプトを再送すると、まず mcp-status で元の構成操作の結果を照会（reconcile）し、
+  //    settled を確認できたら入力を受け付けてターンを実行する。新たな mcp-configure は発行しない。
   it('reconciles an unknown initial MCP configuration before admitting a retried prompt', async () => {
     const { server, authorize, requests } = await mcpApp(true);
     const admit = vi.spyOn(

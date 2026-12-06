@@ -11,6 +11,12 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { isEnvDefinedFalsy, isEnvTruthy } from './envUtils.js';
 
+// 【補足】このファイルの役割: stubs/envUtils.ts の環境変数判定ヘルパーのテスト。
+//   - isEnvTruthy(): '1' / 'true' / 'yes' / 'on' を「有効」とみなす
+//   - isEnvDefinedFalsy(): '0' / 'false' / 'no' / 'off' を「明示的に無効」とみなす（未設定とは区別）
+// どちらも前後の空白と大文字・小文字を無視することを、it.each（パラメータ化テスト）で確認する。
+
+// 【補足】テスト専用の環境変数名。afterEach で削除し、他のテストや実プロセスに影響を残さない。
 const ENV_NAME = 'CLI_TEST_ENV_TRUTHY';
 
 describe('envUtils', () => {

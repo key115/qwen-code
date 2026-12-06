@@ -4,6 +4,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Hosted ハーネスセッションの「引き継ぎ（takeover）後の継続（continue）」を検証するテスト。
+// 引き継ぎとは、ツール実行の途中で所有プロセスが落ちて未決着（パーキング）のまま残ったターンを、
+// 別の世代（bootId）のハーネスが Session Store から読み込み（POST /session/:id/load）、
+// POST /session/:id/managed-runtime/continue（または cancel）で再開・決着させる流れのこと。
+// 主な検証観点:
+//   - 回復ブロック（recoveryBlocked）状態と Runtime リース（lease、Workspace Runtime の占有権）の返却タイミング
+//   - continue 時に組み立てる会話履歴（history）と再開用ツール結果（resumeFromToolResults）の正しさ
+//   - 回復 ID（checkpointId / activationId）の照合と不一致時の拒否
+// 対象の実装は packages/cli/src/serve/hosted-harness-session.ts と hosted-workspace-tool-turn.ts など。
+// 共通部品は hosted-harness-session.test-helper.ts と hosted-harness-session-takeover.test-helper.ts
+// （parkToolTurn でパーキング状態を作り、loadReplacement で別 bootId のサーバーに読み込ませる）。
+// 【補足】Broker（HostedWorkspaceBroker）は外部のワークスペース実行基盤への HTTP クライアントで、
+// テストでは prototype のメソッドを vi.spyOn でモックし、ネットワークなしで成功・失敗を再現している。
+
 import {
   PROMPT_ID,
   SESSION_ID,
@@ -54,8 +68,17 @@ import {
 import * as stdio from '../utils/stdioHelpers.js';
 
 describe('Hosted Harness Runtime turn takeover', () => {
+  // 【補足】各テスト前後の共通初期化・後片付け（一時ディレクトリ、モデルモック、ディスパッチゲートのリセット等）を登録する。
   useRuntimeTakeover();
 
+  // 【補足】it.each は表形式（パラメータ化）テスト。JUnit の @ParameterizedTest に相当する。
+  // 「元の所有者がどんな Broker 失敗でパーキングしたか」ごとに、同一プロセス内での回復（resident recovery）が
+  // 再開できるか（resumes）を検証する。
+  //   - 404 runtime_session_not_found / 503 reconciliation_required / 通信エラー・タイムアウト
+  //     → 一時的・再試行可能な失敗なので再開できる（resumes: true）
+  //   - 409 runtime_session_busy / 分類不能な例外 → 安全に再実行できないので回復ブロックのまま（resumes: false）
+  // さらに、load 直前の読み取り（findHostedCommittedModelOutput）が 1 回だけ一時失敗しても、
+  // 1 回目の load が 409 で拒否され、2 回目の load で正常に回復情報が返ることも確認する。
   it.each([
     {
       failure: new HostedWorkspaceBrokerRejection(
@@ -91,6 +114,8 @@ describe('Hosted Harness Runtime turn takeover', () => {
   ])(
     'gates resident recovery after $failure and a transient read failure',
     async ({ failure, resumes }) => {
+      // 【補足】retainOwner=true（セッションを閉じない）・runtimeBinding=true・brokerFailure=failure で
+      // パーキング状態を作る。同じサーバーに load し直す「常駐（resident）回復」のシナリオ。
       const { server, clientId } = await parkToolTurn(
         true,
         FILE_PROFILE,
@@ -111,6 +136,9 @@ describe('Hosted Harness Runtime turn takeover', () => {
         modelRecovery,
         'findHostedCommittedModelOutput',
       ).mockRejectedValueOnce(new Error('transient pre-drive read failure'));
+      // 【補足】1 回目の load は上の一時的な読み取り失敗により 409（回復が必要）で拒否される。
+      // 2 回目は成功し、_meta の 'qwen.daemon.managedRuntimeRecovery' に回復情報
+      // （phase / checkpointId / activationId）が入る。continue ではこの ID を「回復の証明」として送り返す。
       const refused = await load();
       expect(refused.status).toBe(409);
       expect(refused.body.code).toBe('hosted_turn_recovery_required');
@@ -133,6 +161,8 @@ describe('Hosted Harness Runtime turn takeover', () => {
           checkpointId: recovery.checkpointId,
           activationId: recovery.activationId,
         });
+      // 【補足】再開不可のケース: continue は 409 turn_blocked で拒否され、モデルは最初の 1 回しか呼ばれない
+      // （＝ツール結果を持って再度モデルを呼ぶことはしない）。再開可のケースはモデルが 2 回目に呼ばれ、ターンが決着する。
       if (!resumes) {
         expect(continued.status).toBe(409);
         expect(continued.body).toMatchObject({
@@ -164,6 +194,8 @@ describe('Hosted Harness Runtime turn takeover', () => {
     },
   );
 
+  // 【補足】引き継ぎで受け継いだ（adopt した）リースが、continue 後に再び回復ブロックになっても
+  // 早まって返却（release）されないことを検証する。返却は close（DELETE）でちょうど 1 回だけ行われるべき。
   it('keeps the adopted lease when a continue meets the recovery-blocked Session', async () => {
     await parkToolTurn();
     vi.spyOn(HostedWorkspaceBroker.prototype, 'execute').mockResolvedValue({
@@ -183,6 +215,8 @@ describe('Hosted Harness Runtime turn takeover', () => {
     };
     // Drive the recovered turn into a recovery-blocked exit: the parked Turn
     // still owns the adopted lease.
+    // 回復したターンを回復ブロック状態で終わらせる。パーキングされたターンは、引き継いだリースを引き続き所有している。
+    // 【補足】モデルが HostedToolRecoveryRequiredError を投げると、ターンは再びパーキング（回復ブロック）扱いになる。
     state.model.mockRejectedValueOnce(
       new HostedToolRecoveryRequiredError(new Error('store gone')),
     );
@@ -209,6 +243,9 @@ describe('Hosted Harness Runtime turn takeover', () => {
     // The blocked refusal keeps the lease too: the Turn is still parked, and
     // a release would persist RELEASED, wedging the next takeover's
     // same-identity re-acquire on runtime_session_not_acquirable.
+    // ブロック中の拒否でもリースは保持し続ける。ターンはまだパーキング中であり、ここで返却すると RELEASED が
+    // 永続化され、次の引き継ぎが同じ ID で再取得（re-acquire）しようとしたときに
+    // runtime_session_not_acquirable で詰まってしまう。
     const refused = await replacementHeaders(
       supertest(server).post(`/session/${SESSION_ID}/managed-runtime/continue`),
     )
@@ -222,12 +259,18 @@ describe('Hosted Harness Runtime turn takeover', () => {
     expect(refused.body.code).toBe('hosted_turn_recovery_required');
     expect(release).not.toHaveBeenCalled();
     // The close owns the adopted lease's single handback.
+    // 引き継いだリースの唯一の返却（handback）は close が担う。
     await replacementHeaders(
       supertest(server).delete(`/session/${SESSION_ID}`),
     ).expect(204);
     expect(release).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】受理済み（admitted）の continue の途中で Broker を失った（404 runtime_session_not_found）場合に、
+  // もう一度 load → continue すれば再駆動（redrive）できることを検証する。失う段階は 2 通り:
+  //   - sameCheckpoint=true: Runtime の再取得（acquire）で失敗 → まだ何も進んでいないので同じ checkpoint/activation が返る
+  //   - sameCheckpoint=false: 次のツール（call-2）の execute で失敗 → 新しいチェックポイントが作られる
+  // 最後にモデル呼び出し回数と prepare 回数で、余計な再実行が無いことを確認する。
   it.each([
     { stage: 'reacquiring the Runtime', sameCheckpoint: true },
     { stage: 'executing the next tool', sameCheckpoint: false },
@@ -282,6 +325,8 @@ describe('Hosted Harness Runtime turn takeover', () => {
       };
       const prepare = vi.spyOn(HostedWorkspaceBroker.prototype, 'prepare');
       prepare.mockClear().mockResolvedValue(nextExecution);
+      // 【補足】sameCheckpoint なら acquire を 1 回失敗させる。そうでなければ、continue 後のモデル呼び出しで
+      // 2 つ目のツール（nextCall）を実行させ、その execute と後始末の cancel を 1 回失敗させる。
       if (sameCheckpoint) {
         vi.mocked(
           HostedWorkspaceBroker.prototype.acquire,
@@ -356,6 +401,10 @@ describe('Hosted Harness Runtime turn takeover', () => {
     },
   );
 
+  // 【補足】「返却義務を負ったリース（owed lease）」の扱いを検証する。
+  // 手順: 1) パッシブ引き継ぎで load → 2) managed-runtime/cancel でパーキングターンを決着させるが release が 503 で失敗
+  //       （リースは次の終端処理で返すべき「負債」になる）→ 3) 新しいプロンプトを投入し、それも回復ブロックで終わる
+  //       → 4) この時点で release が再試行されてはならない → 5) close で初めて 2 回目の release が行われる。
   it('keeps the owed lease when a fresh prompt exits recovery-blocked', async () => {
     await parkToolTurn();
     vi.spyOn(HostedWorkspaceBroker.prototype, 'status').mockResolvedValue({
@@ -388,11 +437,15 @@ describe('Hosted Harness Runtime turn takeover', () => {
     expect(cancelled.status).toBe(200);
     // The cancelled Turn settled, but the handback was refused: the lease
     // is owed to the next terminal route.
+    // キャンセルしたターンは決着したが返却は拒否された。リースは次の終端ルートに返却を委ねる（owed）状態になる。
     expect(release).toHaveBeenCalledTimes(1);
     // The fresh prompt's Turn exits recovery-blocked: the parked Turn owns
     // the owed lease now, so the settle-tail retry must NOT fire — a
     // release would persist RELEASED and wedge the later takeover's
     // same-identity re-acquire on runtime_session_not_acquirable.
+    // 新しいプロンプトのターンは回復ブロックで終わる。このとき負債のリースはパーキングされたターンが所有するので、
+    // 決着処理末尾（settle-tail）の再試行を発火させてはならない。返却すると RELEASED が永続化され、
+    // 後の引き継ぎが同じ ID で再取得する際に runtime_session_not_acquirable で詰まる。
     state.model.mockRejectedValueOnce(
       new HostedToolRecoveryRequiredError(new Error('store gone')),
     );
@@ -420,12 +473,21 @@ describe('Hosted Harness Runtime turn takeover', () => {
     expect(release).toHaveBeenCalledTimes(1);
     // The owed lease survives to close(), whose handback is the
     // discharger of last resort — proof the blocked exit never fired it.
+    // 負債のリースは close() まで残り、close の返却が最後の砦として義務を果たす。
+    // （ここで 2 回目になることが、ブロック終了時に返却が発火しなかった証拠になる）
     await replacementHeaders(
       supertest(server).delete(`/session/${SESSION_ID}`),
     ).expect(204);
     expect(release).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】1 ターン内で 2 回のツールラウンド（call-a → call-b）があり、2 回目（call-b）でパーキングした場合の
+  // continue を検証する。期待:
+  //   - 1 回目（call-a）の結果は通常の履歴（history）に残る
+  //   - パーキングしたラウンド（call-b）の結果だけが再開要求（resumeFromToolResults）になる
+  //   - 過去のターン（prior-crash / prior-complete）は user→assistant→tool_result の形で履歴に残り、
+  //     キャンセルされたターン（prior-cancel）は履歴から除外される
+  // これが崩れるとモデルに重複・欠落したツール結果を送ってしまい、会話が壊れる。
   it('continues a turn parked in a second tool round without corrupting history', async () => {
     vi.spyOn(HostedWorkspaceBroker.prototype, 'warm').mockResolvedValue();
     vi.spyOn(HostedWorkspaceBroker.prototype, 'acquire').mockResolvedValue();
@@ -466,6 +528,8 @@ describe('Hosted Harness Runtime turn takeover', () => {
       toolProfile: FILE_PROFILE,
     });
     expect(created.status).toBe(200);
+    // 【補足】作成されたセッションの ManagedSession を取り出し、過去の決着済みターンを 3 件書き込む
+    // （クラッシュ中断・ユーザーキャンセル・正常完了）。履歴組み立て時の扱いの違いを後で検証するため。
     const managed = (wakeDeps.last as { session: { managed: ManagedSession } })
       .session.managed;
     for (const [id, outcome, reason] of [
@@ -486,6 +550,8 @@ describe('Hosted Harness Runtime turn takeover', () => {
       callId: 'call-b',
       args: { file_path: 'b.txt', content: 'b' },
     };
+    // 【補足】モデルモック: 1 回の呼び出しの中で toolTurn.execute を 2 回（call-a → call-b）呼ぶ。
+    // EXEC_A は即成功、EXEC_B は中断されるまで返らないので、ターンは 2 ラウンド目で止まる。
     state.model.mockImplementationOnce(async ({ toolTurn, signal }) => {
       await toolTurn!.execute(
         [CALL_A],
@@ -525,6 +591,8 @@ describe('Hosted Harness Runtime turn takeover', () => {
       .set('X-Qwen-Client-Id', created.body.clientId as string)
       .send({ prompt, promptId: PROMPT_ID, payloadDigest });
     expect(admitted.status).toBe(202);
+    // 【補足】call-b の execute が呼ばれる（＝2 ラウンド目に入った）まで待ってから cancel で「クラッシュ」させ、
+    // 回復ブロック状態を確認してセッションを閉じる。その後 execute/release を成功に差し替えて引き継ぎ側で load する。
     await vi.waitFor(
       () =>
         expect(execute.mock.calls.some((call) => call[0] === EXEC_B)).toBe(
@@ -554,6 +622,7 @@ describe('Hosted Harness Runtime turn takeover', () => {
     vi.spyOn(HostedWorkspaceBroker.prototype, 'release').mockResolvedValue();
     const { server: replacement, loaded } = await loadReplacement();
     expect(loaded.status).toBe(200);
+    // 【補足】回復情報の executions には両ラウンドの実行が載り、どちらも結果が判明済み（outcome: 'known'）であること。
     const recovery = loaded.body._meta?.[
       'qwen.daemon.managedRuntimeRecovery'
     ] as {
@@ -600,6 +669,9 @@ describe('Hosted Harness Runtime turn takeover', () => {
     // Round one's tool result stays in history; only the parked round's
     // result becomes the resume request. Assert on the tool_result records —
     // the assistant record carries call-a's functionCall either way.
+    // 1 ラウンド目のツール結果は履歴に残り、パーキングしたラウンドの結果だけが再開要求になる。
+    // assistant レコードはどちらにしても call-a の functionCall を含むので、tool_result レコードに対して検証する。
+    // 【補足】continue 後のモデル呼び出し（resumeFromToolResults を持つもの）の入力を取り出して調べている。
     const historyResults = input.history.filter(
       (entry) => entry.type === 'tool_result',
     );
@@ -621,6 +693,11 @@ describe('Hosted Harness Runtime turn takeover', () => {
     );
   });
 
+  // 【補足】旧形式（legacy）の圧縮スナップショットに含まれる「キャンセル済みグループ」が、continue ルートで
+  // モデルに送る API 履歴から除外されることを検証する（PR #15959 レビュー指摘 R3-3 の回帰テスト）。
+  // writeCancelledGroupWithLegacySnapshot は prior-cancel（キャンセル）と prior-complete（完了）の
+  // background-agent グループを含むスナップショットを書き込むテスト補助。
+  // 前半のパーキング手順は直前のテストと同じ（2 ラウンド目で止めて引き継ぐ）。
   it('excludes a cancelled group from a legacy snapshot on the continue route (PR #15959 R3-3)', async () => {
     vi.spyOn(HostedWorkspaceBroker.prototype, 'warm').mockResolvedValue();
     vi.spyOn(HostedWorkspaceBroker.prototype, 'acquire').mockResolvedValue();
@@ -783,6 +860,10 @@ describe('Hosted Harness Runtime turn takeover', () => {
     // group's compressed copy must be absent while the completed group survives.
     // Skipping the continue route's normalization leaves the snapshot's legacy
     // marks unbridged, so the cancelled copy leaks into the request.
+    // ランナーが実際に送る API 履歴を調べる。キャンセルされたグループの圧縮コピーは存在せず、完了したグループは
+    // 残っていなければならない。continue ルートの正規化を飛ばすと、スナップショットの旧形式マークが新形式へ
+    // 橋渡し（bridge）されず、キャンセル済みのコピーがリクエストに漏れ込む。
+    // 【補足】runnerApiHistory はモデル入力（history と excludedPromptIds）から実際の API 送信履歴を再現するテスト補助。
     const api = JSON.stringify(runnerApiHistory(input));
     expect(api).not.toContain('prior-cancel:background-agent');
     expect(api).toContain('prior-complete:background-agent');
@@ -791,6 +872,14 @@ describe('Hosted Harness Runtime turn takeover', () => {
     );
   });
 
+  // 【補足】直前のテストの別経路版。continue が「チーム系の兄弟ツール呼び出し（team_create）」に応答する経路でも、
+  // 履歴の再導出時に旧形式スナップショットのマークが橋渡しされ、キャンセル済みグループが API 履歴から除外されることを検証する。
+  // 手順:
+  //   1. shell プロファイルでセッションを作り、team_create / write_file / task_create の 3 つを並列に呼ぶ
+  //   2. ManagedSessionRecordSink.write をモックし、team_create の tool_result 書き込み時に 1 回だけ例外を投げて
+  //      「ハーネスが kill された」状態を再現する（これでターンが回復ブロックになる）
+  //   3. 書き込みモックを戻してセッションを閉じ、置き換えサーバーで load → continue
+  //   4. continue 後のモデル入力から API 履歴を再現し、prior-cancel が含まれないことを確認
   it('bridges a legacy snapshot when the continue route answers a team sibling (PR #15959 R3-3)', async () => {
     domainEnablement.childRun = true;
     try {
@@ -823,6 +912,8 @@ describe('Hosted Harness Runtime turn takeover', () => {
         wakeDeps.last as { session: { managed: ManagedSession } }
       ).session.managed;
       await writeCancelledGroupWithLegacySnapshot(managed);
+      // 【補足】元の write を退避し、条件に合わないときは originalWrite.call(this, item) で本物に委譲する
+      // （部分モック。`function` 式を使うのは this を ManagedSessionRecordSink インスタンスに束縛させるため）。
       const originalWrite = ManagedSessionRecordSink.prototype.write;
       let killed = false;
       vi.spyOn(ManagedSessionRecordSink.prototype, 'write').mockImplementation(
@@ -935,6 +1026,8 @@ describe('Hosted Harness Runtime turn takeover', () => {
       // Answering the team sibling re-derives the history; that refresh must
       // bridge the snapshot's legacy marks so the cancelled group's compressed
       // copy stays out of the api history the runner would send.
+      // チームの兄弟呼び出しに応答すると履歴が再導出される。その再読み込みでもスナップショットの旧形式マークを
+      // 橋渡しし、キャンセル済みグループの圧縮コピーがランナーの送る API 履歴に入らないようにしなければならない。
       const api = JSON.stringify(runnerApiHistory(resumedInput!));
       expect(api).not.toContain('prior-cancel:background-agent');
       expect(api).toContain('prior-complete:background-agent');
@@ -955,6 +1048,8 @@ describe('Hosted Harness Runtime turn takeover', () => {
     }
   }, 30_000);
 
+  // 【補足】引き継ぎ時の駆動（load 中に未決着ツールを Broker で実行し直す処理）が失敗したら、load は
+  // 再試行可能な 409（reason: takeover_failed）で拒否し、かつ取得済みのリースを返却することを検証する。
   it('refuses the load with a retryable refusal when the takeover drive fails', async () => {
     await parkToolTurn();
     vi.spyOn(HostedWorkspaceBroker.prototype, 'execute').mockRejectedValue(
@@ -969,6 +1064,8 @@ describe('Hosted Harness Runtime turn takeover', () => {
     expect(loaded.body.reason).toBe('takeover_failed');
     // The takeover acquired the Runtime Session before the drive failed; the
     // refusal must hand the lease back or the Workspace stays pinned.
+    // 引き継ぎは駆動が失敗する前に Runtime セッションを取得済み。拒否時にリースを返さないと、Workspace が
+    // 占有されたまま（pinned）になってしまう。
     expect(release).toHaveBeenCalled();
     await replacementHeaders(
       supertest(server).delete(`/session/${SESSION_ID}`),

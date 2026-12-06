@@ -11,8 +11,19 @@ import {
 import { AssistantMessage } from './AssistantMessage';
 import { Markdown } from './Markdown';
 
+// 【補足】このファイルの役割: Markdown の脚注（`文中[^id]` の参照と `[^id]: ...` の定義）を
+// 「インラインの小さなアイコンボタン + プレビューカード」として表示する機能（FootnoteCard.tsx と
+// rehype-footnote-cards.ts）を、AssistantMessage / Markdown コンポーネント経由で結合的に検証するテスト。
+// - 前半 describe: 隣接参照のグループ化、カードのページ送り、ホバー/フォーカス/Escape の挙動、ストリーミング中の扱い、
+//   静的エクスポート（document モード）での標準的な脚注表示、危険な URL の除外、多言語化など。
+// - 後半 describe: ホスト（Web Shell を埋め込むアプリ）が getInlineFootnoteIcon でアイコンを差し替える
+//   カスタマイズ API の入力内容と安全性。
+
+// 【補足】脚注トリガー（アイコンボタン）とプレビューカードを特定する data 属性セレクター。
 const triggerSelector = '[data-web-shell-footnote-trigger]';
 const cardSelector = '[data-web-shell-footnote-card]';
+// 【補足】テスト共通の脚注定義。リンク・太字タイトル・画像付き（source-a）、リンクのみ（source-b）、
+// リンク無し（source-plain）の 3 パターン。本文の末尾に連結して使う。
 const definitions = `
 
 [^source-a]: [**Tourism office**](https://tourism.example/event) Concert details. ![Poster](https://images.example/poster.png)
@@ -22,6 +33,8 @@ const definitions = `
 let root: Root;
 let container: HTMLDivElement;
 
+// 【補足】英語 UI で描画する。container が既にあれば同じルートに再描画するので、
+// 1 テスト内で render() を繰り返すと「内容の更新（ストリーミングで本文が伸びる等）」を再現できる。
 function render(children: ReactNode) {
   if (!container) {
     container = document.createElement('div');
@@ -49,6 +62,9 @@ afterEach(() => {
 });
 
 describe('Markdown footnote cards', () => {
+  // 【補足】脚注定義に含まれる KaTeX 数式（$...$ / $$...$$）が、タイトル・要約の抽出で
+  // 二重に出たり欠けたりせず、1 回ずつテキストとして取り出されることを確認する。
+  // getInlineFootnoteIcon をモックにして、ホストへ渡される脚注データ（title/summary/definitionMarkdown）も検証している。
   it.each([
     [
       '[Physics](https://example.com/p) Mass-energy $E=mc^2$ equivalence.',
@@ -92,6 +108,10 @@ describe('Markdown footnote cards', () => {
     if (title) expect(card().querySelector('a')?.textContent).toBe(title);
   });
 
+  // 【補足】隣接する参照 [^a][^b] [^a][^plain] を 1 つのトリガー（件数 3、重複 ID は除去）にまとめ、
+  // 文字列を挟むと別グループになることを確認する。さらにカードで 1 / 3 → 次へ → 次へ とページ送りし、
+  // 画像・リンクの有無と、先頭/末尾で前へ/次へボタンが無効になることを確認する。
+  // カード表示時は末尾の脚注定義セクション（data-footnotes）やターン全体の出典ボタンは出さない。
   it('groups adjacent references in order, deduplicates IDs, and stops at text', () => {
     render(
       <AssistantMessage
@@ -132,6 +152,8 @@ describe('Markdown footnote cards', () => {
     ).toHaveProperty('disabled', true);
   });
 
+  // 【補足】ホバーで開いたカード内でページ送りした直後にポインターが外れても、
+  // ページ送り操作を優先してカードを閉じないことを確認する。fake timer で表示遅延（150ms）と閉じる遅延（250ms）を進めている。
   it('keeps the card open when pagination races a pending hover dismissal', () => {
     vi.useFakeTimers();
     try {
@@ -162,6 +184,9 @@ describe('Markdown footnote cards', () => {
     }
   });
 
+  // 【補足】フォーカス中に Escape でカードを閉じた後は、同じフォーカスのままホバーで再表示しても
+  // ポインターが離れれば閉じ、フォーカスはトリガーに残ることを確認する。一度 blur して再フォーカスすると、
+  // フォーカス由来の表示に戻り、ホバーが外れてもカードが開いたままになる。
   it('dismisses re-hovered cards after Escape while preserving keyboard focus', () => {
     vi.useFakeTimers();
     try {
@@ -221,6 +246,8 @@ describe('Markdown footnote cards', () => {
     }
   });
 
+  // 【補足】段落・表のセル・インラインコードをまたいで参照をまとめないこと、
+  // コード内の [^..] はそのまま文字列として残ること、定義の無い参照 [^unknown] は生テキストのままになることを確認する。
   it('does not merge across paragraphs, cells, or inline code', () => {
     render(
       <Markdown
@@ -234,6 +261,8 @@ describe('Markdown footnote cards', () => {
     expect(container.textContent).toContain('[^unknown]');
   });
 
+  // 【補足】ストリーミング中で定義がまだ届いていない参照は生テキストのまま残し、
+  // 定義が届いた再描画でトリガーに変わることを確認する。
   it('retains incomplete references and resolves them when definitions arrive', () => {
     render(<Markdown content="Sources[^source-a][^source-b]" isStreaming />);
     expect(container.textContent).toContain('[^source-a][^source-b]');
@@ -244,6 +273,8 @@ describe('Markdown footnote cards', () => {
     expect(container.querySelector(triggerSelector)?.textContent).toBe('2');
   });
 
+  // 【補足】ストリーミングで参照が増えても選択中の出典（2 番目）を保持し、
+  // その出典が消えたら先頭にフォールバックすることを確認する。
   it('keeps the selected source as streamed content grows and falls back when removed', () => {
     render(
       <Markdown content={`Sources[^source-a][^source-b]${definitions}`} />,
@@ -264,6 +295,8 @@ describe('Markdown footnote cards', () => {
     expect(card().textContent).toContain('1 / 2');
   });
 
+  // 【補足】document モード（静的な書き出し）で同じ脚注を複数回参照し、同じ文書を 2 つ並べても、
+  // id が重複せず、各「戻る」リンク（backref）が自分の文書内の参照元に移動できることを確認する。
   it('gives repeated references and separate documents valid isolated return targets', () => {
     const text = `Note[^note] [^note]. Again[^note].\n\n[^note]: A normal footnote.`;
     render(
@@ -293,6 +326,7 @@ describe('Markdown footnote cards', () => {
     }
   });
 
+  // 【補足】静的エクスポートではカードを使わず、通常の脚注リンク（参照 ⇔ 定義の相互移動）として描画することを確認する。
   it('keeps standard navigable references in static exports', () => {
     render(
       <TranscriptRenderModeProvider value="document">
@@ -311,6 +345,8 @@ describe('Markdown footnote cards', () => {
     expect(document.activeElement).toBe(reference);
   });
 
+  // 【補足】ホストが sup 要素の描画を独自コンポーネントで上書きしている場合は、カード化せず
+  // ホストの描画と元の参照要素をそのまま使うことを確認する。
   it('preserves custom superscript overrides and original reference children', () => {
     render(
       <WebShellCustomizationProvider
@@ -333,6 +369,8 @@ describe('Markdown footnote cards', () => {
     expect(container.querySelectorAll('[data-footnote-ref]')).toHaveLength(2);
   });
 
+  // 【補足】javascript: や data: の危険な URL をカードのリンク・画像から除外し、
+  // 読み込みに失敗した画像（error イベント）は非表示にすることを確認する（XSS 対策と表示崩れ防止）。
   it('filters unsafe URLs before previews and hides failed thumbnails', () => {
     render(
       <Markdown
@@ -351,6 +389,8 @@ describe('Markdown footnote cards', () => {
     expect(card().querySelector('[aria-label="Next reference"]')).toBeNull();
   });
 
+  // 【補足】拡張テーブル（tableMode="advanced" → EnhancedMarkdownTable）のセル内の脚注トリガーをコピーしたとき、
+  // 件数表示ではなく元の参照番号の文字列がコピーされることを確認する。
   it('preserves original reference text in advanced table copy', async () => {
     const writeText = vi
       .spyOn(navigator.clipboard, 'writeText')
@@ -381,6 +421,7 @@ describe('Markdown footnote cards', () => {
     );
   });
 
+  // 【補足】UI 言語が中国語のとき、トリガーの aria-label やカードのラベルが中国語になることを確認する。
   it('uses Chinese labels when the shell language is Chinese', () => {
     render(
       <I18nProvider language="zh-CN">
@@ -401,6 +442,8 @@ describe('Markdown footnote cards', () => {
     expect(card().textContent).toContain('脚注 2');
   });
 
+  // 【補足】数字・英字名・中国語の ID をまとめて扱え、リンクや太字タイトルが無い定義
+  // （複数段落含む）もカードにできることを確認する。定義の無い [^missing] は生テキストのまま。
   it('aggregates numeric, named and Chinese IDs without requiring links or bold titles', () => {
     render(
       <AssistantMessage
@@ -429,6 +472,8 @@ describe('Markdown footnote cards', () => {
     expect(card().querySelector('a')).toBeNull();
   });
 
+  // 【補足】同じ脚注の参照のうち 1 つがリンク内にあってカード化できない場合でも、
+  // その参照が移動できるよう脚注定義を残すことを確認する。
   it('keeps a source definition when one occurrence cannot become a card', () => {
     render(
       <WebShellCustomizationProvider
@@ -461,6 +506,8 @@ describe('Markdown footnote cards', () => {
     ).toBeNull();
   });
 
+  // 【補足】脚注定義の中にさらに脚注参照がある（入れ子）場合はカード化せず、
+  // 通常の脚注として両方の定義と前方への移動経路を保持することを確認する。
   it('retains nested definitions and their forward navigation paths', () => {
     render(
       <Markdown
@@ -482,6 +529,9 @@ describe('Markdown footnote cards', () => {
     }
   });
 
+  // 【補足】ホストが a 要素を独自コンポーネントで描画する場合、カード内の出典リンクは
+  // ホストのコンポーネントを通し、locator（引用位置を表す URL）を書き換えずに渡すことを確認する。
+  // 脚注の参照/戻るリンク自体はホストの a を通さない。
   it('routes source links through the host component with the locator intact', () => {
     const locator =
       'https://citation.invalid/dataworks-knowledge#v=1&kind=content&kbInstanceId=instance-1&sourceFileId=file-2&citationId=citation-3&relativePath=docs%2Forder.md&anchor=definition%20one';
@@ -528,6 +578,8 @@ describe('Markdown footnote cards', () => {
     expect(container.querySelector('[data-host-section]')).not.toBeNull();
   });
 
+  // 【補足】ホストのリンク解決が無い場合、citation.invalid のような引用ロケーターはリンクにせず、
+  // タイトルとテキストだけを表示することを確認する（存在しない URL への遷移を防ぐ）。
   it('does not navigate citation locators without a host link resolver', () => {
     const locator =
       'https://citation.invalid/dataworks-knowledge#v=1&sourceFileId=file-2';
@@ -544,6 +596,8 @@ describe('Markdown footnote cards', () => {
   });
 });
 
+// 【補足】後半テスト用の脚注定義。a と c は同じ URL を指し、b はリンク無し。
+// 本文は [^a] [^b][^a] の 1 グループと [^c] の 1 グループになる。
 const resourceDefinitions = [
   '[^a]: [Order](https://example.com/shared "Knowledge") — Definition.\n\n    A second paragraph. ![Preview](https://example.com/preview.png)',
   '[^b]: Plain explanation without a link.',
@@ -551,13 +605,19 @@ const resourceDefinitions = [
 ];
 const resourceReport = `First[^a] [^b][^a].\n\nSecond[^c].${'\n\n'}${resourceDefinitions.join('\n')}`;
 
+// 【補足】トリガー内アイコン要素の CSS mask-image（アイコン画像）を取得する。
 function iconMask(selector: string) {
   return container
     .querySelector(selector)
     ?.querySelector<HTMLElement>('[aria-hidden="true"]')?.style.maskImage;
 }
 
+// 【補足】ホストが getInlineFootnoteIcon（WebShellFootnoteIconResolver）で脚注グループごとの
+// アイコンを選ぶカスタマイズ API のテスト群。
 describe('Host inline footnote icon selection', () => {
+  // 【補足】transformMarkdown 適用後の本文に基づき、グループ単位（a,b と c）で脚注データが渡されること、
+  // 各データに元の定義 Markdown・番号・タイトル・要約・URL・画像が含まれ、React ノード（linkNode）は含まれないこと、
+  // 返したアイコンがトリガーに使われ、ページ送りしてもグループのアイコンは変わらないことを確認する。
   it('receives complete independent groups and transformed definitions without rendering nodes', () => {
     const inline = vi.fn<WebShellFootnoteIconResolver>((notes) =>
       notes.length === 2 ? '/icons/pair.svg' : '/icons/single.svg',
@@ -624,6 +684,8 @@ describe('Host inline footnote icon selection', () => {
     ).toBe(true);
   });
 
+  // 【補足】リゾルバーが空・空白・危険な URL・プロトコル相対 URL を返したら、
+  // 既定のアイコンにフォールバックすることを確認する。
   it.each([
     undefined,
     null,
@@ -647,6 +709,7 @@ describe('Host inline footnote icon selection', () => {
     expect(card().textContent).toContain('Order');
   });
 
+  // 【補足】リゾルバーが例外を投げても、メッセージ全体の描画は壊れずカードが使えることを確認する。
   it('isolates icon exceptions from the report', () => {
     render(
       <WebShellCustomizationProvider
@@ -665,6 +728,7 @@ describe('Host inline footnote icon selection', () => {
     expect(card().textContent).toContain('Order');
   });
 
+  // 【補足】中国語 ID・CRLF 改行の定義を元のまま渡し、同じ ID を持つ別メッセージの定義と混同しないことを確認する。
   it('preserves Chinese IDs, CRLF definitions and message isolation', () => {
     const inline = vi.fn<WebShellFootnoteIconResolver>();
     const original = '[^说明]: First line.\r\n\r\n    Second line.';
@@ -691,6 +755,8 @@ describe('Host inline footnote icon selection', () => {
     );
   });
 
+  // 【補足】%61 のような ID は "a" とデコードして同一視せず別物として扱い、
+  // 大文字小文字だけ違う参照（ORDER/order）は 1 つにまとめることを確認する（Markdown の脚注ラベルは大文字小文字を区別しない）。
   it('keeps percent IDs distinct and case-insensitive references deduplicated', () => {
     const inline = vi.fn<WebShellFootnoteIconResolver>();
     render(
@@ -711,6 +777,7 @@ describe('Host inline footnote icon selection', () => {
     ]);
   });
 
+  // 【補足】アシスタントの応答が更新（追記）されても、開いているカードと表示中のページが維持されることを確認する。
   it('keeps the current page open across assistant updates', () => {
     const markdown = { getInlineFootnoteIcon: () => '/icons/pair.svg' };
     const tree = (content: string) => (
@@ -727,6 +794,8 @@ describe('Host inline footnote icon selection', () => {
     expect(card().textContent).toContain('2 / 2');
   });
 
+  // 【補足】「Markdown ソースをコピー」は加工前の Markdown をそのままコピーすること、
+  // 静的エクスポートでは標準の脚注リストとして出力し、アイコンのリゾルバーは呼ばないことを確認する。
   it('copies original Markdown and keeps static export as standard footnotes', async () => {
     const writeText = vi
       .spyOn(navigator.clipboard, 'writeText')

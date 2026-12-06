@@ -10,6 +10,21 @@ import {
   openQwenAsrRealtimeStream,
 } from './qwen-asr-realtime-session.js';
 
+// 【補足】このファイルの役割: qwen-asr-realtime-session.ts のテスト。openQwenAsrRealtimeStream() は
+// qwen3-asr-flash-realtime モデルへ WebSocket で接続し、OpenAI Realtime API に似たイベント形式で
+// 音声をストリーミング認識する。プロトコルの流れ（サーバー ⇄ クライアント）:
+// 1. サーバー 'session.created' → クライアント 'session.update'（PCM 16kHz、言語、キーターム corpus_text を設定）
+// 2. サーバー 'session.updated' → セッション確立（Promise が解決）
+// 3. pushAudio() → 'input_audio_buffer.append'（PCM を base64 文字列にして送る）
+// 4. 途中結果 '...transcription.text' → onInterim コールバック
+// 5. finish() → 'input_audio_buffer.commit' と 'session.finish' を送り、
+//    '...transcription.completed'（最終テキスト）と 'session.finished' を待つ
+// 実際の WebSocket の代わりに FakeSocket を注入し、サーバーからのメッセージを emit で再現する。
+// voice-stream-session.test.ts（DashScope タスク型）と同様の観点（中断・バックプレッシャー・タイムアウト・異常切断・
+// エラーメッセージの無害化）をこちらのプロトコルでも検証している。
+
+// 【補足】ws ライブラリの WebSocket を模した偽オブジェクト。sent に送信内容を記録し、emit でイベントを発火する。
+// readyState 3 = CLOSED。bufferedAmount = 未送信バイト数（バックプレッシャー検証用）。
 class FakeSocket {
   readonly OPEN = 1;
   readyState = this.OPEN;
@@ -41,6 +56,7 @@ class FakeSocket {
   }
 }
 
+// 【補足】index 番目に送信された JSON メッセージをオブジェクトに戻すヘルパー。
 function parseSent(socket: FakeSocket, index: number): Record<string, unknown> {
   return JSON.parse(String(socket.sent[index]));
 }
@@ -50,6 +66,8 @@ describe('qwen-asr-realtime-session', () => {
     vi.useRealTimers();
   });
 
+  // 【補足】OpenAI 互換の baseUrl から WebSocket の URL（/api-ws/v1/realtime?model=...）を導出する。
+  // https → wss、http → ws、プロキシ用のパス接頭辞（/dashscope）は保持する。
   it('derives the Qwen realtime endpoint from the provider host', () => {
     expect(
       deriveQwenRealtimeUrl(
@@ -69,6 +87,7 @@ describe('qwen-asr-realtime-session', () => {
     );
   });
 
+  // 【補足】中断シグナル（AbortSignal）で、接続確立中・確立後のどちらでもソケットを閉じ、Promise を reject することを確認する。
   it('aborts an upstream connection while it is opening', async () => {
     const socket = new FakeSocket();
     const controller = new AbortController();
@@ -121,6 +140,13 @@ describe('qwen-asr-realtime-session', () => {
     );
   });
 
+  // 【補足】正常系の一連の流れを検証する中心的なテスト（上記の手順 1〜5）。
+  // - 接続時に API キーを Authorization: Bearer ヘッダーで渡す
+  // - session.update で言語 'zh' とキーターム（corpus_text）を送る。turn_detection: null はサーバー側の
+  //   自動発話区切り（VAD）を無効にし、クライアントが commit したタイミングで確定させる設定
+  // - [1,2,3] の PCM は base64 で 'AQID' になる
+  // - 途中結果は text + stash（未確定部分）を連結して onInterim に渡す
+  // - 完了時に abort リスナーを外す（リーク防止）
   it('streams PCM chunks as base64 events and resolves the completed transcript', async () => {
     const socket = new FakeSocket();
     const createWebSocket = vi.fn(() => socket);
@@ -218,6 +244,8 @@ describe('qwen-asr-realtime-session', () => {
     );
   });
 
+  // 【補足】バックプレッシャー対策: 送信待ちバッファが 1MiB を超えている間は音声チャンクを捨て、
+  // バッファが空いたら送信を再開する（ネットワークが詰まったときのメモリ増大を防ぐ）。
   it('drops realtime audio chunks when the socket buffer is backed up', async () => {
     const socket = new FakeSocket();
     const sessionPromise = openQwenAsrRealtimeStream(
@@ -270,6 +298,7 @@ describe('qwen-asr-realtime-session', () => {
     });
   });
 
+  // 【補足】準備完了（session.updated）前に session.finished が来るのは異常なので、接続を失敗扱いにしてソケットを閉じる。
   it('rejects when the server finishes before the session is ready', async () => {
     const socket = new FakeSocket();
     const sessionPromise = openQwenAsrRealtimeStream(
@@ -293,6 +322,8 @@ describe('qwen-asr-realtime-session', () => {
     expect(socket.readyState).toBe(3);
   });
 
+  // 【補足】session.finished が来なければ 60 秒でタイムアウトする。`void ...catch()` は時間を進めている間の
+  // 「未処理の Promise 拒否」警告を防ぐための空ハンドラ。
   it('rejects finish when the server never sends session.finished', async () => {
     vi.useFakeTimers();
     const socket = new FakeSocket();
@@ -321,6 +352,7 @@ describe('qwen-asr-realtime-session', () => {
     expect(socket.readyState).toBe(3);
   });
 
+  // 【補足】finish() より先にサーバーがセッションを終えていても、受け取った最終テキストを返せることを確認する。
   it('resolves finish when the server already finished the session', async () => {
     const socket = new FakeSocket();
     const sessionPromise = openQwenAsrRealtimeStream(
@@ -355,6 +387,8 @@ describe('qwen-asr-realtime-session', () => {
     await expect(session.finish()).resolves.toBe('server finished first');
   });
 
+  // 【補足】録音中に届いた認識失敗イベントは保持され、後の finish() でそのエラーとして reject される。
+  // さらに onError が登録されていれば即座に通知し、ソケットを閉じる（次のテスト）。
   it('preserves transcription failures that arrive before finish', async () => {
     const socket = new FakeSocket();
     const sessionPromise = openQwenAsrRealtimeStream(
@@ -420,6 +454,8 @@ describe('qwen-asr-realtime-session', () => {
     );
   });
 
+  // 【補足】予期しない切断は onError で即通知し（「文字起こしが不完全かもしれない」）、finish() も失敗させる。
+  // 確定済みテキストがあっても session.finished 前の切断なら正常結果としては返さない（次のテスト）。
   it('notifies and rejects finish when the realtime socket closed before finish', async () => {
     const socket = new FakeSocket();
     const onError = vi.fn();
@@ -484,6 +520,8 @@ describe('qwen-asr-realtime-session', () => {
     );
   });
 
+  // 【補足】サーバーのエラーメッセージは信頼できない入力なので、ANSI エスケープ（\x1b）を可視の '\u001b' に
+  // 置き換えて端末操作を防ぎ、長さも約 200 文字に切り詰める。
   it('sanitizes and caps realtime server error messages', async () => {
     const socket = new FakeSocket();
     const sessionPromise = openQwenAsrRealtimeStream(

@@ -7,6 +7,13 @@
 import { vi, describe, expect, it, beforeEach, afterEach } from 'vitest';
 import { readStdin } from './readStdin.js';
 
+// 【補足】このファイルの役割: readStdin.ts の readStdin() の単体テスト。
+// readStdin() はパイプで渡された標準入力（例: `cat file | qwen -p "要約して"`）を文字列として読み切る関数で、
+// packages/cli/src/llm.tsx の起動処理から呼ばれる。入力が来ない端末向けのタイムアウトと、
+// 巨大入力を防ぐ 8 MiB のサイズ上限を持つ。
+// 実際の stdin は使わず、process.stdin を on/read などを持つモックオブジェクトに差し替え、
+// 登録されたイベントハンドラーをテストから直接呼んでデータ到着を再現する。
+
 // Mock process.stdin
 //
 // 日本語
@@ -57,6 +64,7 @@ describe('readStdin', () => {
     });
   });
 
+  // 【補足】readable イベントで read() が null を返すまで読み続け、チャンクを連結すること。
   it('should read and accumulate data from stdin', async () => {
     mockStdin.read
       .mockReturnValueOnce('I love ')
@@ -80,6 +88,7 @@ describe('readStdin', () => {
     await expect(promise).resolves.toBe('I love Gemini!');
   });
 
+  // 【補足】何も入力が無く end になった場合は空文字列で解決すること。
   it('should handle empty stdin input', async () => {
     mockStdin.read.mockReturnValue(null);
 
@@ -114,6 +123,8 @@ describe('readStdin', () => {
     vi.useRealTimers();
   });
 
+  // 【補足】データが届いたらタイムアウトを解除する（以後は end まで待つ）こと。
+  // 複数チャンクが届いても clearTimeout は 1 回だけ。
   it('should clear timeout once when data is received and resolve with data', async () => {
     const clearTimeoutSpy = vi.spyOn(global, 'clearTimeout');
     mockStdin.read
@@ -140,6 +151,9 @@ describe('readStdin', () => {
     await expect(promise).resolves.toBe('chunk1chunk2');
   });
 
+  // 【補足】上限は文字数ではなく UTF-8 のバイト数で判定すること。絵文字 '😀' は 4 バイトなので、
+  // 上限ちょうどまでで切り捨て、stdin を destroy し、stderr に警告を出すことを確認する。
+  // 文字の途中で切れて文字化けしないことも、期待値が絵文字の繰り返しであることで確認している。
   it('should enforce the stdin limit by UTF-8 byte size', async () => {
     const originalWrite = process.stderr.write.bind(process.stderr);
     const stderrSpy = vi.fn(() => true);

@@ -10,6 +10,13 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 
+// 【補足】このファイルの役割: runtimeAssetPath.ts の findCliRepoRoot() のテスト。
+// findCliRepoRoot() は指定ディレクトリから親へさかのぼり、package.json の name が
+// 現在のブランドの npm パッケージ名（環境変数 BRAND_NPM_PACKAGE で切り替わる）と一致し、
+// workspaces を持つディレクトリ＝ CLI のソースリポジトリのルートを探す。
+// 開発実行時に実行時アセット（runtime asset）の場所を決めるため、runtimeAssetPath.ts 内から呼ばれる。
+
+// 【補足】テストごとに作る一時ディレクトリ。afterEach で削除する。
 let root: string | undefined;
 
 afterEach(() => {
@@ -19,6 +26,9 @@ afterEach(() => {
   vi.resetModules();
 });
 
+// 【補足】ブランド名は config/brand.ts でモジュール読み込み時に環境変数から決まるため、
+// vi.resetModules() でキャッシュを消し、stubEnv の後に動的 import（await import）して読み直す。
+// パスに空白や中国語を含んでも見つかること、無関係な name の package.json では null になることを確認する。
 it.each([
   '@qoder-ai/qodercli',
   '@qodercn-ai/qoderclicn',

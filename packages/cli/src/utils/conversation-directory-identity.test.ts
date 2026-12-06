@@ -27,6 +27,15 @@ import {
   revalidateConversationRootIdentity,
 } from './conversation-directory-identity.js';
 
+// 【補足】このファイルの役割: conversation-directory-identity.ts の単体テスト。
+// 本体は `qwen serve` の会話（Conversations）機能で、会話ごとの作業ディレクトリ
+// （ルート配下の `conversation-<sha256>` という子ディレクトリ）を作成・検証する
+// （主な利用元: serve/conversations/conversation-workspace.ts）。
+// ディレクトリの「同一性（identity）」をデバイス番号 + inode 番号で記録し、後で検証するときに
+// 「同じパスだが別物に置き換えられた」「シンボリックリンクにすり替えられた」「権限が緩められた」などを検出する。
+// 検証と利用の間にファイルを差し替える TOCTOU（time-of-check to time-of-use）攻撃を防ぐのが目的。
+// テストでは実ファイルシステム上に一時ルートを作り、fs 関数をスパイして処理の途中に差し替えを割り込ませる。
+
 // fs-interception seam: lets a test commit a rename exactly between two fs
 // calls inside the module under test.
 //
@@ -35,11 +44,17 @@ import {
 // ちょうど間で名前変更を確定できるようにする。
 vi.mock('node:fs/promises', { spy: true });
 
+// 【補足】`{ spy: true }` は実装を保ったまま全関数をスパイにする指定。普段は本物の fs として動き、
+// 特定のテストだけ mockImplementation で振る舞いを変えられる。差し替えた実装の中から本物を呼ぶために、
+// vi.importActual で元のモジュールを別途取得しておく（トップレベル await は ESM なので使える）。
 const realFsPromises =
   await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
 
+// 【補足】テストで作った一時ディレクトリの一覧。afterEach でまとめて削除する。
 const cleanup: string[] = [];
 
+// 【補足】本体の normalizedInode() と同じ規則の期待値計算用: 0 や安全な整数範囲外の inode は
+// 同一性の証明に使えないため 0 として扱う。
 const normalizedInode = (inode: number): number =>
   Number.isSafeInteger(inode) && inode > 0 ? inode : 0;
 
@@ -49,6 +64,8 @@ afterEach(async () => {
   );
 });
 
+// 【補足】一時ディレクトリの下に Conversations ルートを作り、その同一性（ConversationRootIdentity）を返すヘルパー。
+// tmpdir を realpathSync.native で正規化するのは、macOS の /tmp のようなリンク経由のパスで正規パス比較がずれないため。
 async function tempRoot() {
   const base = await mkdtemp(
     join(realpathSync.native(tmpdir()), 'qwen-conversation-identity-'),
@@ -62,6 +79,9 @@ async function tempRoot() {
 }
 
 describe('conversation directory identity', () => {
+  // 【補足】セッション ID から子ディレクトリ名を SHA-256 で決定的に導出する。
+  // 大文字小文字の違いは別名になり、空の ID は例外になることを確認する。
+  // ID をそのままパスに使わないのは、`../` などを含む ID でルートの外に出られないようにするため【推測】。
   it('derives a deterministic case-sensitive child name', () => {
     expect(getConversationDirectoryName('session-a')).toMatch(
       /^conversation-[a-f0-9]{64}$/,
@@ -77,6 +97,8 @@ describe('conversation directory identity', () => {
     );
   });
 
+  // 【補足】エラークラスの cause プロパティは、指定したときだけ存在し、どちらの場合も列挙されない
+  // （Object.keys に出ない）ことを確認する。JSON 化やログ出力で `cause: undefined` が混ざらないようにするため。
   it('exposes an error cause only when one was provided', () => {
     const bare = new ConversationDirectoryIdentityError('child', 'not_empty');
     expect('cause' in bare).toBe(false);

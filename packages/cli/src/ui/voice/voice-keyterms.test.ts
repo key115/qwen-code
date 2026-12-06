@@ -11,7 +11,19 @@ import * as path from 'node:path';
 import type { LoadedSettings } from '../../config/settings.js';
 import { buildVoiceKeyterms } from './voice-keyterms.js';
 
-/** Minimal LoadedSettings stand-in: buildVoiceKeyterms reads only these. */
+// 【補足】このファイルの役割: buildVoiceKeyterms()（実装は services/voice-keyterms.ts）のテスト。
+// この関数は音声認識（ASR）の精度を上げる「キーターム（専門用語のヒント）」一覧を作り、
+// services/voice-transcriber.ts から ASR プロバイダーへ送られる。内容は
+// 組み込みのグローバル語（TypeScript, worktree など）＋ ユーザーが用意したキーターム・ファイル。
+// ファイルは外部（ASR サービス）へ送信されるため、秘密情報の流出を防ぐセキュリティ制約が多い:
+// 信頼済みワークスペースのみ、シンボリックリンク/ハードリンク拒否、ワークスペース外への脱出拒否、
+// ワークスペース設定（リポジトリに含まれ得る）由来のパス指定は無視、サイズ・件数の上限。
+// 実際の一時ディレクトリにファイルを作って検証する（fs はモックしない）。
+
+/** Minimal LoadedSettings stand-in: buildVoiceKeyterms reads only these. （最小限の LoadedSettings の代用品。buildVoiceKeyterms が読むのはこれらだけ。） */
+// 【補足】keytermsFile = ユーザー設定、systemKeytermsFile = システム設定、workspaceKeytermsFile = ワークスペース設定
+// それぞれの voice.keytermsFile を表す。`as unknown as LoadedSettings` は、必要な一部だけを持つオブジェクトを
+// 型チェックを迂回して LoadedSettings として扱うための二段階の型アサーション。
 function makeSettings(
   workspaceDir: string,
   opts: {
@@ -55,12 +67,14 @@ describe('buildVoiceKeyterms', () => {
     expect(terms).toContain('worktree');
   });
 
+  // 【補足】プライバシー確認: プロジェクト名やブランチ名などのメタデータを自動で集めて送らないこと。
   it('does not include project- or branch-derived terms (no metadata sent)', () => {
     const terms = buildVoiceKeyterms();
     expect(terms).not.toContain('qwen-code');
     expect(terms).not.toContain('mvp');
   });
 
+  // 【補足】ユーザー定義のキーターム・ファイルに関するテスト群。各テストで一時ワークスペースと .qwen ディレクトリを作り、後で削除する。
   describe('custom keyterms file', () => {
     let workspaceDir: string;
     let qwenDir: string;
@@ -84,9 +98,10 @@ describe('buildVoiceKeyterms', () => {
       const terms = buildVoiceKeyterms(makeSettings(workspaceDir));
       expect(terms).toContain('Kubernetes');
       expect(terms).toContain('GraphQL');
-      expect(terms).toContain('TypeScript'); // globals still present
+      expect(terms).toContain('TypeScript'); // globals still present （グローバル語も残っている）
     });
 
+    // 【補足】行頭（空白の後を含む）の # だけをコメントとみなし、行の途中の #（"Issue #42"、"C#"）は語の一部として残す。
     it('ignores blank lines and whole-line "#" comments', () => {
       fs.writeFileSync(
         path.join(qwenDir, 'voice-keyterms.txt'),
@@ -109,6 +124,7 @@ describe('buildVoiceKeyterms', () => {
 
     it('honors an explicit absolute keytermsFile over auto-discovery', () => {
       // Auto-discovery file would yield "Auto"; the explicit one wins.
+      // 自動検出のファイルなら "Auto" になるが、明示指定したファイルが優先される。
       fs.writeFileSync(path.join(qwenDir, 'voice-keyterms.txt'), 'Auto\n');
       const explicit = path.join(workspaceDir, 'glossary.txt');
       fs.writeFileSync(explicit, 'Explicit\n');
@@ -119,6 +135,7 @@ describe('buildVoiceKeyterms', () => {
       expect(terms).not.toContain('Auto');
     });
 
+    // 【補足】ユーザー自身の設定（~/.qwen/settings.json）で指定したパスは信頼できるので、ワークスペース外でも読む。
     it('honors a user-scoped absolute keytermsFile outside the workspace', () => {
       const outsideDir = fs.mkdtempSync(
         path.join(os.tmpdir(), 'voice-keyterms-outside-'),
@@ -153,6 +170,7 @@ describe('buildVoiceKeyterms', () => {
       expect(terms).toContain('RelativeTerm');
     });
 
+    // 【補足】`~/` をホームディレクトリに展開する。HOME（Unix）と USERPROFILE（Windows）を一時ディレクトリに差し替えて確認。
     it('expands a tilde-prefixed keytermsFile', () => {
       vi.stubEnv('HOME', workspaceDir);
       vi.stubEnv('USERPROFILE', workspaceDir);
@@ -172,6 +190,8 @@ describe('buildVoiceKeyterms', () => {
       expect(terms).toContain('SystemTerm');
     });
 
+    // 【補足】優先順位: システム設定 → ユーザー設定。システム設定のファイルが使えない（ワークスペース外で拒否 /
+    // 語が 0 件）場合はユーザー設定のファイルにフォールバックする。
     it('prefers system-scoped keytermsFile over user-scoped keytermsFile', () => {
       const systemFile = path.join(workspaceDir, 'system-terms.txt');
       const userFile = path.join(workspaceDir, 'user-terms.txt');
@@ -198,7 +218,7 @@ describe('buildVoiceKeyterms', () => {
           makeSettings(workspaceDir, { systemKeytermsFile: secret }),
         );
         expect(terms).not.toContain('SystemScopeSecret');
-        expect(terms).toContain('TypeScript'); // globals only
+        expect(terms).toContain('TypeScript'); // globals only （組み込みのグローバル語のみ）
       } finally {
         fs.rmSync(outsideDir, { recursive: true, force: true });
       }
@@ -240,6 +260,7 @@ describe('buildVoiceKeyterms', () => {
       expect(terms).toContain('UserFallbackTerm');
     });
 
+    // 【補足】大文字小文字を区別せず重複除去し、グローバル語側の表記（TypeScript）を残す。
     it('dedupes case-insensitively and keeps the global casing', () => {
       fs.writeFileSync(
         path.join(qwenDir, 'voice-keyterms.txt'),
@@ -261,6 +282,8 @@ describe('buildVoiceKeyterms', () => {
       expect(terms).toContain('worktree');
     });
 
+    // 【補足】上限の検証: 最大 200 語、かつ空白区切りで連結した長さが 2000 以内。
+    // ASR のリクエストに載せるヒントが大きくなりすぎないようにするため。
     it('caps by term count for a file of many short terms', () => {
       const many = Array.from({ length: 1000 }, (_, i) => `term${i}`).join(
         '\n',
@@ -274,6 +297,8 @@ describe('buildVoiceKeyterms', () => {
     it('caps by total byte length for a file of few long terms', () => {
       // 40 × 80-char terms blow the 2000-char budget long before the 200-term
       // count cap, so the byte budget must bind.
+      // 80 文字の語が 40 個あれば、200 語の件数上限より先に 2000 文字の予算を超える。
+      // よってここではバイト数の上限が効くはず。
       const long = Array.from(
         { length: 40 },
         (_, i) => `t${i}_${'x'.repeat(76)}`,
@@ -282,10 +307,11 @@ describe('buildVoiceKeyterms', () => {
       const terms = buildVoiceKeyterms(makeSettings(workspaceDir));
       const userTerms = terms.filter((term) => term.startsWith('t'));
       expect(terms.join(' ').length).toBeLessThanOrEqual(2000);
-      expect(userTerms.length).toBeLessThan(40); // not all long terms fit
-      expect(userTerms.length).toBeGreaterThan(0); // some user terms past globals
+      expect(userTerms.length).toBeLessThan(40); // not all long terms fit （長い語は全部は入らない）
+      expect(userTerms.length).toBeGreaterThan(0); // some user terms past globals （グローバル語の後にユーザー語もいくつか入る）
     });
 
+    // 【補足】中国語などの非 ASCII 文字は UTF-8 で 1 文字 3 バイトになるため、文字数ではなくバイト数で上限を判定することを確認する。
     it('caps non-ASCII keyterms by UTF-8 byte length', () => {
       const cjkTerms = Array.from(
         { length: 80 },
@@ -299,6 +325,7 @@ describe('buildVoiceKeyterms', () => {
       expect(terms.some((term) => term.startsWith('术语'))).toBe(true);
     });
 
+    // 【補足】予算を超える語が来ても打ち切らず、その語だけ飛ばして後続の短い語は入れる。
     it('skips over a term that exceeds the remaining byte budget', () => {
       fs.writeFileSync(
         path.join(qwenDir, 'voice-keyterms.txt'),
@@ -309,6 +336,8 @@ describe('buildVoiceKeyterms', () => {
       expect(terms.join(' ').length).toBeLessThanOrEqual(2000);
     });
 
+    // 【補足】ここから下はセキュリティ関連。信頼されていないワークスペース（clone したばかりの第三者のリポジトリ等）では
+    // ファイルを読まない。悪意あるリポジトリが仕込んだファイルの内容を外部の ASR サービスへ送らせないため。
     it('does not read a keyterms file in an untrusted workspace', () => {
       fs.writeFileSync(
         path.join(qwenDir, 'voice-keyterms.txt'),
@@ -318,16 +347,19 @@ describe('buildVoiceKeyterms', () => {
         makeSettings(workspaceDir, { isTrusted: false }),
       );
       expect(terms).not.toContain('ShouldNotLoad');
-      expect(terms).toContain('TypeScript'); // globals still returned
+      expect(terms).toContain('TypeScript'); // globals still returned （グローバル語は返される）
     });
 
+    // 【補足】.qwen/voice-keyterms.txt を秘密ファイル（例: ~/.ssh/id_rsa）へのシンボリックリンクにして
+    // 内容を外部へ送らせる（exfiltration）攻撃を防ぐ。ハードリンク（リンク数 nlink > 1）や、
+    // .qwen ディレクトリ自体のシンボリックリンクも拒否する。
     it('does not follow a symlinked keyterms file (no secret exfiltration)', () => {
       const secret = path.join(workspaceDir, 'secret.txt');
       fs.writeFileSync(secret, 'SECRETKEYMATERIAL\n');
       fs.symlinkSync(secret, path.join(qwenDir, 'voice-keyterms.txt'));
       const terms = buildVoiceKeyterms(makeSettings(workspaceDir));
       expect(terms).not.toContain('SECRETKEYMATERIAL');
-      expect(terms).toContain('TypeScript'); // globals only
+      expect(terms).toContain('TypeScript'); // globals only （組み込みのグローバル語のみ）
     });
 
     it('does not read a hard-linked keyterms file', () => {
@@ -336,7 +368,7 @@ describe('buildVoiceKeyterms', () => {
       fs.linkSync(secret, path.join(qwenDir, 'voice-keyterms.txt'));
       const terms = buildVoiceKeyterms(makeSettings(workspaceDir));
       expect(terms).not.toContain('HardLinkSecret');
-      expect(terms).toContain('TypeScript'); // globals only
+      expect(terms).toContain('TypeScript'); // globals only （組み込みのグローバル語のみ）
     });
 
     it('does not follow a symlinked explicit keytermsFile', () => {
@@ -348,7 +380,7 @@ describe('buildVoiceKeyterms', () => {
         makeSettings(workspaceDir, { keytermsFile: link }),
       );
       expect(terms).not.toContain('SECRETKEYMATERIAL');
-      expect(terms).toContain('TypeScript'); // globals only
+      expect(terms).toContain('TypeScript'); // globals only （組み込みのグローバル語のみ）
     });
 
     it('does not load the default file through a symlinked .qwen directory', () => {
@@ -364,12 +396,13 @@ describe('buildVoiceKeyterms', () => {
       try {
         const terms = buildVoiceKeyterms(makeSettings(workspaceDir));
         expect(terms).not.toContain('SECRETKEYMATERIAL');
-        expect(terms).toContain('TypeScript'); // globals only
+        expect(terms).toContain('TypeScript'); // globals only （組み込みのグローバル語のみ）
       } finally {
         fs.rmSync(outsideDir, { recursive: true, force: true });
       }
     });
 
+    // 【補足】`../../secret.txt` のような相対パスでワークスペースの外へ抜け出す（パストラバーサル）ことを防ぐ。
     it('does not let relative keytermsFile escape the workspace root', () => {
       const outsideDir = fs.mkdtempSync(
         path.join(os.tmpdir(), 'voice-keyterms-outside-'),
@@ -384,12 +417,14 @@ describe('buildVoiceKeyterms', () => {
           makeSettings(workspaceDir, { keytermsFile: relativeEscape }),
         );
         expect(terms).not.toContain('EscapedTerm');
-        expect(terms).toContain('TypeScript'); // globals only
+        expect(terms).toContain('TypeScript'); // globals only （組み込みのグローバル語のみ）
       } finally {
         fs.rmSync(outsideDir, { recursive: true, force: true });
       }
     });
 
+    // 【補足】ワークスペース設定（.qwen/settings.json）はリポジトリに含まれて第三者が書けるため、
+    // そこでの keytermsFile 指定は無視する。
     it('ignores workspace-scoped keytermsFile settings', () => {
       const secret = path.join(workspaceDir, 'secret.txt');
       fs.writeFileSync(secret, 'SECRETKEYMATERIAL\n');
@@ -397,15 +432,16 @@ describe('buildVoiceKeyterms', () => {
         makeSettings(workspaceDir, { workspaceKeytermsFile: secret }),
       );
       expect(terms).not.toContain('SECRETKEYMATERIAL');
-      expect(terms).toContain('TypeScript'); // globals only
+      expect(terms).toContain('TypeScript'); // globals only （組み込みのグローバル語のみ）
     });
 
+    // 【補足】64KB を超えるファイルは丸ごと無視する（巨大ファイルの読み込みによる遅延やメモリ消費を防ぐ）。
     it('ignores a keyterms file larger than the size cap', () => {
-      const huge = `HugeTermMarker\n${'x\n'.repeat(40 * 1024)}`; // > 64 KB
+      const huge = `HugeTermMarker\n${'x\n'.repeat(40 * 1024)}`; // > 64 KB （64KB 超）
       fs.writeFileSync(path.join(qwenDir, 'voice-keyterms.txt'), huge);
       const terms = buildVoiceKeyterms(makeSettings(workspaceDir));
       expect(terms).not.toContain('HugeTermMarker');
-      expect(terms).toContain('TypeScript'); // globals only
+      expect(terms).toContain('TypeScript'); // globals only （組み込みのグローバル語のみ）
     });
   });
 });

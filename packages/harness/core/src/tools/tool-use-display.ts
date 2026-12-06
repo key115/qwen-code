@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ツール名と入力引数（LLM が tool_use で渡した JSON）から、
+// UI に表示する「表示名（displayName）」「1 行説明（description）」「タイトル（displayTitle）」を作る。
+// 例: Read ツール + { file_path: '/a/b.ts', offset: 10, limit: 5 } → 説明 "b.ts のパス · lines 10-14"。
+// 主な呼び出し元: harness/cli/src/ui/utils/toolDisplayProjection.ts（TUI 表示）、
+// harness/cli/src/acp/toolProjection.ts（ACP 経由の IDE 連携）、core/src/agents/run-agent.ts、progressTracker.ts。
+// 表示専用なので、引数が想定外の形でも例外を投げず、describeInput()（JSON 文字列化）にフォールバックする。
+
 import * as path from 'node:path';
 import type { McpInfo } from '../mcp/tools/mcp-tool.js';
 import { displayPathForWorkspace, shortenPath } from '../utils/paths.js';
@@ -74,7 +81,7 @@ import {
   TASK_UPDATE_TOOL_NAME,
 } from './tool-names.js';
 
-/** 显示只读取文本；图片源保持不透明，不绑定模型或会话的图片协议。 */
+/** 显示只读取文本；图片源保持不透明，不绑定模型或会话的图片协议。 （表示側はテキストだけを読む。画像の source は中身を解釈しない不透明な値のままにし、モデルやセッションの画像形式に依存しない） */
 export type ToolResultDisplayContent =
   | string
   | ReadonlyArray<| { readonly type: 'text'; readonly text: string }
@@ -91,6 +98,8 @@ export interface ToolUseDisplayMetadataOptions {
   targetDir?: string;
 }
 
+// 【補足】以下の get*Arg は、型が unknown の入力から安全に値を取り出す小さなヘルパー。
+// 型が違えば undefined を返す（Java の Optional.empty() に近い使い方）。getStringArg は空白だけの文字列も undefined 扱い。
 function getStringArg(
   input: Record<string, unknown>,
   key: string,
@@ -115,6 +124,8 @@ function getBooleanArg(
   return typeof value === 'boolean' ? value : undefined;
 }
 
+// 【補足】MCP ツールの完全修飾名 `mcp__<サーバー名>__<ツール名>` を分解する。
+// 例: 'mcp__github__create_issue' → { serverName: 'github', toolName: 'create_issue' }。形式が違えば undefined。
 function parseMcpToolName(
   toolName: string,
 ): { serverName: string; toolName: string } | undefined {
@@ -146,6 +157,7 @@ function describeInput(input: Record<string, unknown>): string {
   return Object.keys(input).length > 0 ? JSON.stringify(input) : '';
 }
 
+// 【補足】targetDir（ワークスペース）が分かればそこからの相対的な表示に直し、さらに shortenPath() で長いパスを省略する。
 function formatPathForDisplay(
   filePath: string,
   options?: ToolUseDisplayMetadataOptions,
@@ -176,6 +188,11 @@ export function getTodoWriteDescription(input: { todos?: unknown }): string {
   return `Set ${todos.length} todo(s)`;
 }
 
+// 【補足】このファイルの中心となる関数。処理の流れ:
+// 1. options.mcpInfo があれば MCP ツールとして「元のツール名 (サーバー名 MCP Server)」を表示名にする。
+//    mcp_call（遅延ロードされた MCP ツールを呼ぶ汎用ツール）の場合は input.arguments の中身を説明に使う。
+// 2. それ以外はツール名で switch し、ツールごとに分かりやすい説明文を組み立てる。
+// 3. どれにも該当しなければ default で `mcp__` 形式の名前を解析し、それも違えば生の入力を JSON で表示する。
 export function getToolUseDisplayMetadata(
   toolName: string,
   input: Record<string, unknown>,
@@ -212,6 +229,10 @@ export function getToolUseDisplayMetadata(
       // `is_background`. Read it only as a display fallback so resumed sessions
       // preserve their original background marker without extending the current
       // executable tool schema.
+      // 日本語
+      // Bash のパラメータ名が変更される前に書かれた transcript（会話記録）には `is_background` が残っている。
+      // これは表示用のフォールバックとしてだけ読む。そうすれば再開（resume）したセッションでも元の
+      // バックグラウンド表示が保たれ、かつ現在の実行可能なツールスキーマを広げずに済む。
       const isBackground =
         getBooleanArg(input, SHELL_PARAM_RUN_IN_BACKGROUND) ??
         getBooleanArg(input, 'is_background');
@@ -466,6 +487,7 @@ export function getToolUseDisplayMetadata(
         };
       }
       // Use basename to match getDescription() format
+      // getDescription() の形式に合わせるため、ファイル名（basename）だけを使う
       const fileName = path.basename(notebookPath);
       return {
         displayName: NOTEBOOK_EDIT_DISPLAY_NAME,
@@ -551,6 +573,10 @@ export function getToolUseDisplayMetadata(
 
 /**
  * Safely narrow an unknown tool input to a record, falling back to `{}`.
+ *
+ * 日本語
+ * 型が不明（unknown）なツール入力を、安全にオブジェクト（Record）へ絞り込む。該当しなければ `{}` を返す。
+ * 【補足】JavaScript では null や配列も typeof が 'object' になるため、両方を明示的に除外している。
  */
 export function normalizeToolInput(input: unknown): Record<string, unknown> {
   return typeof input === 'object' && input !== null && !Array.isArray(input)

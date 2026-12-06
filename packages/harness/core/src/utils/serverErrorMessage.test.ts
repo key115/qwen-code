@@ -10,7 +10,19 @@ import { getServerErrorMessage } from './serverErrorMessage.js';
 import { normalizeSdkErrorResult } from './errorPresentation.js';
 import { buildApiErrorDetails } from '../protocol/provider/qoder-api-error.js';
 
+// 【補足】このファイルの役割: serverErrorMessage.ts の getServerErrorMessage() と、
+// それを使う errorPresentation.ts の normalizeSdkErrorResult() のテスト。
+// CLI が表示するエラー文（ローカライズ済み）とは別に、サーバーが返した元の説明文を
+// SDK の結果オブジェクトの error_message フィールドとして呼び出し元へ伝える仕組み。
+//   - 取り出し元: エラー（またはその cause）の qoderApiError.message / providerError.message
+//   - 応答 body は使わない（内部診断情報が含まれうるため）
+//   - 資格情報（トークン・パスワード・Cookie 等）は伏字化
+//   - 中断（AbortError）や取り出せない場合は error_message 自体を付けない
+// describe 名の訳: サーバーの元のエラー説明。
 describe('服务端原始错误说明', () => {
+  // 【補足】テスト名の訳: %s の説明を保持し、表示用のラップで原文を変えない。
+  // 前後の空白・改行も含めて原文のまま error_message に入り、normalizeSdkErrorResult を再適用しても
+  // 結果が変わらない（冪等）ことも確認する。
   it.each(['qoderApiError', 'providerError'])(
     '保留 %s 说明，展示包装不改变原文',
     (key) => {
@@ -41,6 +53,7 @@ describe('服务端原始错误说明', () => {
     },
   );
 
+  // 【補足】テスト名の訳: サーバー応答から解析済みの message を取り出し、応答 body は持ち込まない。
   it('提取服务端解析后的 message，不携带响应 body', () => {
     const provider = buildApiErrorDetails({
       statusCode: 400,
@@ -55,6 +68,8 @@ describe('服务端原始错误说明', () => {
     );
   });
 
+  // 【補足】テスト名の訳: 透過的に渡せる構造化された説明が無い場合はフィールドを省略する。
+  // ローカルのエラー文（パスなどを含みうる）、空文字・空白のみ・非文字列の message、body だけ、の各ケース。
   it.each([
     new Error('local error /private/workspace'),
     { message: 'local error' },
@@ -76,6 +91,8 @@ describe('服务端原始错误说明', () => {
     ).not.toHaveProperty('error_message');
   });
 
+  // 【補足】テスト名の訳: 資格情報は伏字化し、業務上の文言は残す。
+  // Bearer トークン、token=、JSON 風の "password"/"passkey"、Cookie ヘッダーといった形式を網羅する。
   it('脱敏凭据，保留业务文字', () => {
     const message =
       'Denied: Bearer example-token; token=private-token; "password":"private-password"; "passkey":"private-passkey"\nCookie: session=private-cookie';
@@ -92,6 +109,8 @@ describe('服务端原始错误说明', () => {
     }
   });
 
+  // 【補足】テスト名の訳: キャンセルや循環した cause でも、説明を漏らしたり処理が止まったりしない。
+  // cause が自分自身を指す循環構造で無限ループにならないことを確認する。
   it('取消和循环 cause 不泄漏说明或阻塞', () => {
     const error = Object.assign(new Error('Operation aborted'), {
       name: 'AbortError',
@@ -104,6 +123,8 @@ describe('服务端原始错误说明', () => {
   });
 });
 
+// 【補足】テスト名の訳: JSON 形式の説明は原文を保ち、入れ子のオブジェクトやエンコード済み文字列内の
+// 資格情報は再帰的に伏字化する。秘密が無ければ空白も含め原文のまま返す。
 it('JSON 说明保持原文，嵌套对象及编码字符串中的凭据递归脱敏', () => {
   const original =
     ' {"code":401, "msg":"令牌已过期或验证不正确", "success":false} ';
@@ -130,6 +151,7 @@ it('JSON 说明保持原文，嵌套对象及编码字符串中的凭据递归�
 });
 
 
+// 【補足】テスト名の訳: 複数回 JSON エンコードされた説明でも資格情報を伏字化する。
 it('多次 JSON 编码的说明仍脱敏凭据', () => {
   const message = JSON.stringify(JSON.stringify({ token: 'private-token', code: 401 }));
   const clean = getServerErrorMessage({ providerError: { message } })!;

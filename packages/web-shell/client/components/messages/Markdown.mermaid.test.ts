@@ -7,6 +7,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TranscriptRenderModeProvider } from '../../transcriptRenderMode';
 import { getSelectedReplyContent } from '../../utils/selectionClipboard';
 
+// 【補足】このファイルの役割: Markdown.tsx の Mermaid 図（```mermaid フェンスを SVG の図に描画する機能）の
+// テスト。主に次の 3 点を検証する。
+// - 描画モード（TranscriptRenderModeProvider の interactive / readonly / document）ごとの差:
+//   document（エクスポート用）は図を描かずソース表示、readonly（信頼できない内容向け）は
+//   サイズ上限（maxTextSize/maxEdges）と 10 秒タイムアウトを適用、interactive は制限なし。
+// - ズーム/パン（ドラッグでスクロール）UI の状態とキャンバス寸法の計算。
+// - テキスト選択コピー時に ```mermaid の言語情報が保たれること（../../utils/selectionClipboard）。
+// 【補足】mermaid ライブラリ本体は vi.mock で差し替え、render() は固定の SVG を返す Promise にしている。
+// 本物の mermaid は jsdom では動かず、重く、描画結果も不安定なため。
+// Markdown はモック登録後に読み込ませるため、トップレベル await の動的 import を使っている。
+
 const mermaidMock = vi.hoisted(() => ({
   initialize: vi.fn(),
   render: vi.fn(() =>
@@ -20,6 +31,8 @@ const { Markdown } = await import('./Markdown');
 
 const mounted: Array<{ root: Root; container: HTMLElement }> = [];
 
+// 【補足】1 つの Mermaid 図を指定モードでマウントするヘルパー。戻り値の render(mode) で
+// 同じルートを別モードで再描画でき、モード切り替え時の挙動（再 initialize など）を試せる。
 function mountMermaid(renderMode: 'interactive' | 'readonly' | 'document') {
   const container = document.createElement('div');
   document.body.appendChild(container);
@@ -41,6 +54,7 @@ function mountMermaid(renderMode: 'interactive' | 'readonly' | 'document') {
   return { container, render };
 }
 
+// 【補足】readonly モードで count 個の図を同時にマウントする。描画キューに多数が並んだ状況を作るため。
 function mountManyMermaids(count: number): HTMLElement {
   const container = document.createElement('div');
   document.body.appendChild(container);
@@ -63,6 +77,8 @@ function mountManyMermaids(count: number): HTMLElement {
   return container;
 }
 
+// 【補足】Markdown.tsx は 150ms のデバウンス後に mermaid を動的 import して描画を始める。
+// 偽タイマーを 200ms 進めて、その待ちを越えさせるヘルパー。
 async function startMermaidRender(): Promise<void> {
   await act(async () => {
     await vi.advanceTimersByTimeAsync(200);
@@ -93,6 +109,8 @@ describe('Markdown Mermaid render modes', () => {
 
     // Document mode is an exported file: it degrades the fence to a plain <pre>
     // so the export bundle can drop mermaid entirely (#11091).
+    // document モードはエクスポートされたファイル用なので、フェンスを単なる <pre> に縮退させる。
+    // これによりエクスポート用バンドルから mermaid を丸ごと外せる（#11091）。
     expect(mermaidMock.initialize).not.toHaveBeenCalled();
     expect(mermaidMock.render).not.toHaveBeenCalled();
     expect(view.container.querySelector('pre code')?.textContent).toContain(
@@ -102,8 +120,15 @@ describe('Markdown Mermaid render modes', () => {
     // Deliberately no interactive arm here: leaving a render in flight would
     // hold the module-level `mermaidRenderQueue` pending past this test and
     // stall every later one. The cases below cover interactive rendering.
+    // ここで interactive の検証をわざと行わないのは、描画を処理中のまま残すとモジュールレベルの
+    // `mermaidRenderQueue` がこのテストの後まで保留状態になり、後続テストがすべて止まるため。
+    // interactive の描画は以下のケースで扱う。
   });
 
+  // 【補足】mermaid.initialize() の設定が「直前の設定と異なるときだけ」呼び直されることと、
+  // readonly のときだけ maxTextSize: 50_000 / maxEdges: 500 が入ることを検証する。
+  // 1 件目（interactive）の描画を保留にしておき、その間に readonly へ切り替えても、
+  // キューで直列化されているため 1 件目が終わるまで 2 回目の initialize は起きない点も確認している。
   it('applies resource limits outside interactive mode', async () => {
     let resolveFirstRender: ((value: { svg: string }) => void) | undefined;
     mermaidMock.render.mockImplementationOnce(
@@ -149,6 +174,9 @@ describe('Markdown Mermaid render modes', () => {
     );
   });
 
+  // 【補足】readonly では永遠に終わらない描画が 10 秒でタイムアウトし、ソース表示（pre code）に
+  // フォールバックする。interactive ではタイムアウトしないので 10 秒経っても pre code は出ない。
+  // 最後に保留中の描画を解決しているのは、キューを詰まらせたまま次のテストに進まないため。
   it('times out outside interactive mode', async () => {
     let resolveInteractiveRender:
       | ((value: { svg: string }) => void)
@@ -184,6 +212,8 @@ describe('Markdown Mermaid render modes', () => {
     });
   });
 
+  // 【補足】40 個の図（各 300ms かかる）を並べると最後の図はキュー待ちが 10 秒を超える。
+  // タイムアウトはキューの順番が来てから計測を始めるので、待ち時間で失敗せず 40 個すべて描画されること。
   it('does not charge queue wait time against readonly renders', async () => {
     mermaidMock.render.mockImplementation(
       () =>
@@ -204,6 +234,8 @@ describe('Markdown Mermaid render modes', () => {
   });
 });
 
+// 【補足】ズーム/パン UI のテスト。stage = SVG を包む要素（図の箱）、viewport = その外側の
+// スクロール可能なキャンバス。ボタンは title 属性（i18n キー）で探す。
 describe('Markdown mermaid zoom', () => {
   async function mountZoomableDiagram() {
     const view = mountMermaid('interactive');
@@ -213,6 +245,7 @@ describe('Markdown mermaid zoom', () => {
     const viewport = stage.parentElement;
     if (!(viewport instanceof HTMLElement)) throw new Error('no viewport');
     // No i18n provider here, so `t()` returns the key and that is the title.
+    // ここでは i18n プロバイダーを置いていないので、`t()` はキーをそのまま返し、それが title になる。
     const button = (title: string) => {
       const found = view.container.querySelector<HTMLButtonElement>(
         `button[title="${title}"]`,
@@ -231,6 +264,8 @@ describe('Markdown mermaid zoom', () => {
 
   // The scaling itself is a layout effect of the `zoom` property, which jsdom
   // does not model; it is covered by a browser-side probe instead.
+  // 拡大縮小そのものは CSS の `zoom` プロパティによるレイアウト効果で、jsdom はこれを再現しない。
+  // そこはブラウザ側の検証（probe）でカバーしている。
   it('offers the reset only while the view is zoomed or panned', async () => {
     const { zoomOut, zoomReset } = await mountZoomableDiagram();
 
@@ -249,6 +284,8 @@ describe('Markdown mermaid zoom', () => {
 
     // 150 (the rendered svg) + the canvas padding on both sides, and the box the
     // zoom scales is the diagram's own 300.
+    // 高さ 182px = 描画された SVG の 150 + 上下のキャンバス余白（16px × 2）。
+    // ズームで拡大縮小される箱の幅は図そのものの 300。
     expect(viewport.style.height).toBe('182px');
     expect(stage.style.width).toBe('300px');
 
@@ -263,10 +300,13 @@ describe('Markdown mermaid zoom', () => {
     const { viewport, zoomIn } = await mountZoomableDiagram();
 
     // jsdom lays nothing out, so the canvas reports no overflow to begin with.
+    // jsdom はレイアウトしないので、最初はキャンバスがはみ出し（overflow）なしと報告する。
     expect(viewport.className).not.toContain('mermaidPannable');
 
     // Give it geometry, then let the zoom re-measure (that is the same path a
     // real zoom takes).
+    // 寸法（scrollWidth > clientWidth）を与えてから、ズーム操作で再計測させる
+    // （実際のズームが通るのと同じ経路）。はみ出しがあるときだけ掴む（grab）カーソル用のクラスが付く。
     Object.defineProperty(viewport, 'scrollWidth', {
       value: 1000,
       configurable: true,
@@ -295,9 +335,13 @@ describe('Markdown mermaid zoom', () => {
     // Dragging left reveals what is to the right of the fold. jsdom has no
     // layout, so this pins the delta wiring; the browser-side clamp that makes
     // the same drag a no-op on a diagram that already fits is not visible here.
+    // 左へドラッグすると、折り返しより右側の内容が見える。jsdom にはレイアウトが無いので、
+    // ここで固定しているのはドラッグ量（500→200 で 300）の受け渡しだけ。収まっている図では
+    // 同じドラッグが何もしないようにするブラウザ側の上限処理（clamp）はここでは見えない。
     expect(viewport.scrollLeft).toBe(300);
     expect(zoomReset.disabled).toBe(false);
     // Panning is the viewport's scroll position, not a shifted box.
+    // パンは viewport のスクロール位置で表現し、箱を transform でずらすのではない。
     expect(stage.style.transform).toBe('');
 
     act(() => {
@@ -311,6 +355,9 @@ describe('Markdown mermaid zoom', () => {
     // Outside flowchart mermaid emits `width="100%"` and no height at all, and a
     // `fit-content` box cannot resolve that percentage: it fell back to the
     // 300x150 default object size. The viewBox is what has to size it.
+    // flowchart 以外では mermaid は `width="100%"` を出力し、高さは一切付けない。`fit-content` の箱は
+    // その割合を解決できず、既定のオブジェクトサイズ 300x150 に落ちていた。サイズは viewBox から決める
+    // 必要がある（ここでは 400x200 → 幅 400px、高さ 200 + 32 = 232px）。
     mermaidMock.render.mockResolvedValueOnce({
       svg: '<svg width="100%" viewBox="0 0 400 200">diagram</svg>',
     });
@@ -326,6 +373,11 @@ describe('Markdown mermaid zoom', () => {
   });
 });
 
+// 【補足】図の表示中にテキスト選択してコピーしたとき、クリップボード用の内容が
+// ```mermaid 付きのソースになることの検証。code 表示（「コードを見る」ボタン）と
+// error 表示（描画失敗時のソース表示）の両方を it.each で試す。
+// 最後のケースは、パン操作面にコピー対象外（data-selection-copy-ignore）と
+// ドラッグジェスチャー面（data-selection-copy-gesture）の両方の印が付くことを確認する。
 describe('Markdown Mermaid selection copying', () => {
   it.each(['code', 'error'])(
     'preserves the mermaid language in %s view',

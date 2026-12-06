@@ -11,6 +11,12 @@ import {
   getToolCallContext,
 } from './toolCallContext.js';
 
+// 【補足】このファイルの役割: ./toolCallContext.ts の単体テスト。
+// toolCallContext は Node.js の AsyncLocalStorage（非同期処理をまたいで値を引き継ぐ仕組み。
+// Java の ThreadLocal に近いが、スレッドではなく async 呼び出しの連鎖単位で値が分離される）を使い、
+// 「いま実行中のツール呼び出しの ID（callId）や親呼び出し ID」を引数で受け渡さずに参照できるようにする。
+// 主な利用元: packages/harness/core/src/tool-executor/streaming/streaming-tool-executor.ts、pre-execution-gate.ts。
+
 describe('toolCallContext', () => {
   it('should store and retrieve tool call context', () => {
     const context = {
@@ -28,6 +34,8 @@ describe('toolCallContext', () => {
     expect(getToolCallContext()).toBeUndefined();
   });
 
+  // 【補足】入れ子（サブエージェントが親ツール呼び出しの中でさらにツールを呼ぶ場面を想定）では内側の値が見え、
+  // 内側を抜けると外側の値に戻ることを確認する。
   it('should support nested contexts', () => {
     const parentContext = {
       callId: 'parent-call-id',
@@ -51,6 +59,9 @@ describe('toolCallContext', () => {
     });
   });
 
+  // 【補足】並行実行の分離の確認。2 つのコンテキストでそれぞれ setTimeout を仕掛け、完了順を逆にしても
+  // （10ms と 5ms）各コールバック内では自分のコンテキストが見えることを確認する。グローバル変数で実装すると
+  // 後から設定した値で上書きされてしまうが、AsyncLocalStorage なら非同期の継続ごとに値が保たれる。
   it('should maintain isolation between parallel executions', async () => {
     const context1 = {
       callId: 'call-1',

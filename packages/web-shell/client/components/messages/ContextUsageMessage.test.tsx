@@ -17,8 +17,18 @@ import {
 import { transcriptBlocksToDaemonMessages } from '../../adapters/transcriptToMessages';
 import { SystemMessage } from './SystemMessage';
 
+// 【補足】このファイルの役割: /context コマンドで表示する「コンテキスト使用量」カード
+// ContextUsageMessage（と、そのシリアライズ/パース関数）のテスト。
+// コンテキストウィンドウ（モデルが一度に扱えるトークン数の上限）のうち、システムプロンプト・ツール定義・
+// 指示ファイル（QWEN.md 等）・メモリ・スキル・会話メッセージがそれぞれ何トークン使っているかを表示する。
+// 表示箇所: チャット内のシステムメッセージ（SystemMessage.tsx 経由）と、サイドパネル（ContextUsagePanel.tsx、compact 表示）。
+// 検証内容: カテゴリ表示、シリアライズ往復、メーター（棒グラフ）の比率と色、推定値の扱い、折りたたみ、
+// アクセシビリティ属性、ファイル行を開く操作など。
+
+// 【補足】React の act() をテスト環境で使うためのフラグ（未設定だと警告が出る）。
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
+// 【補足】render() で作った React ルートを記録し、afterEach でまとめてアンマウント・DOM から除去する。
 const mounted: Array<{ root: Root; container: HTMLElement }> = [];
 
 afterEach(() => {
@@ -28,6 +38,11 @@ afterEach(() => {
   }
 });
 
+// 【補足】テスト用のコンテキスト使用量ステータスを作るファクトリ。
+// contextWindowSize=100 なので、トークン数がそのまま百分率になり検証しやすい。
+// 内訳は固定オーバーヘッド 40（systemPrompt 20 + builtinTools 10 + memoryFiles 5 + skills 5）、
+// messages は残り、autocompactBuffer（自動圧縮のための予約領域）は 10、freeSpace は 90-totalTokens。
+// isEstimated=true は「プロバイダー（LLM API）から実測値がまだ届いておらず推定値」であることを示す。
 function makeStatus(
   totalTokens: number,
   isEstimated: boolean,
@@ -60,6 +75,9 @@ function makeStatus(
   };
 }
 
+// 【補足】ContextUsageMessage を I18nProvider 付きで描画し、コンテナ要素を返すヘルパー。
+// compact はサイドパネル用の簡易表示、onShowDetail は「詳細を見る」ボタンのハンドラ。
+// compact が undefined のときは props 自体を渡さない（既定値の挙動を検証するため）。
 function render(
   status: DaemonSessionContextUsageStatus,
   compact?: boolean,
@@ -84,7 +102,11 @@ function render(
   return container;
 }
 
+// 【補足】「指示ファイル（instructionFiles: QWEN.md / AGENTS.md 等）」と「自動メモリ（memoryFiles）」を
+// 別カテゴリとして表示する新形式と、両者を区別しない旧形式の両方を扱えるかを検証する。
 describe('instruction and memory categories', () => {
+  // 【補足】新形式では 2 カテゴリを別々に表示し、旧ラベル「Memory files」は出さない。
+  // シリアライズ→パースで元のステータスと完全一致する（情報が欠けない）ことも確認する。
   it.each(['en', 'zh-CN'] as const)(
     'renders separate categories and survives serialization (%s)',
     (language) => {
@@ -108,6 +130,8 @@ describe('instruction and memory categories', () => {
     },
   );
 
+  // 【補足】旧形式（memoryFiles に QWEN.md が入っている）では、ファイルがどちらのカテゴリかを推測せず
+  // 従来どおり「Memory files」として表示する。
   it('preserves the legacy category without guessing file ownership', () => {
     const status = makeStatus(60, false);
     status.usage.memoryFiles = [{ path: 'QWEN.md', tokens: 5 }];
@@ -121,6 +145,13 @@ describe('instruction and memory categories', () => {
 });
 
 describe('ContextUsageMessage', () => {
+  // 【補足】800 個の MCP ツール（中国語のマルチバイト文字を含む長い名前）を持つ 100KB 超の
+  // 大きなスナップショットを、実際のトランスクリプト処理パイプラインに通して検証する。
+  //   1. createContextUsageMessageData でステータスイベントのデータを作る
+  //   2. reduceDaemonTranscriptEvents（SDK）でトランスクリプトのブロックに変換
+  //   3. transcriptBlocksToDaemonMessages でチャット表示用メッセージに変換
+  //   4. parseContextUsageMessage で元のステータスに戻せるか、SystemMessage で全件表示できるかを確認
+  // 途中で切り詰め（[truncated]）や文字化け（U+FFFD）、内部マーカー文字列が表示されないことも確認する。
   it.each(['en', 'zh-CN'] as const)(
     'renders a large detail snapshot through the real transcript pipeline (%s)',
     (language) => {
@@ -182,6 +213,8 @@ describe('ContextUsageMessage', () => {
     },
   );
 
+  // 【補足】旧形式（本文テキストに埋め込まれたシリアライズ文字列）も引き続きパースできること、
+  // 一方で type が違うデータや型が不正なデータは null を返して無視することを検証する。
   it('still parses legacy context snapshots and ignores unrelated data', () => {
     const status = makeStatus(60, false);
     const legacy = serializeContextUsageMessage(status);
@@ -203,6 +236,8 @@ describe('ContextUsageMessage', () => {
     ).toBeNull();
   });
 
+  // 【補足】スキルは「一覧に載せるための説明（tokens）」と「実際に読み込まれた本文（bodyTokens）」で
+  // コストが別。行にはリスト分の 2 を表示し、読み込み済みラベルは 1 回だけ、本文分は +3 と別表記にする。
   it.each(['en', 'zh-CN'] as const)(
     'keeps the skill listing row separate from its loaded body cost (%s)',
     (language) => {
@@ -221,6 +256,8 @@ describe('ContextUsageMessage', () => {
     },
   );
 
+  // 【補足】折りたたみボタンは本文の表示/非表示だけを切り替え、aria-expanded と aria-label を更新する。
+  // メーター要素は作り直さず同じ DOM を保ち、コンテキストの再取得（onShowDetail）は呼ばないことを検証する。
   it.each(['en', 'zh-CN'] as const)(
     'toggles only the snapshot body without requesting context (%s)',
     (language) => {
@@ -252,6 +289,8 @@ describe('ContextUsageMessage', () => {
     },
   );
 
+  // 【補足】キャッシュ済みプレフィックス（cachedTokens: プロンプトキャッシュに乗った先頭部分）と
+  // 起動時コンテキスト（startupContext）は値があるときだけ表示し、旧形式の「未帰属（unattributed）」は表示しない。
   it('shows cached prefix and startup context while ignoring legacy residuals', () => {
     const status = makeStatus(60, false);
     Object.assign(status.usage.breakdown, {
@@ -271,6 +310,8 @@ describe('ContextUsageMessage', () => {
     expect(plain).not.toContain('Unattributed');
   });
 
+  // 【補足】カテゴリの推定値（messages 193）が合計（7）を上回る不整合なデータでも、値を丸めずそのまま表示し、
+  // NaN が出ないこと、シリアライズ往復で値が変わらないことを検証する。
   it.each(['en', 'zh-CN'] as const)(
     'preserves category estimates above the total and hides legacy residuals (%s)',
     (language) => {
@@ -288,6 +329,8 @@ describe('ContextUsageMessage', () => {
     },
   );
 
+  // 【補足】プロバイダーの合計値が無い（totalTokens=0 かつ推定）が、会話履歴の推定値がある場合は
+  // Messages 行と「会話を含む推定値」という説明を表示する。履歴推定も無ければ Messages 行は出さない。
   it('shows an estimated history as messages when the provider total is gone (#12235)', () => {
     const status = makeStatus(0, true);
     status.usage.breakdown.messages = 25;
@@ -296,6 +339,11 @@ describe('ContextUsageMessage', () => {
     // The captions follow the row. This case renders the EN catalog only:
     // `render(status)` leaves `language` at its `'en'` default, so the zh-CN
     // copies of these two captions are not asserted here.
+    //
+    // 日本語
+    // 説明文（キャプション）は行の後に続く。このケースは英語カタログだけを描画する:
+    // render(status) は language を既定の 'en' のままにするため、これら 2 つの説明文の
+    // zh-CN 版はここでは検証していない。
     expect(text).toContain('The estimates below include the conversation.');
     expect(text).toContain('Estimated usage, including the conversation');
     expect(text).not.toContain('excluding conversation messages');
@@ -306,6 +354,11 @@ describe('ContextUsageMessage', () => {
     // `loaded?: boolean` is optional on the daemon payload, so an older client
     // omits it. Absent and `false` are the same state — not loaded — so the
     // pair must order by token cost, not by payload order.
+    //
+    // 日本語
+    // デーモンのペイロードでは `loaded?: boolean` は省略可能なので、古いクライアントは付けてこない。
+    // 省略と `false` は同じ「未読み込み」状態なので、2 つのスキルはペイロードの並び順ではなく
+    // トークンコスト順に並ばなければならない。
     const small = { name: 'small-skill', tokens: 2, loaded: false };
     const big = { name: 'big-skill', tokens: 5 };
     for (const skills of [
@@ -323,6 +376,8 @@ describe('ContextUsageMessage', () => {
     }
   });
 
+  // 【補足】「残り（Remaining = 上限 - 使用量）」と「空き（Free = 自動圧縮バッファを除いた空き）」は別物として表示し、
+  // 上限超過時（150/100）は残りを負数にせず 0 に丸めることを検証する。
   it('separates remaining capacity from free space and clamps exhausted capacity', () => {
     const container = render(makeStatus(60, false));
     expect(container.querySelector('[class*="total"]')?.textContent).toBe(
@@ -338,6 +393,8 @@ describe('ContextUsageMessage', () => {
     ).toBe('Remaining 0');
   });
 
+  // 【補足】compact 表示では詳細（<details>）を既定で閉じ、カテゴリの合計と個別項目（read_file）を
+  // 同じ折りたたみ要素にまとめ、「Built-in tools」ラベルを重複表示しないことを検証する。
   it('keeps category totals and details together without repeated labels', () => {
     const status = makeStatus(60, false);
     status.usage.showDetails = true;
@@ -353,6 +410,8 @@ describe('ContextUsageMessage', () => {
     expect(container.textContent?.match(/Built-in tools/g)).toHaveLength(1);
   });
 
+  // 【補足】過去の時点の記録には「Snapshot」と表示し、「View current context」ボタンで最新値の取得を依頼できる。
+  // ボタンを押しても表示中のスナップショット自体は書き換えないことも確認する。
   it('labels historical readings and lets a detailed snapshot request current context', () => {
     const status = makeStatus(60, false);
     status.usage.showDetails = true;
@@ -369,6 +428,7 @@ describe('ContextUsageMessage', () => {
     );
   });
 
+  // 【補足】推定値でも数値・メーターは表示したまま、「推定値である」注記と上限超過の警告を出す。
   it('keeps numeric usage visible when the provider count is estimated', () => {
     const container = render(makeStatus(120, true));
 
@@ -383,6 +443,8 @@ describe('ContextUsageMessage', () => {
     ).not.toBeNull();
   });
 
+  // 【補足】メーター（横棒）が 使用 / 空き / 自動圧縮バッファ の比率どおりの幅で描かれ、凡例と同じ順・同じ色であること。
+  // 使用率による色分け: 60% 以下は青、61% 以上は警告色、81% 以上はエラー色。
   it.each([false, true])(
     'renders a proportional meter in legend order (compact=%s)',
     (compact) => {
@@ -399,6 +461,7 @@ describe('ContextUsageMessage', () => {
       expect(buffer.style.background).toBe('var(--warning-color)');
 
       // The meter order and the legend order must agree.
+      // メーターの並び順と凡例の並び順は一致していなければならない。
       const labels = Array.from(
         container.querySelectorAll('[class*="row"] [class*="label"]'),
       ).map((node) => node.textContent);
@@ -436,6 +499,8 @@ describe('ContextUsageMessage', () => {
     },
   );
 
+  // 【補足】上限超過時、メーターの幅は 100% で頭打ちにするが、見出しの百分率は実際の値（150.0%）を表示し、
+  // data-level で error / warning の重大度を付けることを検証する。
   it('caps the meter while showing real overflow in the transcript heading', () => {
     const container = render(makeStatus(150, false));
     expect(
@@ -464,6 +529,8 @@ describe('ContextUsageMessage', () => {
     ]);
   });
 
+  // 【補足】compact（サイドパネル）表示では、パネル側のツールバーが見出しを持つため、カード自身のタイトル・
+  // 折りたたみボタン・section のラベルや role を出さない（見出しの重複を避ける）。
   it('suppresses its own title in compact mode so the panel toolbar is the only heading', () => {
     const compactContainer = render(makeStatus(60, false), true);
     expect(compactContainer.querySelector('[class*="title"]')).toBeNull();
@@ -481,6 +548,8 @@ describe('ContextUsageMessage', () => {
     ).toBe('Context Usage');
   });
 
+  // 【補足】チャット内に何度も表示されるカードは role="group" にし、ランドマーク（region）を増やさない。
+  // ランドマークが大量にあるとスクリーンリーダーのナビゲーションが煩雑になるため。
   it('uses named groups for repeated transcript readings without adding landmarks', () => {
     for (const container of [
       render(makeStatus(60, false)),
@@ -492,6 +561,8 @@ describe('ContextUsageMessage', () => {
     }
   });
 
+  // 【補足】長いツール名も省略せず表示し、title 属性でも全文を確認できること。
+  // カテゴリの折りたたみは compact では閉じ、チャット内では開いた状態で表示する。
   it('renders full names in sidebar and transcript details', () => {
     const status = makeStatus(60, false);
     const longName = 'mcp__github__create_repository_issue';
@@ -511,6 +582,8 @@ describe('ContextUsageMessage', () => {
     }
   });
 
+  // 【補足】onShowDetail が渡された場合のみ「View details」ボタンを出し、無ければ
+  // 「/context detail を実行すると項目別の内訳が見られる」という案内文を表示する。
   it('offers a detail action only when its caller supports it', () => {
     const onShowDetail = vi.fn();
     const status = makeStatus(60, false);
@@ -526,6 +599,8 @@ describe('ContextUsageMessage', () => {
     );
   });
 
+  // 【補足】使用量が不明（totalTokens=0 かつ推定）な場合、「会話が空」と誤解させないよう、
+  // 下に出す値は基礎オーバーヘッドのみの推定である旨を説明し、合計・残り・メーターは表示しない。
   it.each(['en', 'zh-CN'] as const)(
     'explains unknown usage without assuming an empty conversation (%s)',
     (language) => {
@@ -553,6 +628,8 @@ describe('ContextUsageMessage', () => {
     },
   );
 
+  // 【補足】絶対パス（absolutePath）を持つファイル行だけをボタンにし、クリックで onOpenMemoryFile を呼ぶ。
+  // 実ファイルではない集約行（auto memory）はただのテキスト（span）のままにすることを検証する。
   it('opens context file rows that carry an absolute path, and only those', () => {
     const status = makeStatus(60, false);
     status.usage.showDetails = true;
@@ -562,6 +639,10 @@ describe('ContextUsageMessage', () => {
     ];
     // Older producers combine real files into memoryFiles; the synthetic
     // auto-memory aggregate has no absolute path.
+    //
+    // 日本語
+    // 古い生成元は実ファイルを memoryFiles にまとめて入れてくる。合成された
+    // 自動メモリの集約行には絶対パスが無い。
     status.usage.memoryFiles = [
       { path: 'QWEN.md', tokens: 3, absolutePath: '/workspace/QWEN.md' },
       { path: 'auto memory', tokens: 2 },
@@ -588,8 +669,10 @@ describe('ContextUsageMessage', () => {
     );
     expect(openable).not.toBeNull();
     // Legacy memoryFiles real files are openable too.
+    // 旧形式の memoryFiles に入っている実ファイルも開ける。
     expect(container.querySelector('button[title="QWEN.md"]')).not.toBeNull();
     // The synthetic aggregate has no absolute path and stays plain text.
+    // 合成された集約行は絶対パスを持たないので、ただのテキストのままにする。
     expect(container.querySelector('button[title="auto memory"]')).toBeNull();
     expect(container.querySelector('[title="auto memory"]')?.tagName).toBe(
       'SPAN',
@@ -602,6 +685,7 @@ describe('ContextUsageMessage', () => {
     );
   });
 
+  // 【補足】onOpenMemoryFile が渡されていなければ、絶対パスがあってもボタンにしない。
   it('keeps context file rows non-interactive when no opener is provided', () => {
     const status = makeStatus(60, false);
     status.usage.showDetails = true;

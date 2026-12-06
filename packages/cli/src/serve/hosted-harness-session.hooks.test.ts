@@ -44,9 +44,26 @@ import { HookEventName } from '@qwen-code/qwen-code-core/hooks/types.js';
 import type { ManagedHookOperationView } from '@qwen-code/qwen-code-core/managed-runtime/managed-hook-protocol.js';
 import { HostedMonitorWakeScheduler } from './hosted-monitor-wake.js';
 
+// 【補足】このファイルの役割: hosted-harness セッションにおける Hook（ユーザー定義のフック処理。
+// SessionStart / UserPromptSubmit / PreToolUse / SessionEnd などのイベント時にランタイム側で実行される）
+// の扱いを、HTTP ルート経由で検証するテスト。Hook の実行自体は HostedWorkspaceBroker.hookControl の
+// モックが代行し、hook-execute / hook-status / hook-cancel / hook-catalog の各要求を記録・応答する。
+// 主な検証観点:
+//   - Hook 単独操作（POST /session/:id/hooks/operations）の冪等性・競合検出
+//   - Hook が拒否・タイムアウトしてターンが「パーク（park）」したときのリカバリーブロック（recoveryBlocked）と、
+//     ランタイムが「未実行（notStarted）」を証明した場合に限ってターンを cancelled で決着させる仕組み
+//   - 結果が不明（outcome_unknown）な Hook をフェンス（関門）として扱い、勝手に再実行しないこと
+//   - セッション close / delete 時の SessionEnd → SessionDelete → release の順序と、失敗時の状態保持
+//   - プロンプト受付時の調停（reconcile）に時間制限・クライアント切断による中断があること
+// 共通フィクスチャ（hookApp / app / state など）は hosted-harness-session.test-helper.ts。
+// 主な実装: hosted-hook-session.ts、hosted-harness-session/turn-cancellation.ts、hosted-harness-session/turn.ts。
 describe('Hosted Harness no-tool session', () => {
   useHostedTextSession();
 
+  // 【補足】Hook だけの操作は、ユーザーターン（モデル呼び出し）を開かずに実行されること、
+  // 同じ operationId・同じ内容の再送は 200 で冪等に扱われ、同じ operationId で内容が違えば
+  // 409 hosted_hook_operation_conflict になること（このとき不要なエラーログは出さない）を確認する。
+  // Hook の実行（hook-execute）は全体を通じて 1 回だけ。
   it('runs and queries a Hook-only operation without opening a user turn', async () => {
     const { server, authorize, requests } = await hookApp();
     const operationId = randomUUID();
@@ -95,6 +112,9 @@ describe('Hosted Harness no-tool session', () => {
     ).toHaveLength(1);
   });
 
+  // 【補足】Hook 操作またはセッション削除で Hook が実行中の間に届いたプロンプトは、それぞれ
+  // hosted_hook_operation_active / hosted_session_closing の 409 で拒否されることを確認する。
+  // hookControl のモックで hook-execute を held（未解決の Promise）で止め、実行中の瞬間を作っている。
   it.each([
     ['a Hook operation', 200, 'hosted_hook_operation_active'],
     ['Session deletion', 204, 'hosted_session_closing'],
@@ -140,6 +160,9 @@ describe('Hosted Harness no-tool session', () => {
     }
   });
 
+  // 【補足】/managed-runtime/continue・cancel はランタイム実行専用の制御ルート。Hook 付きセッションでは
+  // 使えないため 409 hosted_hook_recovery_required で拒否し、Broker への要求・release・モデル呼び出し・
+  // トランスクリプトの変更が一切起きないことを確認する。
   it.each(['continue', 'cancel'])(
     'refuses Runtime-only %s for a Hook Session without changing its owner or records',
     async (operation) => {
@@ -171,6 +194,10 @@ describe('Hosted Harness no-tool session', () => {
     },
   );
 
+  // 【補足】Hook 実行のための活性化（installActivation: ランタイム実行権限の登録）が失敗したときの回復を確認する。
+  //   - 1 回失敗: Hook 操作は 503。【推測】失敗後の後始末で回復できるため、次のプロンプトは 202 で受け付けられる
+  //   - 2 回失敗: 回復もできず、プロンプトは 409 で拒否（取り残された状態のまま受け付けない）。
+  //     Hook 操作を再送して成功させると、その後のプロンプトは受け付けられる
   it.each([1, 2])(
     'recovers Hook activation after %s failed installation(s) without accepting stranded prompts',
     async (failures) => {
@@ -223,6 +250,15 @@ describe('Hosted Harness no-tool session', () => {
     },
   );
 
+  // 【補足】パラメータは [ランタイムのエラーコード, Hook イベント, reload, modelStarted]。
+  // モデル呼び出し前（pre-model）の Hook がランタイムに拒否されてターンがパークした後、
+  // その Hook 子操作を cancel したときに「ターンを cancelled で決着してブロック解除してよいか」を網羅的に確認する。
+  //   - 解除される: pre-model のイベントで、モデル開始前で、既知の「未実行」エラーコードの場合
+  //   - 解除されない（recoveryBlocked のまま、次のプロンプトも 409）: PreToolUse（pre-tool 側）、
+  //     モデルが既に開始していた（modelStarted）、未知のエラーコード（unrecognized_runtime_error）
+  //   - reload=true: 決着の書き込み（turn_result）を失敗させ cancel は 409。別プロセスで load し直すと
+  //     回復が完了し、プロンプトを受け付けられる
+  // as const はタプル型を固定してテスト関数の引数型を正確に推論させるため。
   it.each([
     [
       'managed_hook_handler_unavailable',
@@ -319,6 +355,8 @@ describe('Hosted Harness no-tool session', () => {
     async (code, event, reload, modelStarted) => {
       const { server, authorize, catalog, requests, definition } =
         await hookApp();
+      // 【補足】カタログを、対象イベントの Hook 1 つだけに書き換える（Object.assign で同じオブジェクトを変更するので
+      // hookApp 内のモックが返すカタログにも反映される）。
       Object.assign(catalog, {
         hooks: [
           {
@@ -344,6 +382,9 @@ describe('Hosted Harness no-tool session', () => {
         }
         return original.call(this, operation);
       });
+      // 【補足】モデルのモックがターン本体の代わりに Hook を発火（fire）する。Hook はランタイムに拒否される
+      // ので、その後 throw してターンを止める。occurrence ID の形はイベントごとに異なる
+      // （SessionStart はセッション単位、InstructionsLoaded は「promptId:native:<digest>:index」）。
       state.model.mockImplementationOnce(
         async ({ hooks, promptId, signal, modelScope }) => {
           if (modelStarted) await modelScope!.beginMainAttempt('test-model');
@@ -505,6 +546,11 @@ describe('Hosted Harness no-tool session', () => {
       event: HookEventName.InstructionsLoaded,
     },
   ] as const)(
+    // 【補足】Hook モジュールの評価が放棄（abandoned）・タイムアウトした場合、ランタイムは最初は結果を
+    // 確定できず「評価フェンス」としてターンをパークさせる。その後ランタイムが notStarted 付きの受領を
+    // 再発行（republish）すると、次のプロンプト受付時の調停でフェンスが解消され、パーク中のターンは
+    // stopReason: cancelled で決着し、新しいプロンプトは受け付けられることを確認する。
+    // テスト名の $code / $event はオブジェクト形式パラメータのプロパティを埋め込む vitest の記法。
     'settles a turn an evaluation fence parked once the Runtime republishes ($code, $event)',
     async ({ code, outcome, event }) => {
       const { server, authorize, catalog, requests } = await hookApp();
@@ -540,6 +586,11 @@ describe('Hosted Harness no-tool session', () => {
       // it the way runHostedHarnessTextTurn would. A republished
       // InstructionsLoaded receipt can never carry cancelRequested, so its
       // fence is admitted by its creation inside the parked turn instead.
+      //
+      // 日本語
+      // このモックはターン本体全体の代わりなので、runHostedHarnessTextTurn と同じようにここから Hook を発火する。
+      // 再発行された InstructionsLoaded の受領は cancelRequested を決して持てないので、そのフェンスは
+      // 代わりに「パーク中のターンの中で作成されたこと」によって受け入れられる。
       state.model.mockImplementationOnce(
         async ({ hooks, promptId, signal }) => {
           await hooks!.fire(
@@ -573,6 +624,11 @@ describe('Hosted Harness no-tool session', () => {
       // Once the evaluation definitively ends the Runtime republishes its
       // receipt, and the next prompt reconciles the fence, settles the parked
       // turn, and is admitted rather than refused for the Session's life.
+      //
+      // 日本語
+      // 評価が確定的に終わると、ランタイムはその受領を再発行する。次のプロンプトはフェンスを調停し、
+      // パーク中のターンを決着させ、セッションが続く限り拒否され続けるのではなく受け付けられる。
+      // 【補足】republished に登録すると、以後の hook-status / hook-cancel 要求にこの結果が返される。
       const child = requests.find((entry) => entry.kind === 'hook-execute')!;
       republished.set(child.operationId, {
         operationId: child.operationId,
@@ -619,6 +675,8 @@ describe('Hosted Harness no-tool session', () => {
       outcome: 'timeout',
     },
   ] as const)(
+    // 【補足】上のテストの pre-tool 版。モデル出力（write_file のツール呼び出し）がコミットされた後、
+    // PreToolUse Hook の評価フェンスでパークしたターンも、ランタイムの再発行後に同じ契約で決着することを確認する。
     'settles a pre-tool turn an evaluation fence parked once the Runtime republishes ($code)',
     async ({ code, outcome }) => {
       const { server, authorize, catalog, requests } = await hookApp();
@@ -659,6 +717,10 @@ describe('Hosted Harness no-tool session', () => {
       };
       // The assistant message commits before the PreToolUse Hook fences, so
       // the parked turn is the pre-tool arm's, never the pre-model one's.
+      // （アシスタントメッセージは PreToolUse Hook がフェンスする前にコミットされるので、パーク中のターンは
+      //   pre-tool 側の分岐のものであり、決して pre-model 側のものではない。）
+      // 【補足】beginMainAttempt → complete(true, []) でモデル出力のコミットを模倣し、toolTurn.execute で
+      // ツール実行に進ませる（その手前で PreToolUse Hook が発火する）。
       state.model.mockImplementationOnce(
         async ({ toolTurn, signal, modelScope }) => {
           const complete = await modelScope!.beginMainAttempt('test-model');
@@ -701,6 +763,11 @@ describe('Hosted Harness no-tool session', () => {
       // receipt, and the next prompt reconciles the fence, settles the
       // parked turn, and is admitted rather than refused for the Session's
       // life — the pre-model arm's contract, applied to the pre-tool arm.
+      //
+      // 日本語
+      // 評価が確定的に終わるとランタイムは受領を再発行し、次のプロンプトがフェンスを調停してパーク中のターンを
+      // 決着させ、セッションが続く限り拒否されるのではなく受け付けられる — pre-model 側の契約を
+      // pre-tool 側にも適用したもの。
       const child = requests.find((entry) => entry.kind === 'hook-execute')!;
       republished.set(child.operationId, {
         operationId: child.operationId,
@@ -753,11 +820,26 @@ describe('Hosted Harness no-tool session', () => {
     'large-batch-reload',
     'large-batch-utf8',
   ])(
+    // 【補足】PreToolUse Hook が拒否されてパークしたターンを、Hook 子操作の cancel で回復させる
+    // 大規模なシナリオテスト。回復時は各ツール呼び出しに「cancelled」エラーの tool_result を書き、
+    // ターンを決着させる（ツール自体は実行しない＝execute は呼ばれない）。モードごとの意図:
+    //   - single / batch … ツール呼び出し 1 件 / 2 件の基本ケース（cancel は 200 で回復）
+    //   - result-write-failure / result-ack-failure / terminal-write-failure … tool_result や turn_result の
+    //     書き込みを失敗させ cancel は 409。ack-failure は実際には書けているので次のプロンプトで自己修復（heals）
+    //   - reload / large-batch-reload … 書き込み失敗後、別プロセスで load し直して回復
+    //   - unknown … 未知のエラーコードなので「未実行」と証明できず回復しない
+    //   - unfinished-model … モデル出力がコミットされていないので pre-tool の回復対象外
+    //   - wrong-prompt / wrong-call … Hook 入力のプロンプト ID / ツール呼び出し ID がターンと一致しない
+    //   - large-batch* … 650 件の呼び出しで tool_result が 64KiB 上限を超え、2 レコードに分割されること
+    //     （utf8 は多バイト文字の callId でバイト長計算が正しいかの確認、partial は 2 件目の書き込み失敗）
     'recovers only proven-unstarted cancelled PreToolUse (%s)',
     async (mode) => {
       const { server, authorize, catalog, requests, definition } =
         await hookApp();
       const large = mode.startsWith('large-batch');
+      // 【補足】large 系では、本物の HTTP ストアのリソースストア（サイズ上限の検査を持つ）にも publish させ、
+      // 上限を超えるリソースを作ったら失敗するようにしてから、ローカルストアにも保存する。
+      // vi.importActual はモックされていない本物のモジュールを読み込む関数。
       if (large) {
         const actual = await vi.importActual<
           typeof import('@qwen-code/qwen-code-core/managed-runtime/http-managed-session-store.js')
@@ -789,6 +871,8 @@ describe('Hosted Harness no-tool session', () => {
       Object.assign(catalog, {
         hooks: [{ ...catalog.hooks[0], eventName: HookEventName.PreToolUse }],
       });
+      // 【補足】wrong-* モードでは、PreToolUse Hook に渡す入力の prompt_id または tool_use_id を
+      // 別の値にすり替え、記録上「このターンの Hook ではない」状態を作る。
       if (mode.startsWith('wrong-')) {
         const fire = HostedHookSession.prototype.fire;
         vi.spyOn(HostedHookSession.prototype, 'fire').mockImplementation(
@@ -885,6 +969,8 @@ describe('Hosted Harness no-tool session', () => {
       const originalWrite = ManagedSessionRecordSink.prototype.write;
       const write = vi.spyOn(ManagedSessionRecordSink.prototype, 'write');
       const reload = mode === 'reload' || mode === 'large-batch-reload';
+      // 【補足】fail のモードでは ManagedSessionRecordSink.write を差し替えて、回復処理中の
+      // tool_result / turn_result の永続化を（モードに応じて）失敗させる。
       const fail =
         mode.includes('failure') || reload || mode === 'large-batch-partial';
       let resultWrites = 0;
@@ -928,6 +1014,11 @@ describe('Hosted Harness no-tool session', () => {
         // writes already landed durably the retry completes the settlement
         // and admits the prompt, and where the write failure is permanent
         // it refuses again.
+        //
+        // 日本語
+        // セッションがブロックされたままの間はプロンプトの関門（gate）が再び有効になり、失敗した cancel が
+        // 取りこぼした決着処理を再試行する。拒否の書き込みが既に永続化されていた場合は、再試行で決着が完了して
+        // プロンプトが受け付けられ、書き込み失敗が恒久的な場合は再び拒否される。
         const heals =
           mode === 'result-ack-failure' ||
           mode === 'large-batch-partial' ||
@@ -947,6 +1038,8 @@ describe('Hosted Harness no-tool session', () => {
           );
           // No call is refused twice: the retry answers only the calls the
           // dropped settle had not already covered durably.
+          // （同じ呼び出しが二度拒否されることはない。再試行は、取りこぼされた決着処理がまだ永続的に
+          //   カバーしていなかった呼び出しにだけ応答する。）
           expect(results).toHaveLength(large ? 2 : 1);
           expect(results[0].message!.parts!.length).toBeGreaterThan(0);
           if (large)
@@ -968,6 +1061,8 @@ describe('Hosted Harness no-tool session', () => {
         if (heals)
           // The admitted retry prompt runs its own turn; let it finish
           // before the admissions below race its active Turn.
+          // （受け付けられた再試行プロンプトは自分のターンを実行する。以下の受理処理がその実行中ターンと
+          //   競合しないよう、終わるまで待つ。）
           await vi.waitFor(
             async () => {
               const settled = await authorize(
@@ -980,6 +1075,10 @@ describe('Hosted Harness no-tool session', () => {
         if (!fail) return;
       }
       write.mockRestore();
+      // 【補足】ここからは回復が成功するケースの検証。reload なら新しいプロセス（app）で load し直し、
+      // そうでなければ Hook 操作の状態取得を 2 並列で投げて、同時アクセスでも問題ないことを確かめる。
+      // 最後に、全ツール呼び出しに cancelled の応答が 1 回ずつ書かれ、ツールは実行されず、
+      // Hook も 1 回しか実行されていないこと、次のプロンプトが通ることを確認する。
       let owner = authorize;
       let recovered = server;
       if (reload) {
@@ -1087,6 +1186,10 @@ describe('Hosted Harness no-tool session', () => {
     },
   );
 
+  // 【補足】一度キャンセル済みの SessionStart / InstructionsLoaded Hook のレコードが、後の別ターン
+  // （HostedHookRecoveryRequiredError で止まったターン）を誤って決着させないことを確認する。
+  // 後のターンはブロックされたまま（次のプロンプトは 409）で、再ロード後も recoveryRequired: true になり、
+  // Hook は再実行されない。古いレコードを新しいターンに流用すると、未検証のターンを閉じてしまうため。
   it.each([HookEventName.SessionStart, HookEventName.InstructionsLoaded])(
     'does not settle a later turn from a previously cancelled %s',
     async (event) => {
@@ -1176,6 +1279,13 @@ describe('Hosted Harness no-tool session', () => {
     'managed-hook-message-chunks',
     'managed-hook-message-part',
   ])(
+    // 【補足】セッションを再ロードしたとき、保存されている Hook カタログの pin（リビジョン 2）が復元され、
+    // 各 Hook レコードが参照するメッセージ断片（message chunks / part）まで含めて完全性が検証されることを確認する。
+    //   - load 時に別のカタログ pin を指定すると 409（保存済みのものと食い違う）
+    //   - missingKind を指定したケースでは、そのリソースだけ読めなくして 409 hosted_turn_recovery_required /
+    //     restore_verification_failed になること
+    //   - 正常な load では、各 Hook リソースを 1 回ずつ（plan だけは 2 回）しか読まないこと（無駄な I/O の回帰防止）
+    // 40KiB のプロンプトを 2 回送るのは、Hook レコードのメッセージが分割保存される状況を作るため【推測】。
     'restores the saved Hook pin and verifies its message closure (missing: %s)',
     async (missingKind) => {
       const { server, authorize, catalog, requests } = await hookApp();
@@ -1279,6 +1389,10 @@ describe('Hosted Harness no-tool session', () => {
       // The load verified every Hook record, input, result and message part
       // once, however many revisions name it. A plan is read again to walk
       // its message snapshot.
+      //
+      // 日本語
+      // load は、いくつのリビジョンから参照されていても、各 Hook のレコード・入力・結果・メッセージ断片を
+      // 1 回ずつ検証した。plan だけは、そのメッセージスナップショットをたどるためにもう一度読まれる。
       expect(reads.size).toBeGreaterThan(10);
       expect(
         [...reads.values()].filter(
@@ -1306,6 +1420,12 @@ describe('Hosted Harness no-tool session', () => {
     },
   );
 
+  // 【補足】PostToolBatch Hook が continue: false（以降の処理を止める）を返したターンで、最後の決着
+  // （turn_result）の書き込みが失われた場合の回復を確認する。
+  //   1. 1 つ目のプロセスでは決着書き込みが失敗し recoveryBlocked になる。ジャーナル上のチェックポイントは
+  //      phase=turn_settled だが、ツール結果は未消費（consumed: false）で、turn.settled イベントは無い
+  //   2. 別プロセスで load し直すと、モデルもツールも Hook も再実行せずにターンを完了させ、ブロックが解除される
+  // 「何を再実行してはいけないか」（execute / model / hook-execute が各 1 回）を厳密に確認しているのがポイント。
   it('finishes a stopped Hook turn after its final settlement write is lost', async () => {
     const { server, authorize, definition, catalog, requests } =
       await hookApp();
@@ -1475,6 +1595,14 @@ describe('Hosted Harness no-tool session', () => {
     ).expect(204);
   });
 
+  // 【補足】Hook 操作の結果が outcome_unknown（実行されたか分からない）の場合:
+  //   - その操作は 503 hosted_hook_operation_failed、別の新しい Hook 操作は 409、同じ操作の再送も 503
+  //   - 「recovery blocked」のログが（初回と再送で）2 回出る
+  //   - セッションはリカバリーブロックされ、detach も 503（Hook の結末が分かるまで実行環境を手放さない）
+  //   - reload=true では、ジャーナルハンドルを abort し、Date.now を 1 時間進めて（書き込みリースの期限切れを
+  //     模倣）別プロセスで load し直す。recoveryRequired: true で開ける
+  // その後ランタイムが結果を「settled」と答えるようになれば（known = true）、状態取得でフェンスが解除され、
+  // プロンプトが通るようになることを確認する。
   it.each([false, true])(
     'reports and clears the unknown Hook fence (reload: %s)',
     async (reload) => {
@@ -1600,6 +1728,8 @@ describe('Hosted Harness no-tool session', () => {
     },
   );
 
+  // 【補足】Hook 操作が失敗して 503 を返す際、原因（例外メッセージ）を stderr のログに残すことを確認する。
+  // 応答本文には内部の詳細を出さないため、運用時の調査はこのログが頼りになる。
   it('logs the cause of a failed Hook operation before answering 503', async () => {
     const { server, authorize } = await hookApp();
     vi.spyOn(
@@ -1624,6 +1754,9 @@ describe('Hosted Harness no-tool session', () => {
     );
   });
 
+  // 【補足】DELETE /session/:id で、SessionEnd → SessionDelete の Hook を実行し終えてから、Hook 用の
+  // ランタイムを release することを確認する（order 配列で順序を記録）。release を先にすると Hook を
+  // 実行する環境が無くなってしまう。Hook への入力（reason: 'other'、deleted_session_id）も検証する。
   it('settles End and Delete before releasing the Hook Runtime', async () => {
     const { server, authorize, requests, release } = await hookApp();
     const order: string[] = [];
@@ -1646,6 +1779,8 @@ describe('Hosted Harness no-tool session', () => {
     expect(order).toEqual(['SessionEnd', 'SessionDelete', 'release']);
     // Both Hook operations replaced the load activation and restored it;
     // neither names an earlier owner, so only this load's Runtime is released.
+    // （どちらの Hook 操作も、ロード時の活性化（activation）を置き換えてから元に戻した。どちらも以前の
+    //   所有者を指していないので、release されるのはこのロードのランタイムだけ。）
     expect(released).toEqual([
       [expect.stringMatching(/^hooks-activation-/), true],
     ]);
@@ -1668,6 +1803,8 @@ describe('Hosted Harness no-tool session', () => {
     ]);
   });
 
+  // 【補足】セッション削除が（活性化の失敗で）503 になっても、原因をログに出し、セッションは使える状態に
+  // 戻る（Hook 実行中フラグが解除される）こと、再度の DELETE は成功することを確認する。
   it('logs a failed Session deletion and keeps the Session usable', async () => {
     const { server, authorize } = await hookApp();
     vi.spyOn(
@@ -1687,6 +1824,8 @@ describe('Hosted Harness no-tool session', () => {
     );
     // The busy guards run before body validation, so an empty prompt shows
     // the deletion cleared its Hook flag.
+    // （使用中チェックは本文の検証より先に走るので、空のプロンプトが 400（本文不正）になることは、
+    //   削除処理が Hook フラグを解除したことを示している。もしフラグが残っていれば 409 になる。）
     const prompt = await authorize(
       supertest(server).post(`/session/${SESSION_ID}/prompt`),
     ).send({});
@@ -1702,6 +1841,11 @@ describe('Hosted Harness no-tool session', () => {
     // A plain Session (no hooks): the close reaches managed.close()
     // directly, so the boundary release fails inside it, after its finally
     // sealed the writer (review round 11, R11-3).
+    //
+    // 日本語
+    // Hook の無い素のセッション: close は直接 managed.close() に到達するので、境界の release はその内部で、
+    // finally が書き込み者（writer）を封印した後に失敗する（レビュー第 11 ラウンド、R11-3）。
+    // 【補足】ジャーナルが封印済みなら、そのセッションはもう書き込めない「死んだ」状態なので、登録から外すべき。
     const server = await app();
     const created = await headers(supertest(server).post('/session')).send({
       sessionId: SESSION_ID,
@@ -1723,6 +1867,8 @@ describe('Hosted Harness no-tool session', () => {
     // The sealed-but-rejected session is deregistered: a follow-up gets a
     // clean 404 instead of a stranded entry answering against a dead
     // journal. A retried DELETE does not re-run the release either.
+    // （封印済みで拒否されたセッションは登録解除される。後続のリクエストは、死んだジャーナルに対して応答する
+    //   取り残されたエントリではなく、きれいな 404 を受け取る。DELETE を再試行しても release は再実行されない。）
     const followUp = await authorize(
       supertest(server).delete(`/session/${SESSION_ID}`),
     );
@@ -1733,6 +1879,9 @@ describe('Hosted Harness no-tool session', () => {
   it('keeps the Session when the close rejected before the writer seal landed', async () => {
     // A pre-seal seal() rejection leaves the writer open: the Session must
     // stay registered so a retry can reach it (review round 13, R13-1).
+    // （封印前に seal() が拒否された場合、書き込み者は開いたまま。再試行が届くよう、セッションは登録された
+    //   ままでなければならない（レビュー第 13 ラウンド、R13-1）。）
+    // 【補足】直前のテストと対になっており、「封印が成立したか」で登録解除するかどうかが分かれることを確認する。
     const server = await app();
     const created = await headers(supertest(server).post('/session')).send({
       sessionId: SESSION_ID,
@@ -1753,6 +1902,7 @@ describe('Hosted Harness no-tool session', () => {
     expect(failed.body.code).toBe('managed_session_close_failed');
     // The pre-seal rejection keeps the Session: a follow-up DELETE reaches
     // the same entry and fails the same way instead of answering 404.
+    // （封印前の拒否ではセッションが残る。後続の DELETE は同じエントリに届き、404 ではなく同じように失敗する。）
     const followUp = await authorize(
       supertest(server).delete(`/session/${SESSION_ID}`),
     );
@@ -1760,6 +1910,8 @@ describe('Hosted Harness no-tool session', () => {
     expect(followUp.body.code).toBe('managed_session_close_failed');
   });
 
+  // 【補足】ランタイムが managed_runtime_owner_hold_pending（所有者が未完了の作業を保持中）で release を
+  // 拒否した場合、DELETE は汎用の close 失敗コードではなく hosted_hook_recovery_required を返すことを確認する。
   it('names a retained Hook hold when DELETE cannot release its owner', async () => {
     const { server, authorize, release } = await hookApp();
     release.mockImplementation(async () => {
@@ -1775,6 +1927,8 @@ describe('Hosted Harness no-tool session', () => {
     expect(failed.status).toBe(503);
     // The generic close code would hide that the Session is still attached
     // because its Hook owner holds unfinished work.
+    // （汎用の close コードでは、Hook の所有者が未完了の作業を保持しているためにセッションがまだアタッチされたまま
+    //   だという事実が隠れてしまう。）
     expect(failed.body.code).toBe('hosted_hook_recovery_required');
     const retry = await authorize(
       supertest(server).delete(`/session/${SESSION_ID}`),
@@ -1783,6 +1937,9 @@ describe('Hosted Harness no-tool session', () => {
     expect(retry.body.code).toBe('hosted_hook_recovery_required');
   });
 
+  // 【補足】DELETE が拒否されてセッションが生き残った場合、モニターのウェイク（自動起床）スケジューラ
+  // （HostedMonitorWakeScheduler）を閉じてはいけないことを確認する。domainEnablement.monitorRun で
+  // モニター機能を有効化し、拒否時は close が呼ばれず、2 回目の DELETE 成功時に 1 回だけ呼ばれることを見る。
   it('keeps the wake pump of a Session its refused DELETE kept alive', async () => {
     domainEnablement.monitorRun = true;
     const { server, authorize, release } = await hookApp(
@@ -1804,6 +1961,8 @@ describe('Hosted Harness no-tool session', () => {
     // The Session stays attached and fully served — and its wake pump with
     // it: tearing the scheduler down before the Hook close was known
     // terminal would leave the kept Session never delivering a wake turn.
+    // （セッションはアタッチされたまま完全に機能し、そのウェイクポンプも同様に残る。Hook の close が終端だと
+    //   分かる前にスケジューラを壊すと、残されたセッションは二度とウェイクターンを配信しなくなる。）
     expect(
       (await authorize(supertest(server).get(`/session/${SESSION_ID}/status`)))
         .status,
@@ -1816,6 +1975,10 @@ describe('Hosted Harness no-tool session', () => {
     expect(wakeClose).toHaveBeenCalledOnce();
   });
 
+  // 【補足】プロンプト受付時の調停（reconcile: フェンス中の Hook の状態をランタイムに問い合わせる処理）には
+  // 時間予算（budget）があり、ランタイムが応答しなくても（永遠に resolve しない Promise を返す）
+  // 30 秒後には打ち切って 409 hosted_turn_recovery_required を返すことを確認する。
+  // フェイクタイマー（vi.useFakeTimers）で時間を早送りして、実際に 30 秒待たずに検証している。
   it('bounds the prompt-gate reconcile so a stalled Runtime cannot hold the route', async () => {
     const { server, authorize } = await hookApp();
     const control = vi.mocked(HostedWorkspaceBroker.prototype.hookControl);
@@ -1841,6 +2004,7 @@ describe('Hosted Harness no-tool session', () => {
         .body.recoveryBlocked,
     ).toBe(true);
     // The poll that never answers: only the route's own budget can end it.
+    // （決して応答しないポーリング: これを終わらせられるのはルート自身の時間予算だけ。）
     let statusSeen!: () => void;
     const firstStatus = new Promise<void>((resolve) => {
       statusSeen = resolve;
@@ -1858,10 +2022,14 @@ describe('Hosted Harness no-tool session', () => {
     const prompt = [{ type: 'text', text: 'hello' }];
     // Only the reconcile budget's timer is faked — faking setImmediate too
     // would stall the request itself before the poll begins.
+    // （偽装するのは調停予算のタイマーだけ。setImmediate まで偽装すると、ポーリングが始まる前に
+    //   リクエスト自体が止まってしまう。）
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
       // A supertest request fires on the first then: attach it now or the
       // poll below would wait on a request that was never sent.
+      // （supertest のリクエストは最初の then が付いた時点で送信される。今 then を付けないと、下の
+      //   ポーリング待ちが、一度も送られていないリクエストを待ち続けることになる。）
       const posted = authorize(
         supertest(server).post(`/session/${SESSION_ID}/prompt`),
       )
@@ -1881,6 +2049,9 @@ describe('Hosted Harness no-tool session', () => {
     }
   });
 
+  // 【補足】調停中にプロンプトを送ったクライアントが切断（posted.abort()）した場合、その切断が
+  // 調停の中断理由（AbortSignal の reason）として伝わってログに出て、hooksBusy が解放されることを確認する。
+  // 解放されないと、予算が尽きるまで他のルート（DELETE など）が全て 409 で止められてしまう。
   it('ends the prompt-gate reconcile when the prompting client disconnects', async () => {
     const { server, authorize } = await hookApp();
     const control = vi.mocked(HostedWorkspaceBroker.prototype.hookControl);
@@ -1903,6 +2074,7 @@ describe('Hosted Harness no-tool session', () => {
     expect(fenced.status).toBe(503);
     // The poll that never answers: only the client's own disconnect ends the
     // reconcile ahead of its budget here.
+    // （決して応答しないポーリング: ここでは、予算より先に調停を終わらせられるのはクライアント自身の切断だけ。）
     let statusSeen!: () => void;
     const firstStatus = new Promise<void>((resolve) => {
       statusSeen = resolve;
@@ -1930,6 +2102,8 @@ describe('Hosted Harness no-tool session', () => {
     });
     // A supertest request fires on the first then: attach it before the
     // abort, or the poll below waits on a request that was never sent.
+    // （supertest のリクエストは最初の then で送信される。abort の前に then を付けておかないと、下の
+    //   ポーリング待ちが一度も送られていないリクエストを待つことになる。）
     const answered = posted.then(
       (response) => response,
       (cause: unknown) => cause,
@@ -1940,6 +2114,9 @@ describe('Hosted Harness no-tool session', () => {
     // The disconnect reaches the reconcile as its abort reason and is
     // logged, and the pass releases hooksBusy instead of holding every
     // other route at 409 for the rest of the budget.
+    // （切断は中断理由として調停に届いてログに残り、このパスは、予算の残り時間ずっと他のすべてのルートを
+    //   409 で止め続けるのではなく、hooksBusy を解放する。）
+    // 【補足】最後の DELETE が hosted_turn_active にならないことで、解放されたことを確かめている。
     await vi.waitFor(
       () => {
         expect(stderr.mock.calls.flat().join('\n')).toContain(
@@ -1955,6 +2132,10 @@ describe('Hosted Harness no-tool session', () => {
     expect(deleted.body?.code).not.toBe('hosted_turn_active');
   });
 
+  // 【補足】調停パスが保留中のレコードを処理し終えた後、クライアント切断で決着処理だけが取りこぼされた
+  // （＝保留中は何も無いのにセッションはブロックされたまま）ケース。次のプロンプトで関門が再び有効になり、
+  // 取りこぼした決着を再試行してパーク中のターンを cancelled で閉じ、プロンプトを受け付けることを確認する。
+  // 「保留中が無ければ何もしない」実装だと、セッションが永久にブロックされてしまう。
   it('retries a settle the reconcile pass dropped once nothing is pending', async () => {
     const { server, authorize, catalog, requests } = await hookApp();
     Object.assign(catalog, {
@@ -2028,6 +2209,12 @@ describe('Hosted Harness no-tool session', () => {
     // lands: the reconcile drains the pending records, but the aborted
     // signal drops the settle at its first checkpoint, leaving the Session
     // blocked with nothing pending.
+    //
+    // 日本語
+    // ポーリングの最初のレコードコミットが確定した瞬間にクライアントが切断する。調停は保留中のレコードを
+    // 処理し切るが、中断済みのシグナルが最初のチェックポイントで決着処理を取りやめるので、セッションは
+    // 保留中のものが何も無いままブロックされた状態になる。
+    // 【補足】commitExtensionRecord を spy し、hook_execution ドメインへの最初のコミット直後に abort する。
     let cut = false;
     let posted: supertest.Test | undefined;
     const commit = LocalManagedSessionAuthority.prototype.commitExtensionRecord;
@@ -2055,6 +2242,8 @@ describe('Hosted Harness no-tool session', () => {
       await answered;
       // Both the parked record and its marker must finish committing before
       // the next prompt, or the pending gate would re-arm on its own.
+      // （次のプロンプトの前に、パークされたレコードとそのマーカーの両方がコミットを終えていなければならない。
+      //   そうでないと、保留中の関門がそれ自体で再び有効になってしまい、「保留ゼロからの再試行」を検証できない。）
       await vi.waitFor(
         () => {
           expect(
@@ -2074,6 +2263,8 @@ describe('Hosted Harness no-tool session', () => {
     expect(blocked.body.recoveryBlocked).toBe(true);
     // The gate re-arms on the still-blocked Session, retries the dropped
     // settle, and the prompt is admitted rather than refused for life.
+    // （まだブロック中のセッションで関門が再び有効になり、取りこぼした決着を再試行して、プロンプトは
+    //   ずっと拒否されるのではなく受け付けられる。）
     await authorize(supertest(server).post(`/session/${SESSION_ID}/prompt`))
       .send({ prompt, promptId: randomUUID(), payloadDigest })
       .expect(202);
@@ -2106,6 +2297,9 @@ describe('Hosted Harness no-tool session', () => {
     ).expect(204);
   });
 
+  // 【補足】フェンス中のセッションでも、本文が不正なプロンプトは調停（ランタイムへの hook-status 問い合わせや
+  // 決着の書き込み）を行う前に 400 invalid_hosted_prompt で即座に返すことを確認する。
+  // 不正なリクエストのたびに高コストな調停が走るのを防ぐため。
   it('answers an invalid prompt on a fenced Session without reconciling first', async () => {
     const { server, authorize, requests } = await hookApp();
     const control = vi.mocked(HostedWorkspaceBroker.prototype.hookControl);
@@ -2136,6 +2330,7 @@ describe('Hosted Harness no-tool session', () => {
     expect(rejected.body.code).toBe('invalid_hosted_prompt');
     // A request the validation refuses never pays a Runtime poll or a
     // durable settle write.
+    // （検証で拒否されるリクエストが、ランタイムへのポーリングや永続的な決着書き込みのコストを払うことはない。）
     expect(statusPolls()).toBe(before);
     const transcript = await authorize(
       supertest(server).get(`/session/${SESSION_ID}/transcript`),
@@ -2147,6 +2342,11 @@ describe('Hosted Harness no-tool session', () => {
     ).toHaveLength(0);
   });
 
+  // 【補足】Hook カタログの動的な差し替え（POST /session/:id/hooks/registrations）の検証。
+  //   - clientId の無いリクエストは 404（セッションに紐づかない操作は拒否）
+  //   - expectedRevision（楽観的ロック: 期待する現在のリビジョン）が合えば 200 でリビジョン 2 に更新
+  //   - GET /hooks の応答に Hook の config（コマンド内容など）を含めない（情報漏えい防止）
+  //   - 古い expectedRevision: 0 の別操作は 409（同時更新の競合検出）
   it('pins dynamic Hook revisions and rejects unscoped operations', async () => {
     const { server, authorize } = await hookApp();
     const operationId = randomUUID();

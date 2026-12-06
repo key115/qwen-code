@@ -18,6 +18,12 @@ import type { Config } from '../config/config.js';
 import { summarizeToolOutput } from './summarizer.js';
 import { runLogger } from './runLogger.js';
 
+// 【補足】このファイルの役割: summarizer.ts の summarizeToolOutput() のテスト。
+// ツールの出力（シェルコマンドの長い出力など）が長すぎるとき、軽量モデルに要約させて短くする。
+// tools/shell.ts から呼ばれる。テキストが短ければ（文字数 < 最大出力トークン数 2000）モデルを呼ばずにそのまま返し、
+// 要約に失敗した場合も元のテキストを返す（要約はベストエフォートで、失敗してもツール結果は失わない）。
+// Config をモックし、モデルプロバイダー管理（getModelProviderManager）の select（用途に応じたモデル選択）と
+// inference（推論実行）を差し替えて、LLM を呼ばずにリクエスト内容を検証する。
 describe('summarizeToolOutput', () => {
   let select: Mock;
   let inference: Mock;
@@ -25,6 +31,7 @@ describe('summarizeToolOutput', () => {
   const abortSignal = new AbortController().signal;
   const model = { key: 'lite', source: 'qwen-provider', limits: {} };
 
+  // 【補足】inference の戻り値を、完了時に text ブロック 1 つを返すストリーミング応答風のオブジェクトに設定するヘルパー。
   const respond = (text: string) =>
     inference.mockResolvedValue({
       completed: Promise.resolve({ blocks: [{ type: 'text', text }] }),
@@ -53,6 +60,8 @@ describe('summarizeToolOutput', () => {
     expect(select).not.toHaveBeenCalled();
   });
 
+  // 【補足】長文（約 5000 文字）では purpose: 'summary' でモデルを選び、maxTokens 2000 で推論し、
+  // プロンプトに元テキストが引用符付きで埋め込まれることを確認する。
   it('summarizes long text through the summary purpose', async () => {
     const longText = 'This is a very long text.'.repeat(200);
     respond('This is a summary.');

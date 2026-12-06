@@ -16,10 +16,25 @@ import {
   configurePATHWindows,
 } from './pathConfigWindows.js';
 
+// 【補足】このファイルの役割: pathConfigWindows.ts の configurePATHWindows() と
+// broadcastSettingChange() の単体テスト。Windows のユーザー PATH（HKCU\Environment の Path）に
+// qwen の bin dir を追加する処理を、reg.exe / rundll32.exe を実際に起動せずに検証する。
+// configurePATHWindows() は qwen/operations.ts からインストール時・`qwen configure-path` 時に呼ばれる。
+// 主な観点:
+// - 既存 PATH（Unicode 文字・%変数%・値の型 REG_SZ/REG_EXPAND_SZ）を壊さずに追記すること
+// - 読み取りに失敗したら絶対に書き込まないこと（既存 PATH 消失の防止）
+// - cmd.exe や PowerShell の Add-Type を使わないこと（企業端末の制限モード対策）
+// - reg.exe のタイムアウト時に再試行すること
+
+// 【補足】vi.mock はモジュールを丸ごとモック実装に差し替える（ファイル先頭に巻き上げられる）。
+// execFileSync をモック化して、各テストで reg.exe / rundll32.exe の振る舞いを自由に再現する。
 vi.mock('node:child_process', () => ({
   execFileSync: vi.fn(),
 }));
 
+// 【補足】@qwen-code/core 全体を読み込むと重いため、使う 2 つだけを差し替える。
+// isInBundledMode() は「Bun でバンドルされた単体実行ファイルとして動いているか」を返し、
+// broadcastSettingChange() の通知方法の分岐に使われる。
 vi.mock('@qwen-code/core', () => ({
   isInBundledMode: vi.fn(),
   runLogger: {
@@ -30,6 +45,7 @@ vi.mock('@qwen-code/core', () => ({
 const execFileSyncMock = vi.mocked(execFileSync);
 
 describe('configurePATHWindows', () => {
+  // 【補足】各テストの前にモックの呼び出し履歴と実装をリセットし、既定は非バンドル（Node 実行）にする。
   beforeEach(() => {
     execFileSyncMock.mockReset();
     vi.mocked(isInBundledMode).mockReturnValue(false);
@@ -38,6 +54,13 @@ describe('configurePATHWindows', () => {
   it.each(['REG_SZ', 'REG_EXPAND_SZ'])(
     'preserves existing Unicode paths and %variables% for %s across repeated installs',
     async (type) => {
+      // 【補足】疑似レジストリのシナリオ:
+      // 1. `reg export` が呼ばれたら、現在の value を指定の型（文字列 or hex(2)）で .reg ファイルに書く。
+      // 2. `reg add` が呼ばれたら、/t の型が元の型と同じであることを確認し、/d の値で value を更新する。
+      // 3. 1 回目の configurePATHWindows は追記して modified=true、2 回目以降は登録済みなので false。
+      // 4. rebroadcast: true のときだけ、登録済みでも変更通知（rundll32.exe）を送り直す。
+      // 結果として export 4 回・add 1 回・通知 2 回（初回追記時 + rebroadcast 時）になるはず。
+      // export に使った一時ファイルがすべて削除済みであることも確認する。
       const initial = 'C:\\Users\\中文用户\\Python😀;"%USERPROFILE%\\tools";';
       const installDir = 'C:\\Users\\中文用户\\.qwen\\bin\\qwen';
       let value = initial;
@@ -62,6 +85,7 @@ describe('configurePATHWindows', () => {
               'utf16le',
             ),
           );
+          // 【補足】標準出力は（ローカライズされた）メッセージに過ぎず、解析には使われないことを示す。
           return 'localized stdout is not registry data';
         }
         if (String(file) === 'reg.exe' && argv[0] === 'add') {
@@ -96,6 +120,8 @@ describe('configurePATHWindows', () => {
   it.each(['access failure', 'malformed export'])(
     'does not write PATH after %s',
     async (failure) => {
+      // 【補足】reg.exe がアクセス拒否で失敗した場合や、エクスポート結果が不正な形式の場合は、
+      // skipReason: 'error' を返し、`reg add` による書き込みを一切行わないことを確認する。
       execFileSyncMock.mockImplementation((_file, args) => {
         const argv = args as string[];
         if (failure === 'access failure')
@@ -115,6 +141,9 @@ describe('configurePATHWindows', () => {
     },
   );
 
+  // 【補足】正常系: PATH を追記し、rundll32.exe で変更通知を送ること。そのうえで cmd.exe・
+  // PowerShell・Add-Type を一切呼び出していないことを確認する（制約付き言語モードの端末で失敗するため）。
+  // ユーザー名に空白や漢字を含むインストール先でも動くことも併せて検証している。
   it('updates user PATH and broadcasts without PowerShell Add-Type', async () => {
     execFileSyncMock.mockImplementation((file, args) => {
       const argv = (args as string[]) ?? [];
@@ -166,6 +195,10 @@ describe('configurePATHWindows', () => {
     ).toBe(false);
   });
 
+  // 【補足】Bun バンドル実行時の通知: 自分自身（process.execPath）を Bun として子プロセス起動し、
+  // SendMessageTimeoutW を呼ぶスクリプトを --eval で実行する。空の bunfig.toml を置いた一時 cwd、
+  // .env を読まない・パッケージを自動インストールしない・最小限の環境変数・2 秒のタイムアウトで
+  // 隔離されていること、終了後に一時ディレクトリが削除されていることを確認する。
   it('runs a bounded notification in an isolated Bun child', () => {
     vi.mocked(isInBundledMode).mockReturnValue(true);
     let cwd = '';
@@ -197,6 +230,8 @@ describe('configurePATHWindows', () => {
     expect(existsSync(cwd)).toBe(false);
   });
 
+  // 【補足】Bun の子プロセスによる通知が失敗（タイムアウト）したら、従来の rundll32.exe 方式に
+  // フォールバックすること。
   it('keeps the legacy notification when the native child fails', () => {
     vi.mocked(isInBundledMode).mockReturnValue(true);
     execFileSyncMock.mockImplementationOnce(() => {
@@ -213,6 +248,8 @@ describe('configurePATHWindows', () => {
     );
   });
 
+  // 【補足】変更通知はベストエフォート。通知が失敗しても PATH の書き込み自体は成功扱い
+  // （modified: true）にすること。通知が届かなくても次回ログオン時には反映されるため。
   it('keeps PATH update successful when environment broadcast fails', async () => {
     execFileSyncMock.mockImplementation((file, args) => {
       const argv = (args as string[]) ?? [];
@@ -241,6 +278,8 @@ describe('configurePATHWindows', () => {
     });
   });
 
+  // 【補足】reg.exe は起動直後などに一時的なタイムアウト（ETIMEDOUT）を起こすことがあるため、
+  // 1 回目が ETIMEDOUT でも再試行して成功すること（export が 2 回呼ばれる）を確認する。
   it('retries reg export on a transient ETIMEDOUT then succeeds', async () => {
     let queryAttempts = 0;
     execFileSyncMock.mockImplementation((file, args) => {
@@ -278,6 +317,8 @@ describe('configurePATHWindows', () => {
     expect(queryAttempts).toBe(2);
   });
 
+  // 【補足】ETIMEDOUT が続く場合は最大 3 回で諦め、例外を投げずに skipReason: 'error' と
+  // エラーメッセージを返すこと（インストール全体は失敗させない）。
   it('reports error after reg export exhausts all retries on ETIMEDOUT', async () => {
     execFileSyncMock.mockImplementation((file, args) => {
       const argv = (args as string[]) ?? [];

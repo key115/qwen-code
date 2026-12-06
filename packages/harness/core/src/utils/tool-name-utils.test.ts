@@ -6,10 +6,20 @@
  */
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
+// 【補足】このファイルの役割: ./tool-name-utils.ts の sanitizeToolName() / getOriginalToolName() の単体テスト。
+// OpenAI / Anthropic / Gemini の API はツール（関数）名に `^[a-zA-Z0-9_-]{1,64}$` という制約を課す。
+// MCP サーバー由来のツール名は `.` や `/` を含んだり 64 文字を超えたりするため、送信前に名前を変換し、
+// モデルからツール呼び出しが返ってきたら元の名前へ逆引きする必要がある。
+// 変換時は不正文字を '_' に置換・64 文字に切り詰め、変換が起きた場合は衝突回避のため 6 文字の base36 ハッシュを付ける。
+// 呼び出し元: packages/harness/core/src/protocol/provider/request-converter.ts、qoder/tools/function-declarations.ts。
+
 describe('tool-name-utils', () => {
   let sanitizeToolName: typeof import('./tool-name-utils.js').sanitizeToolName;
   let getOriginalToolName: typeof import('./tool-name-utils.js').getOriginalToolName;
 
+  // 【補足】正引き/逆引きの対応表はモジュールレベルの Map（グローバル状態）に保持される。
+  // テスト間で対応表が混ざらないよう、vi.resetModules() でモジュールキャッシュを捨てて毎回 import し直す。
+  // `typeof import('./x.js').fn` は「動的 import したモジュールの fn の型」を表す TypeScript の型記法。
   beforeEach(async () => {
     vi.resetModules();
     const mod = await import('./tool-name-utils.js');
@@ -56,6 +66,7 @@ describe('tool-name-utils', () => {
     expect(first).toBe(second);
   });
 
+  // 【補足】変換不要な短い名前の「そのまま」対応が、別の長い名前の変換によって消されないことを確認する。
   it('short identity mapping survives unrelated long-name sanitization', () => {
     const shortName = 'foo_bar';
     expect(sanitizeToolName(shortName)).toBe(shortName);
@@ -75,6 +86,12 @@ describe('tool-name-utils', () => {
     // Now feed in a literal name that already equals the hashed wire form.
     // Without the identity-branch collision check, this would overwrite the
     // reverse mapping and silently break reverse lookup for hashedOriginal.
+    //
+    // 日本語
+    // 次に、ハッシュ付きの送信用名（wire form）とまったく同じ文字列の名前を入力する。
+    // 「そのまま使う」分岐に衝突チェックが無いと、逆引き表を上書きしてしまい、
+    // hashedOriginal の逆引きが黙って壊れる。
+    // 【補足】期待動作: 衝突した側には別のハッシュ付き名が割り当てられ、両方とも正しく逆引きできる。
     const colliding = sanitized;
     const collidingSanitized = sanitizeToolName(colliding);
     expect(collidingSanitized).not.toBe(sanitized);
@@ -82,6 +99,8 @@ describe('tool-name-utils', () => {
     expect(getOriginalToolName(collidingSanitized)).toBe(colliding);
   });
 
+  // 【補足】64 文字で単純に切り詰めると同じ接頭辞を持つ長い名前同士が同一名になってしまう。
+  // ハッシュ接尾辞によって区別され、それぞれ元の名前へ逆引きできることを確認する（下の 50 件のテストも同趣旨）。
   it('produces distinct sanitized names for two long names sharing a long prefix', () => {
     const prefix = 'x'.repeat(80);
     const nameA = prefix + '_aaa';

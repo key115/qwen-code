@@ -11,6 +11,15 @@ import { constants, type Stats } from 'node:fs';
 import * as os from 'node:os';
 import { spawnAsync } from './shell-utils.js';
 
+// 【補足】このファイルの役割: security.ts の isDirectorySecure() のテスト。
+// この関数は、システムポリシー（管理者が配置する設定）用ディレクトリが第三者に改ざんされない
+// 権限になっているかを確認し、{ secure, reason } を返す。
+//   - Windows: PowerShell の Get-Acl で ACL を調べ、一般ユーザーグループに書き込み権限があれば危険
+//   - POSIX（Linux/macOS）: 所有者が root（uid 0）で、グループ／その他に書き込み権限が無いこと
+//   - ディレクトリが存在しない（ENOENT）場合は「読み込むものが無い」ので安全扱い
+// 【補足】現時点でこのパッケージ内に本番コードの呼び出し元は見当たらない（Grep 結果）。
+// fs / os / spawnAsync をすべてモックにして、OS の権限状態を自由に再現している。
+
 vi.mock('node:fs/promises');
 vi.mock('node:fs');
 vi.mock('node:os');
@@ -57,6 +66,7 @@ describe('isDirectorySecure', () => {
     );
   });
 
+  // 【補足】PowerShell が使えないなど確認自体ができない場合は、安全側に倒して secure=false（fail closed）。
   it('returns secure=false on Windows if spawnAsync fails', async () => {
     vi.spyOn(os, 'platform').mockReturnValue('win32');
 
@@ -115,7 +125,7 @@ describe('isDirectorySecure', () => {
     vi.mocked(fs.stat).mockResolvedValue({
       isDirectory: () => true,
 
-      uid: 1000, // Non-root
+      uid: 1000, // Non-root （root 以外の所有者）
 
       mode: 0o755,
     } as unknown as Stats);
@@ -129,6 +139,9 @@ describe('isDirectorySecure', () => {
     );
   });
 
+  // 【補足】node:fs をモック化しているため constants（権限ビットの定数）は実値を持たない。
+  // テストごとに S_IWGRP（グループ書き込み）/ S_IWOTH（その他書き込み）を Object.assign で設定し、
+  // 検査対象のビットだけが有効になるようにしている。
   it('returns secure=false if writable by group (020) on POSIX', async () => {
     vi.spyOn(os, 'platform').mockReturnValue('linux');
     Object.assign(constants, { S_IWGRP: 0o020, S_IWOTH: 0 });
@@ -138,7 +151,7 @@ describe('isDirectorySecure', () => {
 
       uid: 0,
 
-      mode: 0o775, // rwxrwxr-x (group writable)
+      mode: 0o775, // rwxrwxr-x (group writable) （グループが書き込み可能）
     } as unknown as Stats);
 
     const result = await isDirectorySecure('/some/path');
@@ -159,7 +172,7 @@ describe('isDirectorySecure', () => {
 
       uid: 0,
 
-      mode: 0o757, // rwxr-xrwx (others writable)
+      mode: 0o757, // rwxr-xrwx (others writable) （その他ユーザーが書き込み可能）
     } as unknown as Stats);
 
     const result = await isDirectorySecure('/some/path');
@@ -180,7 +193,7 @@ describe('isDirectorySecure', () => {
 
       uid: 0,
 
-      mode: 0o755, // rwxr-xr-x
+      mode: 0o755, // rwxr-xr-x （所有者のみ書き込み可能＝安全）
     } as unknown as Stats);
 
     const result = await isDirectorySecure('/some/path');

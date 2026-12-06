@@ -7,6 +7,14 @@
 import { vi, describe, it, expect, afterEach, beforeEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 
+// 【補足】このファイルの役割: リリース用スクリプト（scripts/get-release-version.js、
+// scripts/generate-changelog.js など）が共有するユーティリティ scripts/lib/release-helpers.js の
+// ユニットテスト。対象は、コマンドライン引数の解析（getArgs）、JSON 読み込み（readJson）、
+// バージョン形式の検証（validateVersion）、「GitHub Release が無い」という想定内エラーの判定
+// （isExpectedMissingGitHubRelease）。
+// 【補足】vi.mock('node:fs') でモジュール全体を自動モック（全関数が何もしない偽物）に置き換える。
+// vitest は vi.mock を import より前に巻き上げて（hoist）実行するので、上の readFileSync も、
+// release-helpers.js 内部で使われる readFileSync もモックになる。実ファイルを読まずに済む。
 vi.mock('node:fs');
 
 import {
@@ -16,6 +24,9 @@ import {
   isExpectedMissingGitHubRelease,
 } from '../lib/release-helpers.js';
 
+// 【補足】getArgs は process.argv（グローバル）を直接読むため、各テストで argv を差し替え、
+// afterEach で元に戻して他のテストへ影響しないようにしている。`--key=value` は文字列、
+// `--flag` は true になり、`--` で始まらない引数は無視される。
 describe('getArgs', () => {
   const originalArgv = process.argv;
 
@@ -53,6 +64,9 @@ describe('getArgs', () => {
   });
 });
 
+// 【補足】readJson: readFileSync のモックが返す文字列を JSON.parse すること、'utf-8' 指定で
+// 読むこと、読み込みエラーを握りつぶさずそのまま投げることを確認する。
+// resetAllMocks で前のテストが設定した戻り値・実装を毎回消す。
 describe('readJson', () => {
   beforeEach(() => {
     vi.resetAllMocks();
@@ -72,6 +86,9 @@ describe('readJson', () => {
   });
 });
 
+// 【補足】validateVersion(version, formatKey, name): formatKey（'X.Y.Z' など）に対応する正規表現に
+// version が合わなければ「Invalid <name>: ... Must be in <format> format.」で例外を投げる。
+// 未知の formatKey の場合も、黙って通さず例外にすることを確認している。
 describe('validateVersion', () => {
   it('accepts a valid X.Y.Z version', () => {
     expect(() => validateVersion('1.2.3', 'X.Y.Z', 'test')).not.toThrow();
@@ -102,6 +119,10 @@ describe('validateVersion', () => {
   });
 });
 
+// 【補足】isExpectedMissingGitHubRelease: `gh release view` などの子プロセスが失敗したとき、
+// それが「Release がまだ存在しない」という想定内の失敗かを判定する。メッセージ・stderr・stdout
+// （子プロセスのエラーでは Buffer の場合がある）のいずれかに「not found」系の文言があれば true。
+// 呼び出し側は true なら新規作成などへ進み、false なら本当のエラーとして扱う【推測】。
 describe('isExpectedMissingGitHubRelease', () => {
   it('returns true when message contains "release not found"', () => {
     const error = new Error('release not found');

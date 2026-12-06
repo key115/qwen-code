@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Hosted ハーネスセッションが要求を拒否するとき、HTTP 応答の code に加えて
+// 「なぜ拒否したか」を表す reason（例: restore_blocked / turn_unsettled / activation_inactive /
+// mcp_operations_pending / writes_stopped）を正しく名付けて返すことを検証するテスト。
+// reason が無いと、呼び出し側（コントロールプレーン）は 409 hosted_turn_recovery_required を見ても
+// 「待てば直るのか、リカバリー操作が必要なのか」を区別できず、運用ログからも原因が追えない。
+// 最後のテストでは、デーモンのアクセスログ（server/access-log.ts）にも code / reason が記録されることを確認する。
+// 共通の土台（app / mcpApp / hookApp / state 等）は hosted-harness-session.test-helper.ts。
 import {
   BOOT_ID,
   PROMPT_ID,
@@ -44,6 +51,9 @@ import { HostedToolRecoveryRequiredError } from './hosted-workspace-tool-turn.js
 import * as stdio from '../utils/stdioHelpers.js';
 
 describe('Hosted Harness refusal reasons', () => {
+  // 【補足】各テストの前に、ディスパッチゲートのリセット・一時ディレクトリの作成・モデルモックの初期化
+  // （常に 'hello back' を返す）・書き込み可能チェックの成功化・ファイル履歴の空応答化を行う。
+  // 他のテストファイルと違い共通セットアップ関数を使わず、ここで個別に用意している。
   beforeEach(async () => {
     resetManagedRuntimeDispatchGatesForTest();
     state.root = await mkdtemp(path.join(tmpdir(), 'hosted-harness-test-'));
@@ -67,11 +77,13 @@ describe('Hosted Harness refusal reasons', () => {
       recursive: true,
       force: true,
       // A wake pump's final writes can still be in flight at teardown.
+      // 後片付けの時点でも、ウェイクポンプ（起床処理）の最後の書き込みがまだ進行中のことがある（ので削除を再試行する）。
       maxRetries: 5,
       retryDelay: 100,
     });
   });
 
+  // 【補足】files プロファイルのセッションを作成してすぐ削除し、コールドロード用のジャーナルだけを残すヘルパー。
   async function createAndDetach() {
     const server = await app(true);
     const created = await headers(supertest(server).post('/session')).send({
@@ -89,6 +101,12 @@ describe('Hosted Harness refusal reasons', () => {
   // missing guard: protocol 1 commits one effects phase and stays with the
   // files profile, protocol 2 only admits the profiles the Harness contract
   // lists.
+  //
+  // 日本語
+  // Shell セッションを既定では退役（retire）できない理由はライフサイクルプロトコルにある。だから拒否応答は
+  // 単なるガード漏れのように見えるのではなく、自らの理由を名乗る必要がある: プロトコル 1 は 1 回の副作用フェーズを
+  // コミットし files プロファイルに留まる。プロトコル 2 はハーネス契約が列挙するプロファイルしか受け付けない。
+  // 【補足】どちらの組み合わせ違いも 409 hosted_lifecycle_profile_unavailable という専用コードで返ることを確認する。
   it('names a lifecycle protocol the Session profile is not admitted for', async () => {
     const server = await app(true);
     const load = (toolProfile: string, lifecycleProtocolVersion: 1 | 2) =>
@@ -103,19 +121,27 @@ describe('Hosted Harness refusal reasons', () => {
       });
     // files/1 is a real profile, but the contract admits only shell/1 and
     // mcp/1 for protocol 2.
+    // files/1 は実在するプロファイルだが、契約はプロトコル 2 には shell/1 と mcp/1 しか認めない。
     const v2 = await load('hosted-workspace-files/1', 2);
     expect(v2.status).toBe(409);
     expect(v2.body.code).toBe('hosted_lifecycle_profile_unavailable');
     // shell/1 is a lifecycle-v2 profile, but protocol 1 stays with files/1.
+    // shell/1 はライフサイクル v2 用のプロファイルだが、プロトコル 1 は files/1 に留まる。
     const v1 = await load('hosted-workspace-shell/1', 1);
     expect(v1.status).toBe(409);
     expect(v1.body.code).toBe('hosted_lifecycle_profile_unavailable');
   });
 
+  // 【補足】コールドロード時、復元バンドル（restore bundle: ジャーナルから状態を復元するための情報）が
+  // blocked なら、409 hosted_turn_recovery_required + reason restore_blocked を返し、
+  // stderr にも basis と through（どこまでのシーケンスか）を含むログを出すことを確認する。
   it('names a blocked restore bundle on a cold load', async () => {
     await createAndDetach();
     // A blocked bundle without a basis must carry both refs null
     // (assertManagedSessionRestoreBundle); throughSequence is always set.
+    // 基準（basis）を持たない blocked バンドルは、両方の ref が null でなければならない
+    // （assertManagedSessionRestoreBundle の検証）。throughSequence は常に設定される。
+    // 【補足】as never は型検査を黙らせるための強制キャスト。テスト用の部分的なオブジェクトを渡すために使う。
     vi.spyOn(
       LocalManagedSessionAuthority.prototype,
       'restoreBundle',
@@ -144,6 +170,10 @@ describe('Hosted Harness refusal reasons', () => {
     log.mockRestore();
   });
 
+  // 【補足】ジャーナルへの追記の確認応答（ack）が失われたが、実際には書き込めていた（landed）場合、
+  // ターンは正常に完了し、recoveryBlocked にならないことを確認する。
+  // state.appendFault は test-helper が用意した「追記に障害を注入するフック」。1 回目だけ、実際に append した後で
+  // ManagedSessionAppendUnsettledError を投げ、settleAppend（結果照会）は 'landed' を返すようにしている。
   it('finishes a turn whose lost journal acknowledgement then settles', async () => {
     const server = await app(true);
     const created = await headers(supertest(server).post('/session')).send({
@@ -157,6 +187,7 @@ describe('Hosted Harness refusal reasons', () => {
     state.appendFault = async (journal, records, append) => {
       if (resumed) return false;
       resumed = true;
+      // 【補足】ジャーナルハンドルの型に settleAppend を一時的に足したインターセクション型（&）でキャストし、差し替えている。
       (
         journal as LocalJsonlManagedSessionJournalHandle & {
           settleAppend?: () => Promise<'landed' | 'absent'>;
@@ -187,6 +218,9 @@ describe('Hosted Harness refusal reasons', () => {
     );
   });
 
+  // 【補足】追記が「フェンスされた」（ManagedSessionJournalFencedError: 別の書き手にジャーナルの先頭を奪われた）
+  // 場合は、結果が確定的に書けないので、ターンを recoveryBlocked で止めることを確認する。
+  // 1 回目の書き込みは通し、2 回目以降でフェンスエラーを投げる。
   it('blocks a turn whose journal append is fenced', async () => {
     const server = await app(true);
     const created = await headers(supertest(server).post('/session')).send({
@@ -223,6 +257,8 @@ describe('Hosted Harness refusal reasons', () => {
     );
   });
 
+  // 【補足】未決着のターンが残ったまま（parkBlockedTextTurn で用意）のセッションを、リカバリーフラグ無しで
+  // コールドロードすると、reason turn_unsettled で拒否されることを確認する。
   it('names an unsettled turn on a bare cold load', async () => {
     await parkBlockedTextTurn(true);
     const server = await app(true);
@@ -234,6 +270,10 @@ describe('Hosted Harness refusal reasons', () => {
     expect(loaded.body.reason).toBe('turn_unsettled');
   });
 
+  // 【補足】ファイル巻き戻し（undo / rewind）の途中でワーカーが落ちた場合、未完了の undo マーカーが残り、
+  // 次のコールドロードが reason undo_unsettled で拒否されることを確認する。
+  // 手順: write_file ツールを 1 回実行するターンを完了 → rewind 時に Broker が失敗（worker gone）して 503 →
+  // detach → 別サーバーで load → 409 hosted_file_history_recovery_required / undo_unsettled。
   it('names an unsettled undo on a cold load', async () => {
     vi.spyOn(HostedWorkspaceBroker.prototype, 'warm').mockResolvedValue();
     vi.spyOn(HostedWorkspaceBroker.prototype, 'acquire').mockResolvedValue();
@@ -328,6 +368,8 @@ describe('Hosted Harness refusal reasons', () => {
     );
     // The worker dies mid-undo: the marker must stay so the next load still
     // refuses to settle a Shell the history never finished.
+    // ワーカーが undo の途中で落ちる: 履歴の処理が完了しなかった Shell を次の load でも決着させないよう、
+    // マーカーは残っていなければならない。
     control.mockImplementation(async (operation) =>
       operation.action === 'rewind'
         ? Promise.reject(new Error('worker gone'))
@@ -353,6 +395,8 @@ describe('Hosted Harness refusal reasons', () => {
     expect(loaded.body.reason).toBe('undo_unsettled');
   });
 
+  // 【補足】セッションのアクティベーション（このワーカーが書き手である期間）が draining（明け渡し中）のとき、
+  // プロンプトは reason activation_inactive で拒否されることを確認する。currentActivation ゲッターをスパイで偽装する。
   it('names an inactive activation on a prompt refusal', async () => {
     const server = await app(true);
     const created = await headers(supertest(server).post('/session')).send({
@@ -382,6 +426,7 @@ describe('Hosted Harness refusal reasons', () => {
     await headers(supertest(server).delete(`/session/${SESSION_ID}`));
   });
 
+  // 【補足】未決着の MCP 操作が残っているとき、プロンプトは reason mcp_operations_pending で拒否される。
   it('names pending MCP operations on a prompt refusal', async () => {
     const { server, authorize } = await mcpApp();
     const pending = vi
@@ -404,6 +449,7 @@ describe('Hosted Harness refusal reasons', () => {
     );
   });
 
+  // 【補足】同じ条件で、MCP 操作ゲート（/mcp/operations）も reason mcp_operations_pending を返す。
   it('names pending MCP operations on the operations gate', async () => {
     const { server, authorize } = await mcpApp();
     const pending = vi
@@ -425,6 +471,8 @@ describe('Hosted Harness refusal reasons', () => {
     );
   });
 
+  // 【補足】未決着のフック（Hook）操作があるときは、プロンプトとファイル巻き戻しの両方が
+  // reason hook_operations_pending で拒否される。
   it('names pending Hook operations on prompt and rewind refusals', async () => {
     const { server, authorize } = await hookApp();
     const pending = vi
@@ -453,6 +501,8 @@ describe('Hosted Harness refusal reasons', () => {
     );
   });
 
+  // 【補足】一方、フックの実行が進行中（busy）なだけの場合は、別コード hosted_hook_operation_active を返し、
+  // reason は付けない（リカバリー不要で、待てば解消する状態のため）。
   it('leaves reason off the Hook busy code on a rewind refusal', async () => {
     const { server, authorize } = await hookApp();
     vi.spyOn(
@@ -469,6 +519,12 @@ describe('Hosted Harness refusal reasons', () => {
     await headers(supertest(server).delete(`/session/${SESSION_ID}`));
   });
 
+  // 【補足】拒否の分岐（code / reason）がデーモンのアクセスログにも記録されることを確認する。
+  // app() ヘルパーを使わず、express アプリにアクセスログ・ハーネス契約ミドルウェア・セッションルートを
+  // 実際の順序で組み立て、ロガーをモックにして warn の呼び出し内容を検証する。確認するのは次の 3 種類:
+  // 1. ルート自体の 409（workspace_not_writable）
+  // 2. 契約ミドルウェアによる拒否（ブート ID 不一致 = hosted_harness_generation_mismatch）
+  // 3. リカバリーの引き継ぎ拒否（hosted_turn_recovery_declined / checkpoint_blocked）
   it('records the refusal branch in the daemon access log', async () => {
     const logger = {
       info: vi.fn(),
@@ -489,6 +545,7 @@ describe('Hosted Harness refusal reasons', () => {
       flush: vi.fn(async () => {}),
       close: vi.fn(async () => {}),
     };
+    // 【補足】ミドルウェアは登録順に実行される。アクセスログを最初に入れることで、後段のどこで拒否されても記録できる。
     const result = express();
     installAccessLogMiddleware(result, logger);
     result.use(express.json());
@@ -525,6 +582,10 @@ describe('Hosted Harness refusal reasons', () => {
     );
     // The contract middleware's rejections ride the same locals (R1-21):
     // a generation skew is tagged with its code just like a route 409.
+    //
+    // 日本語
+    // 契約ミドルウェアによる拒否も同じ locals（res.locals）を通る（R1-21）: 世代の食い違い（generation skew）は
+    // ルートの 409 と同様にそのコードでタグ付けされる。
     const mismatched = await supertest(result)
       .post(`/session/${SESSION_ID}/load`)
       .set('X-Qwen-Harness-Protocol-Version', '1')
@@ -541,6 +602,10 @@ describe('Hosted Harness refusal reasons', () => {
     );
     // Declined takeovers stamp the locals too (R3-1): the body reason rides
     // through to the access log instead of vanishing between the body and it.
+    //
+    // 日本語
+    // 引き継ぎ（takeover）の拒否も locals にスタンプする（R3-1）: 応答本文の reason が本文とログの間で消えずに、
+    // アクセスログまで届く。
     const DECLINE_SESSION = '55555555-5555-4555-8555-555555555555';
     const declineCreated = await headers(
       supertest(result).post('/session'),
@@ -579,6 +644,11 @@ describe('Hosted Harness refusal reasons', () => {
     // R3-1's stamp needs a shape that still declines: a durably blocked
     // checkpoint verdict keeps its typed terminal (`checkpoint_blocked`)
     // where the journal-only park above now settles (#13847).
+    //
+    // 日本語
+    // R3-1 のスタンプを確認するには、依然として拒否される形が必要: 永続的に blocked なチェックポイント判定は
+    // 型付きの終端理由（`checkpoint_blocked`）を保つ。一方、上のジャーナルのみのパーク（park）は現在では決着する（#13847）。
+    // 【補足】harnessRunAuthorization（リカバリー実行の可否判定）をスパイで blocked にして、拒否を再現している。
     const blockedVerdict = {
       status: 'blocked',
       reason: 'opaque_state',

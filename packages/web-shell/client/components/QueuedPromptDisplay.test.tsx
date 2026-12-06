@@ -10,6 +10,18 @@ import {
 import { getTranslator } from '../i18n';
 import { QueuedPromptDisplay, type QueuedPrompt } from './QueuedPromptDisplay';
 
+// 【補足】このファイルの役割: QueuedPromptDisplay（エージェントの応答中にユーザーが送ったプロンプトの
+// 送信待ちキューを入力欄の上に一覧表示するコンポーネント。components/ComposerStatusStack.tsx から描画される）
+// の単体テスト。表示文言は zh-CN の翻訳（getTranslator('zh-CN')）で検証している。
+// 主な検証観点:
+// 1. 表示: 空なら何も出さない / テキスト・画像サムネイル・添付ファイルの並び / 安全でない画像 data URI を出さない
+// 2. 状態ラベル: サーバー側キュー済み（serverState）・ターン途中挿入待ち（midTurnState）・送信中のスピナー
+// 3. ボタンの出し分けと有効/無効: 挿入（insert）・今すぐ送信（send-now）・削除・編集が、
+//    デーモンの対応機能（canMutateMidTurn 等）や行の状態に応じて正しく制御されること
+// 4. 参照タグ（inputAnnotations / カスタムパーサー）のタグ表示と、壊れた入力での生テキストへのフォールバック
+// 5. プレビューの文字数上限（240 文字）での切り詰め
+
+// 【補足】React に act() 対応のテスト環境であることを知らせるフラグ（未設定だと act() 使用時に警告が出る）。
 (
   globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
@@ -17,6 +29,7 @@ import { QueuedPromptDisplay, type QueuedPrompt } from './QueuedPromptDisplay';
 const t = getTranslator('zh-CN');
 const mounted: Array<{ root: Root; container: HTMLElement }> = [];
 
+// 【補足】新しい <div> に描画して mounted に記録するヘルパー。afterEach でまとめてアンマウント・除去する。
 function render(node: React.ReactNode): HTMLElement {
   const container = document.createElement('div');
   document.body.appendChild(container);
@@ -33,6 +46,13 @@ afterEach(() => {
   }
 });
 
+// 【補足】コンポーネントを描画する共通ヘルパー。
+// - overrides: props の上書き（Partial<React.ComponentProps<...>> は「コンポーネントの props 型の全項目を
+//   省略可能にした型」。Java でいえば Builder で一部だけ指定するイメージ）。
+// - customization: WebShellCustomizationProvider に渡す設定（ここではユーザーメッセージのパーサー差し替えに使う）。
+// 既定では 2 件のローカルキュー行と canMutateMidTurn=true（ターン途中の操作が可能）で描画し、
+// onDelete / onInsert / onEdit をモック関数として返すので、テスト側で呼び出し引数を検証できる。
+// JSX の {...handlers} {...overrides} はスプレッド属性で、後に書いた overrides が既定値を上書きする。
 function setup(
   overrides: Partial<React.ComponentProps<typeof QueuedPromptDisplay>> = {},
   customization: WebShellCustomization = {},
@@ -63,17 +83,22 @@ function setup(
 }
 
 describe('QueuedPromptDisplay', () => {
+  // キューが空なら何も描画しない（入力欄の上に空の枠を出さない）。
   it('renders nothing when the queue is empty', () => {
     const { container } = setup({ prompts: [] });
     expect(container.textContent).toBe('');
   });
 
+  // キューの各行のテキストが表示される。
   it('lists each queued prompt', () => {
     const { container } = setup();
     expect(container.textContent).toContain('排队消息一');
     expect(container.textContent).toContain('排队消息二');
   });
 
+  // 画像付きプロンプトでは、テキストの「後ろ」に data URI のサムネイル画像と代替テキストが出ることを確認する。
+  // 【補足】compareDocumentPosition の戻り値はビットフラグ。DOCUMENT_POSITION_FOLLOWING が立っていれば
+  // img がテキスト要素より文書順で後ろにある。
   it('renders image thumbnails after the text', () => {
     const { container } = setup({
       prompts: [
@@ -92,12 +117,15 @@ describe('QueuedPromptDisplay', () => {
     expect(img?.getAttribute('src')).toBe('data:image/png;base64,aW1n');
     expect(img?.getAttribute('alt')).toBe('用户上传的图片 1');
     // The thumbnail sits in the row after the text span.
+    // サムネイルは同じ行の中で、テキストの span の後ろに置かれる。
     const row = container.querySelector('[class*="queuedPromptText"]');
     expect(row).not.toBeNull();
     const position = row?.compareDocumentPosition(img as Node) ?? 0;
     expect(position & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
+  // 添付ファイルもテキストの後ろにボタンとして並び、クリックで onAttachmentPreview に
+  // ファイル名・MIME タイプ・添付 ID が渡されることを確認する（media_type → mimeType への詰め替えも検証）。
   it('renders attached files after the text and opens their preview', () => {
     const onAttachmentPreview = vi.fn();
     const file = {
@@ -132,6 +160,8 @@ describe('QueuedPromptDisplay', () => {
     });
   });
 
+  // media_type が画像でない data URI（ここでは text/html = '<script>' の base64）は img として描画しない。
+  // 任意の data URI を src に入れるとスクリプト注入などの危険があるため（isSafeImageSrc で判定）。
   it('does not render unsafe image data URIs', () => {
     const { container } = setup({
       prompts: [
@@ -149,6 +179,9 @@ describe('QueuedPromptDisplay', () => {
     expect(container.querySelector('[class*="queuedPromptImages"]')).toBeNull();
   });
 
+  // サムネイルはクリックでも、キーボード（Enter / スペース）でもプレビューを開ける。
+  // role=button と tabIndex=0 で、キーボード操作とスクリーンリーダーからもボタンとして扱えることを確認する。
+  // クリック 1 回 + Enter + スペースで合計 3 回呼ばれる。
   it('calls onImagePreview when a thumbnail is clicked', () => {
     const onImagePreview = vi.fn();
     const { container } = setup({
@@ -184,6 +217,8 @@ describe('QueuedPromptDisplay', () => {
     expect(onImagePreview).toHaveBeenCalledTimes(3);
   });
 
+  // サーバー側のキューに入った行（serverState: 'queued'）は「服务器排队中（サーバーで待機中）」と表示し、
+  // スピナーは出さない。ボタンは削除と編集の 2 つだけで、挿入（插入）ボタンは出さない。
   it('shows server queue status without an insert action', () => {
     const { container } = setup({
       prompts: [{ id: 1, text: '等待处理', serverState: 'queued' }],
@@ -200,6 +235,7 @@ describe('QueuedPromptDisplay', () => {
     expect(container.textContent).not.toContain('插入');
   });
 
+  // ローカルに保持しているだけの行には、ターン途中へ明示的に挿入する「插入（挿入）」ボタンを出す。
   it('shows an explicit insert action for a locally held message', () => {
     const { container } = setup({
       prompts: [{ id: 1, text: '等待主动插入' }],
@@ -207,6 +243,7 @@ describe('QueuedPromptDisplay', () => {
     expect(container.textContent).toContain('插入');
   });
 
+  // デーモンがターン途中の操作に対応していない（canMutateMidTurn=false）なら挿入ボタンを出さない。
   it('hides insert when mid-turn mutation is unavailable', () => {
     const { container } = setup({
       prompts: [{ id: 1, text: '等待主动插入' }],
@@ -217,6 +254,7 @@ describe('QueuedPromptDisplay', () => {
     ).toBeNull();
   });
 
+  // 実行中のターンが無い（canInsertMidTurn=false）なら挿入先が無いので挿入ボタンを出さない。
   it('hides insert when there is no running turn', () => {
     const { container } = setup({
       prompts: [{ id: 1, text: '等待主动插入' }],
@@ -227,6 +265,7 @@ describe('QueuedPromptDisplay', () => {
     ).toBeNull();
   });
 
+  // 参照タグ（inputAnnotations）付きのプロンプトは挿入不可【推測: ターン途中挿入の経路が注釈を運べないため】。
   it('hides insert for prompts with input annotations', () => {
     const { container } = setup({
       prompts: [
@@ -256,6 +295,7 @@ describe('QueuedPromptDisplay', () => {
     ).toBeNull();
   });
 
+  // 添付ファイル付きのプロンプトも挿入ボタンを出さない。
   it('hides insert for prompts with file attachments', () => {
     const { container } = setup({
       prompts: [
@@ -277,6 +317,8 @@ describe('QueuedPromptDisplay', () => {
     ).toBeNull();
   });
 
+  // サーバーから要約しか受け取っていない行（payloadCompleteness: 'summary-only'）は、元の内容を復元できないため
+  // 編集は無効（理由をツールチップ title で表示）、削除は可能。キュー下部の案内文（queue.footer）も出さない。
   it('allows deleting but not editing a summary-only server row', () => {
     const { container } = setup({
       prompts: [
@@ -302,6 +344,8 @@ describe('QueuedPromptDisplay', () => {
     expect(container.textContent).not.toContain(t('queue.footer'));
   });
 
+  // ターン途中挿入の行（midTurnState: 'queued'）は、実際に会話へ注入されるまで「排队中（待機中）」と表示する。
+  // DOM 構造として「テキスト → 状態（role=status）→ ボタン 2 つ」の順に並び、ボタンは押せる状態であること。
   it('keeps a mid-turn prompt queued until injection', () => {
     const { container } = setup({
       prompts: [
@@ -328,6 +372,8 @@ describe('QueuedPromptDisplay', () => {
     ).toBe(true);
   });
 
+  // デーモンが「今すぐ送信」に対応（canSendMidTurnNow）していれば、ターン途中挿入待ちの行にだけ
+  // send-now ボタンを出す（ローカル保持の行 id=1 には出ない）。クリックで onSendNow に行 id が渡る。
   it('offers send-now on a queued mid-turn row when the daemon supports it', () => {
     const onSendNow = vi.fn();
     const { container } = setup({
@@ -353,6 +399,8 @@ describe('QueuedPromptDisplay', () => {
     expect(onSendNow).toHaveBeenCalledWith(2);
   });
 
+  // send-now ボタンを出さない 4 パターン: (1) 機能非対応 (2) まだ送信中（submitting）でデーモンが行を
+  // 受け取っていない (3) 古いデーモンでメッセージ ID が無い (4) onSendNow ハンドラーが無い。
   it('hides send-now without the capability or before the daemon owns the row', () => {
     const queued: QueuedPrompt = {
       id: 1,
@@ -378,6 +426,7 @@ describe('QueuedPromptDisplay', () => {
       ),
     ).not.toContain(t('queue.sendNow'));
     // An older daemon that answered without a message id.
+    // メッセージ ID を返さない古いデーモンの場合。
     expect(
       labels(
         setup({
@@ -392,6 +441,7 @@ describe('QueuedPromptDisplay', () => {
     ).not.toContain(t('queue.sendNow'));
   });
 
+  // 古いデーモンがメッセージ ID を返さなかった行は、削除・編集の対象を特定できないので両ボタンとも無効にする。
   it('keeps actions disabled when an older daemon returns no message id', () => {
     const { container } = setup({
       prompts: [{ id: 1, text: '补充信息', midTurnState: 'queued' }],
@@ -402,6 +452,7 @@ describe('QueuedPromptDisplay', () => {
     expect(buttons.every((button) => button.disabled)).toBe(true);
   });
 
+  // ターン途中操作の機能が無い場合、ターン途中挿入行には操作ボタンを 1 つも出さない。
   it('hides mid-turn mutation actions without the capability', () => {
     const { container } = setup({
       canMutateMidTurn: false,
@@ -418,6 +469,7 @@ describe('QueuedPromptDisplay', () => {
     expect(container.querySelectorAll('button')).toHaveLength(0);
   });
 
+  // まだ送信中（serverState: 'submitting'）の行には「提交中（送信中）」とスピナーを表示する。
   it('keeps the spinner while a prompt is still submitting', () => {
     const { container } = setup({
       prompts: [{ id: 1, text: '正在发送', serverState: 'submitting' }],
@@ -429,6 +481,8 @@ describe('QueuedPromptDisplay', () => {
     ).toBeTruthy();
   });
 
+  // 通常の送信中の行（id=1）は削除できるが、ターン途中挿入の送信中（id=2）と実行中（id=3）の行は削除不可。
+  // 編集も無効。削除ボタンで onDelete に行 id が渡ることも確認する。
   it('allows deleting an ordinary submission while keeping other busy actions locked', () => {
     const { container, handlers } = setup({
       prompts: [
@@ -454,6 +508,8 @@ describe('QueuedPromptDisplay', () => {
     expect(handlers.onDelete).toHaveBeenCalledWith(1);
   });
 
+  // inputAnnotations の参照（reference）は、シリアライズされた生の <context> 文字列ではなく
+  // ラベルと値のタグとして表示されることを確認する。
   it('renders queued reference annotations as tags', () => {
     const serialized = '<context id="orders">orders</context>';
     const text = `inspect ${serialized} now`;
@@ -488,6 +544,8 @@ describe('QueuedPromptDisplay', () => {
     expect(container.textContent).not.toContain(serialized);
   });
 
+  // 注釈を持たない旧形式のプロンプトは、カスタムパーサー（parseUserMessageContent）に「全文」を渡して
+  // タグを復元してから表示する（プレビュー用に切り詰めた後の文字列を渡すとタグが壊れるため）。
   it('parses the complete legacy queued prompt before rendering its tag', () => {
     const serialized = `<context>${'x'.repeat(300)}</context>`;
     const text = `${serialized} explain the table`;
@@ -508,6 +566,7 @@ describe('QueuedPromptDisplay', () => {
     expect(container.textContent).not.toContain(serialized);
   });
 
+  // パーサーの出力を連結しても元のテキストを再現できない場合は、パーサー結果を信用せず生テキストを表示する。
   it('falls back to raw queued text when parser output cannot recreate it', () => {
     const text = '<context id="orders">orders</context>';
     const { container } = setup(
@@ -523,6 +582,8 @@ describe('QueuedPromptDisplay', () => {
     expect(container.textContent).not.toContain('different content');
   });
 
+  // タグのフィールドが不正（serialized が数値）な場合も生テキストにフォールバックする。
+  // 【補足】as unknown as UserMessageContentParser は、型的に不正な値をあえて渡すための二段キャスト。
   it('falls back to raw queued text when a tag field is malformed', () => {
     const text = '<context id="orders">orders</context>';
     const malformedParser = (() => [
@@ -539,6 +600,8 @@ describe('QueuedPromptDisplay', () => {
     expect(container.textContent).toContain(text);
   });
 
+  // タグは途中で切れない不可分（atomic）な要素なので、表示テキストが上限（240 文字）を超えるタグは
+  // 丸ごと省いて「...」だけを表示する。
   it('omits an atomic tag that exceeds the visible preview budget', () => {
     const visibleTag = 'x'.repeat(241);
     const serialized = `<context>${visibleTag}</context>`;
@@ -559,6 +622,7 @@ describe('QueuedPromptDisplay', () => {
     expect(container.textContent).not.toContain(serialized);
   });
 
+  // テキストのみの行は先頭 240 文字 + 「...」に切り詰める。
   it('truncates a text-only queued prompt at the visible preview budget', () => {
     const text = 'x'.repeat(300);
     const { container } = setup({ prompts: [{ id: 1, text }] });
@@ -568,6 +632,7 @@ describe('QueuedPromptDisplay', () => {
     ).toBe(`${text.slice(0, 240)}...`);
   });
 
+  // ちょうど 240 文字のタグで上限を使い切ったら、その後ろのテキストは出さず「...」で終える。
   it('truncates trailing text after an atomic tag consumes the visible preview budget', () => {
     const visibleTag = 'x'.repeat(240);
     const serialized = `<context>${visibleTag}</context>`;
@@ -590,6 +655,7 @@ describe('QueuedPromptDisplay', () => {
     ).toBe(`${visibleTag}...`);
   });
 
+  // パーサーが例外を投げても画面を壊さず生テキストを表示し、console.warn で記録することを確認する。
   it('falls back to raw queued text when parsing throws', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const { container } = setup(
@@ -606,6 +672,7 @@ describe('QueuedPromptDisplay', () => {
     warn.mockRestore();
   });
 
+  // 行ごとの削除ボタンで、その行の id（42）が onDelete に渡る。
   it('passes the prompt id to per-row delete', () => {
     const { container, handlers } = setup({
       prompts: [{ id: 42, text: 'only one' }],
@@ -617,6 +684,7 @@ describe('QueuedPromptDisplay', () => {
     expect(handlers.onDelete).toHaveBeenCalledWith(42);
   });
 
+  // スラッシュコマンド（'/help me' など）はターン途中に挿入できないので、挿入ボタンは無効にし理由を title で示す。
   it('disables the insert action for a command prompt', () => {
     const { container } = setup({
       prompts: [{ id: 1, text: '/help me' }],

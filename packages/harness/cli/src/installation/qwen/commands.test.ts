@@ -10,6 +10,14 @@ import { join } from 'node:path';
 import { qwenInstallationCommands } from './commands.js';
 import type { createManualUpdateProgress } from '../manualUpdateProgress.js';
 
+// 【補足】このファイルの役割: qwen/commands.ts の qwenInstallationCommands() が定義する
+// `qwen install / update / rollback / configure-path` サブコマンドの単体テスト。
+// 実処理（operations.ts）・標準出力/標準エラー・プロセス終了（exitCli）をすべてモックにし、
+// 「どの文言をどの順で出力し、どの終了コードで終わるか」というコマンド層の責務だけを検証する。
+// commander の Command.parseAsync(引数, { from: 'user' }) で、実際の CLI 引数解析を通して実行している。
+
+// 【補足】vi.hoisted() のモックは巻き上げられた vi.mock() からも参照できる。
+// linkPath は getQwenPaths() が返す起動用エントリーのパスで、テストごとに書き換える。
 const mocks = vi.hoisted(() => ({
   configure: vi.fn(),
   install: vi.fn(),
@@ -42,6 +50,10 @@ vi.mock('./paths.js', () => ({
 vi.mock('../../utils/exitCli.js', () => ({ exitCli: mocks.exit }));
 afterEach(() => vi.clearAllMocks());
 
+// 【補足】`qwen update` の進捗表示が、更新処理の完了を待たずにリアルタイムで出力されることを検証する。
+// update のモック内（＝処理の途中）で、すでに 'Checking for updates...' 等が出力済みであることを確認し、
+// その後 install / link 段階のイベントに応じた行と最終メッセージが続き、終了コード 0 で終わること。
+
 it('prints manual update stages before the operation returns', async () => {
   mocks.update.mockImplementationOnce(
     async (progress: ReturnType<typeof createManualUpdateProgress>) => {
@@ -71,6 +83,7 @@ it('prints manual update stages before the operation returns', async () => {
   expect(mocks.exit).toHaveBeenCalledWith(0);
 });
 
+// 【補足】`qwen update --check` は確認結果を表示するだけで、update() を呼ばないこと。
 it('checks for a new version without starting a manual update', async () => {
   mocks.check.mockResolvedValueOnce({
     current: '1.0.0',
@@ -89,6 +102,8 @@ it('checks for a new version without starting a manual update', async () => {
   expect(mocks.exit).toHaveBeenCalledWith(0);
 });
 
+// 【補足】`qwen rollback` で --to を省略したら、undefined（＝1 つ前のローカル版へ戻す）として
+// operations の rollback() に渡すこと。
 it('passes an omitted rollback target to the native installation', async () => {
   mocks.rollback.mockResolvedValueOnce({ version: '1.0.0' });
   const command = qwenInstallationCommands().find(
@@ -109,6 +124,13 @@ it.each([
 ] as const)(
   'gives useful install guidance when the managed command is %s',
   async (mode) => {
+    // 【補足】`qwen install` 後の案内文がインストール状況ごとに適切に変わることを検証する。
+    // - available: PATH 上の qwen が今入れたものと同じ → `qwen --help` 等の使い方を案内。
+    // - missing: PATH 上に qwen が無く設定もしていない → インストール先パスを直接実行する方法を案内。
+    // - configured: シェル設定ファイル（~/.zshrc）に PATH を追加した → 追加先の表示と「新しいターミナルを開く」案内。
+    // - already configured: 設定ファイルは設定済み → 「新しいターミナルを開く」案内。
+    // - shadowed: PATH 上に別の qwen があり優先されている → インストール先パスを直接実行する方法を案内。
+    // - quiet: --quiet 指定 → 何も出力せず、PATH 検索（resolveExecutable）も行わない。
     const directory = await mkdtemp(join(tmpdir(), 'qwen-install-command-'));
     try {
       mocks.linkPath = join(directory, 'qwen');
@@ -173,6 +195,8 @@ it.each([
   ],
   [{ modified: false }, 'Qwen PATH is already configured.'],
 ])('reports the actual PATH configuration method', async (result, message) => {
+  // 【補足】`qwen configure-path` が、実際に使われた設定方法（Windows レジストリ / シェル設定ファイルへの
+  // 追記 / 設定済み）に応じたメッセージを出すこと。
   mocks.configure.mockResolvedValueOnce(result);
   const command = qwenInstallationCommands().find(
     (item) => item.command.name() === 'configure-path',

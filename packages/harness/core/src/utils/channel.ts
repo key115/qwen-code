@@ -10,6 +10,13 @@
 
 import { getPackageJson } from './package.js';
 
+// 【補足】このファイルの役割: package.json の version 文字列から、実行中の CLI のリリースチャネル
+// （nightly / preview / stable）を判定する。
+// - 判定規則: version に 'nightly' を含む、または version が取れない → NIGHTLY、'preview' を含む → PREVIEW、それ以外 → STABLE。
+// - 結果は cwd ごとに Map でキャッシュし、package.json の再読み込みを避ける。
+// - チャネルにより更新確認や実験的機能の有効化などの挙動を切り替える用途を想定【推測】。
+
+// 【補足】TypeScript の文字列 enum。Java の enum と似ているが、実体は各メンバーが文字列値を持つオブジェクト。
 export enum ReleaseChannel {
   NIGHTLY = 'nightly',
   PREVIEW = 'preview',
@@ -20,6 +27,10 @@ const cache = new Map<string, ReleaseChannel>();
 
 /**
  * Clears the cache for testing purposes.
+ *
+ * 日本語
+ * テスト用にキャッシュを消去する。
+ *
  * @private
  */
 export function _clearCache() {
@@ -27,6 +38,7 @@ export function _clearCache() {
 }
 
 export async function getReleaseChannel(cwd: string): Promise<ReleaseChannel> {
+  // 【補足】末尾の `!`（非 null アサーション）は「has() で確認済みなので undefined ではない」とコンパイラに伝える記法。
   if (cache.has(cwd)) {
     return cache.get(cwd)!;
   }

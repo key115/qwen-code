@@ -1801,6 +1801,9 @@ describe('applyTurnCollapse', () => {
   });
 
   it('marks a prompt-only active turn live without a prompt timestamp', () => {
+    // 【補足】プロンプトに timestamp が無いときは現在時刻（Date.now()）を開始時刻に使う。
+    // それを決定的に検証するため、偽タイマー（fake timers）で現在時刻を 10_000 に固定し、
+    // finally で必ず実時間に戻して他テストへの影響を防ぐ。
     vi.useFakeTimers();
     vi.setSystemTime(10_000);
     try {
@@ -1900,6 +1903,10 @@ describe('applyTurnCollapse', () => {
     });
   });
 
+  // 【補足】ここから先はバックグラウンドエージェント関連。メインの応答が終わっても、
+  // 裏で動くエージェントの結果（完了通知とその要約）がまだ同じターンに追記される可能性が
+  // あるため、ターンを開いたままにする。一方、通知が失われた場合に永遠に開いたままに
+  // ならないよう、猶予切れ・次のユーザーターン開始・ユーザーの明示的な折りたたみで解除する。
   it('keeps a completed main turn expanded while a background agent is pending', () => {
     const firstAgent = makeBackgroundAgentToolGroup('a1');
     const secondAgent = makeBackgroundAgentToolGroup('a2');
@@ -2415,6 +2422,9 @@ describe('applyTurnCollapse', () => {
     expect(collapseOf(out, 'u2')?.collapsed).toBe(true);
   });
 
+  // 【補足】バックグラウンドシェル（is_background: true のシェルコマンド）版。taskId で
+  // 起動と完了通知を照合する。通知が欠けても terminalBackgroundShellTaskIds
+  // （タスク一覧のスナップショットで終了済みと分かっている ID）で完了とみなせる。
   it('keeps a completed turn open while its background shell is running', () => {
     const items = groupParallelAgents([
       makeUserMessage('u1'),
@@ -2746,6 +2756,10 @@ describe('applyTurnCollapse', () => {
     ]);
     // call-g1-a belongs to g1's tool group → the turn must stay expanded so
     // its inline approve/reject UI is reachable.
+    //
+    // 日本語
+    // call-g1-a は g1 のツールグループに属する → ターンを展開したままにしないと、
+    // 行内の承認/拒否 UI にユーザーが到達できない（エージェントが承認待ちで止まったままになる）。
     const out = collapseItems(items, { pendingApprovalCallId: 'call-g1-a' });
     expect(rowIds(out)).toEqual(['u1', 'g1', 'a1']);
     expect(collapseOf(out, 0)).toBeUndefined();
@@ -2762,6 +2776,9 @@ describe('applyTurnCollapse', () => {
     expect(collapseOf(out, 0)?.collapsed).toBe(true);
   });
 
+  // 【補足】ここから先は区切り行（seam）に表示する指標の集計。経過時間は
+  // 「プロンプトの時刻 → 最後のステップの時刻」、トークン数はターン内の全 assistant 行の合計。
+  // 再生（replay）時に付いた時刻や空の usage 行など、誤差の原因になる行を除外できるかも確認する。
   it('records elapsed (prompt → last step) and token usage on the head', () => {
     const items = groupParallelAgents([
       { id: 'u1', role: 'user', content: 'hi', timestamp: 1_000 },
@@ -3054,6 +3071,7 @@ describe('applyTurnCollapse', () => {
     ]);
     const out = collapseItems(items);
     // Nothing foldable, but the metrics still surface and all rows stay visible.
+    // 折りたたむものは無いが、指標（経過時間・トークン数）は表示され、全行が見えたまま。
     expect(rowIds(out)).toEqual(['u1', 'tc-u1', 'a1']);
     const head = collapseOf(out, 0);
     expect(head?.hiddenCount).toBe(0);
@@ -3114,6 +3132,8 @@ describe('applyTurnCollapse', () => {
   });
 });
 
+// 【補足】各表示行が、どのユーザープロンプト（ターン ID）に属するかを求める処理の検証。
+// getTurnIdByDisplayIndex はそれを全行ぶん事前計算した配列を返す。
 describe('findTurnIdForIndex', () => {
   it('maps each row to the prompt that heads its turn', () => {
     const items = groupParallelAgents([
@@ -3190,6 +3210,15 @@ it('retains a complete main reply when a later background tool-only execution en
   ).toBe(false);
 });
 
+// 【補足】バックグラウンドタスク（agent / shell / peer）の完了時に、デーモンが自動的に
+// 新しいターンを始めたことを示す「完了マーカー」行（source:
+// 'background_notification_turn_started'）の扱いを検証する。
+// - マーカーは新しいユーザープロンプト扱いにせず、元のターンの中間ステップとして折りたたむ
+// - マーカーに含まれるメタデータ（toolUseId / taskId）から、どの起動に対応する完了かを照合し、
+//   起動元ターンの「完了待ち」を解除する
+// 一部のテストは実際のデーモン変換処理（@qwen-code/sdk/daemon と
+// ../adapters/transcriptToMessages）を動的 import して使い、モックではなく本物の
+// イベント → メッセージ変換を通した結果で確認している。
 describe('background completion markers', () => {
   it.each(['agent', 'shell', 'peer'] as const)(
     'folds a %s result marker even when it is the only step',
@@ -3432,6 +3461,13 @@ describe('background completion markers', () => {
   });
 });
 
+// 【補足】最終回答のストリーミング途中に、古いターンのバックグラウンドタスク完了通知が
+// 割り込んだケースの検証。デーモンイベント（session_update / turn_complete）を順に
+// reduceDaemonTranscriptEvents へ流して本物のトランスクリプト状態を組み立て、
+// 1. 回答の前半と後半が両方とも失われずに表示される
+// 2. 折りたたみ時は割り込んだ完了通知が隠れ、展開すると見える
+// ことを確認する。'agent-loaded' は古いターンの起動ツール呼び出しも履歴にあるケースで、
+// この場合は前半と後半が 1 つの回答に結合される。
 describe('completion during a streamed final answer', () => {
   it.each(['shell', 'agent-loaded', 'agent-unloaded'])(
     'preserves both answer segments around %s completion',

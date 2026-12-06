@@ -20,12 +20,28 @@ import {
   transcribeVoiceAudio,
 } from './voice-transcriber.js';
 
+// 【補足】このファイルの役割: 音声文字起こしの中核モジュール（実装は services/voice-transcriber.ts、
+// ui/voice/voice-transcriber.ts はその再エクスポート）のテスト。主な検証対象:
+// - resolveVoiceTranscriptionConfig / resolveVoiceStreamConfig: 設定された音声モデル ID から
+//   接続先 baseUrl・API キー・通信方式（transport）・キーターム等を解決する（use-prompt-voice-input.ts、
+//   services/voice-service.ts、serve/voice/voice-ws.ts から呼ばれる）
+// - assertVoiceBaseUrlNetworkAllowed: 接続先がプライベートネットワークやクラウドのメタデータ用アドレス
+//   （169.254.169.254 等）でないかを DNS 解決結果も含めて検査する SSRF（Server-Side Request Forgery）対策
+// - transcribeVoiceAudio: 録音した音声を OpenAI 互換の /chat/completions に送って文字起こしする（バッチ方式）
+// - isKeytermEcho: 無音などでモデルがキーターム一覧をそのまま返した「エコー」を検出する
+// 外部通信は fetchFn / lookupHost（DNS 解決）を注入してモックし、実際のネットワークには出ない。
+// テストの多くはセキュリティ（API キーを第三者ホストへ送らない、内部ネットワークへの接続を防ぐ等）に関するもの。
+
+// 【補足】指定したモデル一覧を返す getAllConfiguredModels() だけを持つ偽の Config を作る。
 function createConfig(models: ReturnType<Config['getAllConfiguredModels']>) {
   return {
     getAllConfiguredModels: vi.fn().mockReturnValue(models),
   } as unknown as Config;
 }
 
+// 【補足】偽の LoadedSettings を作る。env = 設定ファイルの env、apiKey = security.auth.apiKey（主認証の API キー）、
+// allowedInsecureVoiceBaseUrls = http やプライベートアドレスでも接続を許可する URL の許可リスト（allowlist）。
+// `...(条件 ? {...} : {})` は、条件が真のときだけプロパティを追加するスプレッド構文の定番パターン。
 function createSettings(
   env: Record<string, string> = {},
   apiKey?: string,
@@ -44,6 +60,7 @@ function createSettings(
   } as unknown as LoadedSettings;
 }
 
+// 【補足】DNS 解決のモック。常に公開アドレス（8.8.8.8）を返すので、ネットワーク検査を通過する。
 async function lookupPublicHost(): Promise<{ address: string }> {
   return { address: '8.8.8.8' };
 }
@@ -53,6 +70,8 @@ describe('voice-transcriber', () => {
     vi.stubEnv('OPENAI_API_KEY', '');
     // Without this, tests that resolve through process.env read the machine's
     // real DASHSCOPE_API_KEY (the documented standard setup) and fail.
+    // これが無いと、process.env 経由で解決するテストが、開発マシンに実際に設定されている
+    // DASHSCOPE_API_KEY（ドキュメントで推奨される標準的な設定）を読んでしまい失敗する。
     vi.stubEnv('DASHSCOPE_API_KEY', '');
   });
 
@@ -84,6 +103,8 @@ describe('voice-transcriber', () => {
     });
   });
 
+  // 【補足】引数 env（実行時の環境変数スナップショット）が渡されたら、process.env よりそちらを優先して
+  // API キーを取得する。【推測】serve モード等で、プロセス全体ではなくセッション固有の環境を使うため。
   it('uses the supplied env snapshot for model API keys', () => {
     vi.stubEnv('DASHSCOPE_API_KEY', 'process-key');
     const config = createConfig([
@@ -113,6 +134,8 @@ describe('voice-transcriber', () => {
   it('reports a missing envKey instead of crashing when it names an Object.prototype member', () => {
     // Object.hasOwn keeps inherited prototype members (an envKey like
     // "constructor") from reaching .trim() as a function.
+    // Object.hasOwn を使うことで、プロトタイプから継承したメンバー（envKey が "constructor" など）が
+    // 関数のまま .trim() に渡されて例外になるのを防ぐ。クラッシュではなく「キーが無い」エラーになることを確認する。
     for (const envKey of ['constructor', 'toString', '__proto__']) {
       const config = createConfig([
         {
@@ -134,6 +157,8 @@ describe('voice-transcriber', () => {
     }
   });
 
+  // 【補足】通信方式（transport）はユーザー設定のプロトコルではなく、モデル ID だけで決まる。
+  // 日付付きのスナップショット ID（-2026-02-10）も同じ方式に振り分けられることを確認する。
   it('routes known voice models by model id instead of user protocol', () => {
     expect(resolveVoiceTransport('qwen3-asr-flash')).toBe('qwen-asr-chat');
     expect(resolveVoiceTransport('qwen3-asr-flash-2026-02-10')).toBe(
@@ -159,6 +184,7 @@ describe('voice-transcriber', () => {
     );
   });
 
+  // 【補足】バッチ用モデル（qwen3-asr-flash）を勝手にリアルタイム版へ読み替えず、ストリーミング非対応として拒否する。
   it('does not rewrite qwen3-asr-flash to a realtime model', () => {
     expect(isStreamingVoiceModel('qwen3-asr-flash')).toBe(false);
     expect(() =>
@@ -178,6 +204,8 @@ describe('voice-transcriber', () => {
     ).toThrow(/does not support streaming/);
   });
 
+  // 【補足】リアルタイム系モデルは対応する通信方式の設定を返す。キーターム（keytermsContext）は
+  // qwen-asr-realtime では corpus_text として送れるので含まれるが、DashScope タスク型（fun-asr）では送らない。
   it('keeps realtime model ids on their matching streaming transport', () => {
     const qwenStreamConfig = resolveVoiceStreamConfig({
       config: createConfig([
@@ -219,6 +247,7 @@ describe('voice-transcriber', () => {
     expect(funStreamConfig.keytermsContext).toBeUndefined();
   });
 
+  // 【補足】許可リストに完全一致する http の社内 URL は、ストリーミング設定にも allowInsecureBaseUrl: true として引き継がれる。
   it('propagates an exact private URL opt-in to realtime stream config', () => {
     const baseUrl = 'http://voice.region-a.internal.example/v1';
     const streamConfig = resolveVoiceStreamConfig({
@@ -240,6 +269,7 @@ describe('voice-transcriber', () => {
     expect(streamConfig.allowInsecureBaseUrl).toBe(true);
   });
 
+  // 【補足】ワークスペースの .qwen/voice-keyterms.txt に書いた語が、リアルタイム方式の keytermsContext に入ることを確認する。
   it('threads a custom keyterms file term into the realtime keytermsContext', () => {
     const workspaceDir = fs.mkdtempSync(
       path.join(os.tmpdir(), 'voice-transcriber-keyterms-'),
@@ -272,12 +302,13 @@ describe('voice-transcriber', () => {
       });
 
       expect(streamConfig.keytermsContext).toContain('Paraformer');
-      expect(streamConfig.keytermsContext).toContain('Qwen'); // globals too
+      expect(streamConfig.keytermsContext).toContain('Qwen'); // globals too （グローバル語も含まれる）
     } finally {
       fs.rmSync(workspaceDir, { recursive: true, force: true });
     }
   });
 
+  // 【補足】バッチ方式でも、キータームは先頭の system メッセージとしてリクエストに含まれることを確認する。
   it('threads a custom keyterms file term into the batch keytermsContext', async () => {
     const workspaceDir = fs.mkdtempSync(
       path.join(os.tmpdir(), 'voice-transcriber-keyterms-'),
@@ -325,12 +356,13 @@ describe('voice-transcriber', () => {
         (m: { role: string }) => m.role === 'system',
       );
       expect(sys.content[0].text).toContain('Paraformer');
-      expect(sys.content[0].text).toContain('Qwen'); // globals too
+      expect(sys.content[0].text).toContain('Qwen'); // globals too （グローバル語も含まれる）
     } finally {
       fs.rmSync(workspaceDir, { recursive: true, force: true });
     }
   });
 
+  // 【補足】プライバシー確認: プロジェクトのパス（社外秘のコードネーム等を含み得る）をキータームとして外部へ送らない。
   it('does not include project path metadata in voice keyterms', () => {
     const config = {
       ...createConfig([
@@ -356,6 +388,7 @@ describe('voice-transcriber', () => {
     expect(streamConfig.keytermsContext).not.toContain('codename');
   });
 
+  // 【補足】'custom:asr' のようなコロンを含む値も、特別な構文として解釈せず、そのままモデル ID として扱う。
   it('treats colon-containing voice model values as literal model ids', () => {
     const config = createConfig([
       {
@@ -375,6 +408,7 @@ describe('voice-transcriber', () => {
     ).toBe('custom:asr');
   });
 
+  // 【補足】同じ ID のモデルが複数あると、どの接続先に音声を送るか曖昧になるため拒否する。
   it('rejects duplicate voice model ids', () => {
     const config = createConfig([
       {
@@ -400,6 +434,7 @@ describe('voice-transcriber', () => {
     ).toThrow("Voice model 'qwen3-asr-flash' is ambiguous.");
   });
 
+  // 【補足】OpenAI 互換以外（Anthropic など）のモデルは文字起こしに使えない。
   it('rejects non OpenAI-compatible voice models', () => {
     const config = createConfig([
       {
@@ -419,6 +454,8 @@ describe('voice-transcriber', () => {
     ).toThrow("Voice model 'claude-sonnet' cannot be used for transcription.");
   });
 
+  // 【補足】ここから API キー解決のテスト。モデルに envKey が無い場合、接続先が DashScope の公式ホスト
+  // （中国・国際・US）なら、主認証の apiKey（security.auth.apiKey）を流用する。
   it('falls back to the OpenAI auth apiKey when the model has no envKey', () => {
     const config = createConfig([
       {
@@ -466,6 +503,8 @@ describe('voice-transcriber', () => {
     }
   });
 
+  // 【補足】セキュリティ確認: 第三者のホストには主認証の API キーや OPENAI_API_KEY を送らない
+  // （キー漏えい防止）。結果に apiKey プロパティ自体が無いことを確認する。
   it('does not forward the primary auth apiKey to third-party voice hosts', () => {
     const config = createConfig([
       {
@@ -511,6 +550,8 @@ describe('voice-transcriber', () => {
     });
   });
 
+  // 【補足】ここから baseUrl 検証のテスト。スキーム無しの不正 URL、http（暗号化なし）、
+  // http/https 以外のスキームは拒否する。ftp は許可リストに入っていても不可。
   it('rejects invalid voice base URLs', () => {
     const config = createConfig([
       {
@@ -569,6 +610,9 @@ describe('voice-transcriber', () => {
     ).toThrow(/must use an http or https baseUrl/);
   });
 
+  // 【補足】許可リスト（security.allowedInsecureVoiceBaseUrls）に完全一致する社内の http URL は許可される。
+  // 末尾スラッシュは正規化で除かれる。ネットワーク検査でも、プライベート IP（10.x）や NAT64 形式（64:ff9b::）の
+  // プライベートアドレスへの DNS 解決が許容されることを確認する。
   it('allows an exact trusted HTTP private voice base URL', async () => {
     const baseUrl = 'http://voice.region-a.internal.example/v1';
     const resolved = resolveVoiceTranscriptionConfig({
@@ -605,6 +649,7 @@ describe('voice-transcriber', () => {
     ).resolves.toBeUndefined();
   });
 
+  // 【補足】許可リストのエントリは、スキーム（http://）とパスまで含む完全な URL でなければ一致しない（ホスト名だけ等は不可）。
   it('requires allowlist entries to include an explicit scheme and full path', () => {
     const baseUrl = 'http://voice.region-a.internal.example/v1';
 
@@ -649,6 +694,10 @@ describe('voice-transcriber', () => {
     ).resolves.toBeUndefined();
   });
 
+  // 【補足】許可リストに入れた URL でも、DNS 解決結果がクラウドのメタデータ用アドレス（169.254.169.254、
+  // 100.100.100.200 = Alibaba Cloud）、未指定アドレス（0.0.0.0, ::）、リンクローカル（fe80::）や、
+  // それらを IPv6 の各種表現（IPv4 互換・IPv4 射影・NAT64・6to4・Teredo 等）で包んだものなら常に拒否する。
+  // メタデータサービスへの到達はクラウドの認証情報の窃取につながるため、例外を認めない。
   it('keeps metadata DNS results blocked for a trusted voice URL', async () => {
     const trusted = {
       model: 'qwen3-asr-flash',
@@ -688,6 +737,7 @@ describe('voice-transcriber', () => {
     }
   });
 
+  // 【補足】ホスト名の DNS 解決結果がループバック（127.x, ::1 とその別表記）なら拒否し、ループバック用の案内を含むエラーにする。
   it('rejects loopback DNS results for a trusted voice URL with loopback guidance', async () => {
     const trusted = {
       model: 'qwen3-asr-flash',
@@ -714,6 +764,12 @@ describe('voice-transcriber', () => {
     // Production lookups (dnsLookup with { all: true }) always return an
     // array; a blocked record hidden among legitimate ones must reject the
     // whole answer even when another record would pass on its own.
+    //
+    // 日本語
+    // 本番の DNS 解決（{ all: true } 付きの dnsLookup）は常に配列を返す。正当なレコードの中に
+    // ブロック対象のレコードが紛れていたら、他のレコード単体なら通る場合でも、応答全体を拒否しなければならない。
+    // 【補足】DNS リバインディング等で、検査と実際の接続で別のアドレスが使われる攻撃を防ぐため。
+    // 3 つ目の検証は、許可リスト済みの URL ならプライベートアドレスを含む応答も許容されることの確認。
     const trusted = {
       model: 'qwen3-asr-flash',
       baseUrl: 'http://voice.internal.example/v1',
@@ -745,6 +801,7 @@ describe('voice-transcriber', () => {
     ).resolves.toBeUndefined();
   });
 
+  // 【補足】許可リストとの照合は完全一致: ホスト・ポート・パスのどれかが違えば許可されない。パスは大文字小文字も区別する。
   it('requires the trusted voice base URL to match host, port, and path', () => {
     for (const baseUrl of [
       'http://voice.region-b.internal.example/v1',
@@ -791,6 +848,7 @@ describe('voice-transcriber', () => {
     ).toThrow(/security\.allowedInsecureVoiceBaseUrls/);
   });
 
+  // 【補足】http の URL を許可しても、同じホストの https 版にはプライベートアドレス許可は適用されない（例外はエントリ単位）。
   it('does not apply an HTTP exception to the HTTPS variant', async () => {
     const resolved = resolveVoiceTranscriptionConfig({
       config: createConfig([
@@ -815,6 +873,8 @@ describe('voice-transcriber', () => {
     ).rejects.toThrow(/private-network address/);
   });
 
+  // 【補足】IP アドレスを直接書いた URL でも、メタデータ用・未指定・リンクローカル等のアドレス（各種 IPv6 表現を含む）は、
+  // 許可リストに入れても常に拒否される。
   it('keeps metadata and link-local addresses blocked after an exact opt-in', () => {
     for (const blockedBaseUrl of [
       'http://0.0.0.0/v1',
@@ -858,6 +918,11 @@ describe('voice-transcriber', () => {
     // Loopback-range literals outside localhost/127.0.0.1/[::1] stay blocked
     // (even when allowlisted), but the error must point at the accepted
     // spellings instead of mislabeling them as private-network addresses.
+    //
+    // 日本語
+    // localhost / 127.0.0.1 / [::1] 以外の表記のループバック範囲アドレスは（許可リストに入れても）拒否されたままだが、
+    // エラーメッセージではプライベートネットワークのアドレスと誤って表示するのではなく、
+    // 受け付けられる表記を案内しなければならない。
     for (const baseUrl of [
       'http://127.0.0.5/v1',
       'http://[::ffff:127.0.0.1]/v1',
@@ -900,6 +965,8 @@ describe('voice-transcriber', () => {
     }
   });
 
+  // 【補足】許可リストが無ければ、プライベート IP（10.x, 172.16.x, 192.168.x, fc00::/7）やリンクローカル等を
+  // 直接指定した URL は拒否される。社内ネットワークへの意図しないリクエスト（SSRF）を防ぐため。
   it('rejects private-network voice URLs', () => {
     for (const baseUrl of [
       'https://10.0.0.5/v1',
@@ -933,6 +1000,8 @@ describe('voice-transcriber', () => {
     }
   });
 
+  // 【補足】エラーメッセージの出し分け: プライベートアドレスなら「許可リストに追加すれば使える」というヒントを付けるが、
+  // 常に禁止されるアドレス（メタデータ等）にはヒントを付けない（追加しても使えないため）。
   it('includes the allowlist hint for private-network but not always-blocked addresses', () => {
     const privateConfig = createConfig([
       {
@@ -977,6 +1046,11 @@ describe('voice-transcriber', () => {
   it('names the exact normalized URL to allowlist in both rejection messages', () => {
     // Default ports and trailing slashes normalize away before matching, so
     // the message must carry the canonical string the operator has to paste.
+    //
+    // 日本語
+    // 照合前にデフォルトポート（:80 / :443）や末尾スラッシュは正規化で取り除かれる。そのためエラーメッセージには、
+    // 運用者が設定にそのまま貼り付けるべき正規化済みの文字列を載せなければならない。
+    // 【補足】また、この設定はワークスペース設定（リポジトリに含まれ得る）からは読まれないことも案内される。
     const cleartextConfig = createConfig([
       {
         id: 'qwen3-asr-flash',
@@ -1014,6 +1088,8 @@ describe('voice-transcriber', () => {
     );
   });
 
+  // 【補足】過剰なブロックをしないことの確認: IPv4 射影アドレスでも中身が公開アドレスなら許可、
+  // fc00::/7 に見えても実際には範囲外の fc::1 は許可される。
   it('does not classify an IPv4-mapped public address as private', () => {
     const config = createConfig([
       {
@@ -1056,6 +1132,10 @@ describe('voice-transcriber', () => {
     // Default-wiring pin: the allowlist opt-in resolved by the config
     // resolver must travel into the network guard, so an allowlisted private
     // gateway reaches fetch instead of failing the guard.
+    //
+    // 日本語
+    // デフォルトの配線を固定するテスト: 設定リゾルバーが解決した許可リストのオプトイン（allowInsecureBaseUrl）が
+    // ネットワーク検査まで引き継がれ、許可済みのプライベート・ゲートウェイへの通信が検査で失敗せずに fetch まで届くこと。
     const baseUrl = 'http://10.0.0.8/v1';
     const fetchFn = vi.fn().mockResolvedValue({
       ok: true,
@@ -1086,6 +1166,7 @@ describe('voice-transcriber', () => {
     expect(fetchFn.mock.calls[0][0]).toBe(`${baseUrl}/chat/completions`);
   });
 
+  // 【補足】許可済みのホスト名がプライベート IP に解決されても、fetch まで到達することを確認する。
   it('reaches the batch transport for an allowlisted host resolving privately', async () => {
     const baseUrl = 'http://voice.region-a.internal.example/v1';
     const fetchFn = vi.fn().mockResolvedValue({
@@ -1116,6 +1197,8 @@ describe('voice-transcriber', () => {
     expect(fetchFn).toHaveBeenCalledOnce();
   });
 
+  // 【補足】許可リストに無い公開ホスト名がプライベート IP に解決されたら拒否する（DNS を使った SSRF 対策）。
+  // 拒否時は外部送信を通知するコールバック onEgress も呼ばれない（＝音声データが送られていない）。
   it('rejects voice model hosts that resolve to private-network IPs', async () => {
     const onEgress = vi.fn();
 
@@ -1143,6 +1226,8 @@ describe('voice-transcriber', () => {
     expect(onEgress).not.toHaveBeenCalled();
   });
 
+  // 【補足】IPv6 アドレスは同じ値でも表記が多様（省略形・展開形・IPv4 埋め込み）。正規化してから判定し、
+  // プライベートアドレスを包んだ表記はすべて拒否し、公開アドレスに対応する表記は許可することを確認する。
   it('canonicalizes expanded IPv6 DNS results before applying network policy', async () => {
     const config = {
       model: 'qwen3-asr-flash',
@@ -1182,6 +1267,7 @@ describe('voice-transcriber', () => {
     }
   });
 
+  // 【補足】設定解決を経ずにネットワーク検査を直接呼んだ場合も、URL に書かれた IP リテラルを検査する（多層防御）。
   it('rejects private-network IP literal voice URLs during network checks', async () => {
     await expect(
       assertVoiceBaseUrlNetworkAllowed({
@@ -1200,6 +1286,7 @@ describe('voice-transcriber', () => {
     ).rejects.toThrow(/private-network address/);
   });
 
+  // 【補足】DNS 解決に失敗したら安全側に倒して拒否する（検査できない接続先には送らない）。
   it('rejects voice model hosts when DNS safety lookup fails', async () => {
     await expect(
       transcribeVoiceAudio(
@@ -1223,6 +1310,7 @@ describe('voice-transcriber', () => {
     ).rejects.toThrow(/DNS lookup failed for asr\.example/);
   });
 
+  // 【補足】DNS 解決が終わらない間に中断シグナルが発火したら、その理由（reason）のエラーで即座に失敗する。
   it('aborts a pending DNS safety lookup', async () => {
     const controller = new AbortController();
     const check = assertVoiceBaseUrlNetworkAllowed(
@@ -1239,6 +1327,8 @@ describe('voice-transcriber', () => {
     await expect(check).rejects.toThrow('Workspace runtime was removed');
   });
 
+  // 【補足】localhost / 127.0.0.1 / [::1] のローカル ASR サーバーは許可リスト無しで使え、DNS 解決も行わない
+  // （lookupHost が呼ばれたら失敗するモックで確認）。
   it('allows explicit loopback voice URLs without DNS lookup', async () => {
     const config = createConfig([
       {
@@ -1272,6 +1362,8 @@ describe('voice-transcriber', () => {
     expect(lookupHost).not.toHaveBeenCalled();
   });
 
+  // 【補足】URL に資格情報（user:secret@）を埋め込むことは禁止。'dashscope.aliyuncs.com@evil.com' のように
+  // 正規ホストに見せかけて実際は evil.com へ送る URL のなりすましも、この検査で防げる。
   it('rejects voice base URLs with embedded credentials', () => {
     for (const baseUrl of [
       'https://user:secret@dashscope.aliyuncs.com/compatible-mode/v1',
@@ -1296,6 +1388,8 @@ describe('voice-transcriber', () => {
     }
   });
 
+  // 【補足】isKeytermEcho の判定: 短い発話や長い発話がたまたまキータームを少し含むだけなら、エコーとはみなさない。
+  // 一方、モデルがキーターム一覧をそのまま返した場合は、ユーザー語で一覧が大きくてもエコーと判定して捨てる。
   it('keeps terse speech that happens to use a few keyterms', () => {
     expect(
       isKeytermEcho(
@@ -1367,6 +1461,9 @@ describe('voice-transcriber', () => {
     ).toBe(true);
   });
 
+  // 【補足】バッチ方式の送信内容の検証: baseUrl 末尾の / を除いた /chat/completions に POST し、
+  // Authorization: Bearer でキーを送り、リダイレクトは自動追跡しない（redirect: 'manual'）。
+  // 音声は user メッセージの input_audio として data URL（data:audio/wav;base64,...）で送る。
   it('posts audio to chat/completions as input_audio content', async () => {
     const onEgress = vi.fn();
     const fetchFn = vi.fn().mockResolvedValue({
@@ -1417,6 +1514,7 @@ describe('voice-transcriber', () => {
     expect(userMsg.content[0].input_audio.format).toBe('wav');
   });
 
+  // 【補足】呼び出し元の中断シグナルが fetch に渡すシグナルへ連動する（ユーザーがキャンセルしたら通信も止まる）。
   it('passes the caller abort signal to the ASR fetch', async () => {
     const fetchFn = vi.fn().mockResolvedValue({
       ok: true,
@@ -1452,6 +1550,8 @@ describe('voice-transcriber', () => {
     expect(init.signal?.aborted).toBe(true);
   });
 
+  // 【補足】MIME タイプから input_audio.format を決める（audio/webm;codecs=opus → 'webm'）。
+  // 不明な application/octet-stream の場合は 'wav' にフォールバックする（次のテスト）。
   it('derives input_audio format from the recorder mime type', async () => {
     const fetchFn = vi.fn().mockResolvedValue({
       ok: true,
@@ -1529,6 +1629,8 @@ describe('voice-transcriber', () => {
     expect(userMsg.content[0].input_audio.format).toBe('wav');
   });
 
+  // 【補足】設定の言語名（'english'）を ASR の言語コード（'en'）に変換して asr_options に入れ、
+  // 逆テキスト正規化（enable_itn: 数字表記などの整形）を有効にし、キータームを system メッセージで送る。
   it('sends asr_options.language and a keyterms context message', async () => {
     const fetchFn = vi.fn().mockResolvedValue({
       ok: true,
@@ -1547,6 +1649,7 @@ describe('voice-transcriber', () => {
         },
       ]),
       // Non-existent dir => getGitBranch fails fast (no real git subprocess).
+      // 存在しないディレクトリを渡すので getGitBranch はすぐ失敗する（実際に git の子プロセスを起動しない）。
       getProjectRoot: vi.fn().mockReturnValue('/no/such/voice/project'),
     } as unknown as Config;
     const settings = {
@@ -1569,7 +1672,7 @@ describe('voice-transcriber', () => {
     );
 
     const body = JSON.parse(fetchFn.mock.calls[0][1].body as string);
-    expect(body.asr_options.language).toBe('en'); // english -> en
+    expect(body.asr_options.language).toBe('en'); // english -> en （'english' は言語コード 'en' に変換される）
     expect(body.asr_options.enable_itn).toBe(true);
     const sys = body.messages.find(
       (m: { role: string }) => m.role === 'system',
@@ -1578,6 +1681,7 @@ describe('voice-transcriber', () => {
     expect((sys.content[0].text as string).length).toBeGreaterThan(0);
   });
 
+  // 【補足】10MiB を超える音声は API を呼ぶ前に拒否する（録音が長すぎる旨のエラー）。
   it('rejects audio over the size limit without calling the API', async () => {
     const fetchFn = vi.fn();
     await expect(
@@ -1606,6 +1710,8 @@ describe('voice-transcriber', () => {
     expect(fetchFn).not.toHaveBeenCalled();
   });
 
+  // 【補足】失敗時のエラーメッセージにはサーバーの応答本文を含めるが、API キー・Bearer トークン等は
+  // [REDACTED] に伏せ字化し、長すぎる本文は末尾 '...' で切り詰める。ログや画面への秘密情報漏えいを防ぐため。
   it('redacts and truncates failed batch transcription responses', async () => {
     const fetchFn = vi.fn().mockResolvedValue({
       ok: false,
@@ -1655,6 +1761,7 @@ describe('voice-transcriber', () => {
     expect(message).toMatch(/\.\.\.$/);
   });
 
+  // 【補足】fetch にはタイムアウト用のシグナルが渡され、TimeoutError なら 60 秒で時間切れになった旨の分かりやすいメッセージにする。
   it('sends an inference timeout signal and reports timeout clearly', async () => {
     let signal: AbortSignal | undefined;
     const fetchFn = vi.fn((_url: RequestInfo | URL, init?: RequestInit) => {
@@ -1688,6 +1795,7 @@ describe('voice-transcriber', () => {
     expect(signal).toBeInstanceOf(AbortSignal);
   });
 
+  // 【補足】旧設定 voice.protocol が残っていても無視し、モデル ID に従ってバッチ方式で送ることを確認する（後方互換）。
   it('ignores legacy protocol settings and routes batch models by model id', async () => {
     const fetchFn = vi.fn();
     const settings = {
@@ -1727,6 +1835,8 @@ describe('voice-transcriber', () => {
     expect(fetchFn).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】リダイレクト応答（307）は追跡せずにエラーにする。リダイレクト先へ音声や API キーが送られるのを防ぐため。
+  // 応答本文（text）も読まない。
   it('rejects redirected ASR responses without following them', async () => {
     const response = {
       ok: false,
@@ -1764,6 +1874,8 @@ describe('voice-transcriber', () => {
 
   it('drops an echoed keyterm list instead of inserting it', async () => {
     // What the model returns on non-speech audio: our bias terms verbatim.
+    // 音声でない入力（無音や雑音）に対してモデルが返すもの: こちらが送ったバイアス用キータームそのもの。
+    // 【補足】これを入力欄に挿入するとユーザーが混乱するので、空文字列を返して捨てることを確認する。
     const echoed =
       'grep regex TypeScript JSON OAuth subagent worktree endpoint middleware schema';
     const fetchFn = vi.fn().mockResolvedValue({

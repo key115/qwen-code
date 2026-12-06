@@ -5,6 +5,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: interactiveProjectRuntime.ts の rebuildInteractiveProject() の単体テスト。
+// 対話モードで別プロジェクトのセッションを /resume したときに、プロセスを再起動せず
+// Config と設定だけを作り直す処理が、次の契約を守るかを確認する:
+//   - 旧プロジェクトの環境変数由来の CLI 既定値を捨て、移動先の環境変数から読み直す（明示 CLI 引数は優先）
+//   - 旧 Config を dispose してから新しい設定・Config を読み込む（順序）
+//   - プロセス単位の資源（settingsService、managedResourcesProvider、端末背景色など）を引き継ぐ
+//   - 初期化失敗時は作りかけの Config を破棄し、注入した環境変数を元に戻す
+// loadCliConfig / loadSettings / validateTheme はモックし、引数と呼び出し順だけを検証する。
+// 【補足】loadSettings は vi.mock のファクトリ内で使うため vi.hoisted() で作る（import より先に評価される）。
 const loadSettings = vi.hoisted(() => vi.fn());
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -21,6 +30,8 @@ import {
 import { validateTheme } from './core/theme.js';
 import { createMockSettings } from './test-utils/settings.js';
 
+// 【補足】settings.js は importOriginal で本物を読み込み、テストで観測したい関数だけ差し替える
+// （部分モック）。loadSettingsWithService も loadSettings モックへ委譲し、読み込み先 cwd を記録できるようにする。
 vi.mock('./config/config.js', () => ({ loadCliConfig: vi.fn() }));
 vi.mock('./config/settings.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./config/settings.js')>()),
@@ -33,6 +44,10 @@ vi.mock('./config/settings.js', async (importOriginal) => ({
 vi.mock('./core/theme.js', () => ({ validateTheme: vi.fn(() => null) }));
 
 describe('rebuildInteractiveProject', () => {
+  // 【補足】以下は旧 Config が返す「プロセス単位で共有される資源」のダミー。新しい Config に
+  // 同一インスタンスが渡されたか（toBe で参照比較）を確認するために、固定オブジェクトとして用意する。
+  // next は loadCliConfig() が返す「新しい Config」の代役。reloadPlugins の中で
+  // enableBuiltinPluginsForTui が先に呼ばれたことを確認し、呼び出し順の契約も検証している。
   const settings = createMockSettings();
   const managedResourcesProvider = {
     readSkills: vi.fn(async () => []),
@@ -70,6 +85,12 @@ describe('rebuildInteractiveProject', () => {
   });
   afterEach(() => vi.unstubAllEnvs());
 
+  // 【補足】環境変数由来の既定値の扱いをパターン別に検証するテーブル駆動テスト（it.each）。
+  //   source: 旧プロジェクトで値がどこから来たか（environment=環境変数 / cli=明示引数 / empty=なし）
+  //   target: 移動先プロジェクトの loadSettings が設定する環境変数（configured / empty / alias）
+  //   permission/model/prompt: 新しい Config に渡るべき期待値
+  // 例: source=cli なら、移動先の環境変数があっても旧プロジェクトの明示 CLI 値（source-model 等）が残る。
+  // alias では PERMISSION_MODE=acceptEdits が accept_edits に正規化されることも確認する。
   it.each([
     {
       name: 'replaces old environment defaults',
@@ -106,6 +127,9 @@ describe('rebuildInteractiveProject', () => {
   ])(
     '$name when rebuilding a project',
     async ({ source, target, permission, model, prompt }) => {
+      // 【補足】本物の loadSettings は移動先プロジェクトの .env 等を process.env に注入する。
+      // それを vi.stubEnv で再現し（afterEach の unstubAllEnvs で元に戻る）、設定読み込み後に
+      // 環境変数から既定値が展開されることを確認する。
       const prefix = BRAND_ENV_PREFIX;
       vi.mocked(loadSettings).mockImplementation(() => {
         vi.stubEnv(
@@ -171,6 +195,10 @@ describe('rebuildInteractiveProject', () => {
       ).toBe(managedResourcesProvider);
 
       // Config 接收的是目标项目环境与显式 CLI 的合并结果，不是旧项目参数快照。
+      // Config が受け取るのは「移動先プロジェクトの環境変数」と「明示的な CLI 引数」を合成した結果であり、
+      // 旧プロジェクトの引数のスナップショットではない。
+      // 【補足】loadCliConfig の引数は (settings, sessionId, argv, options)。[2] が argv、[3] が options。
+      // 最後の expect は、呼び出し元の argv オブジェクトそのものは書き換えられない（コピーして使う）ことを確認している。
       const received = vi.mocked(loadCliConfig).mock.lastCall?.[2];
       expect({
         permissionMode: received?.permissionMode,
@@ -186,9 +214,17 @@ describe('rebuildInteractiveProject', () => {
       );
     },
   );
+  // 【補足】再構築の順序と引数の後始末を検証する中心的なテスト。
+  //   1. 旧 Config の dispose() 中は、まだ環境の復元も loadCliConfig も呼ばれていない（dispose が先）
+  //   2. その後、環境復元・設定キャッシュ消去・originalCwd での loadSettings が行われる
+  //   3. worktree / resume / forkSession / name は undefined に上書きされ、再開時の起動専用オプションが残らない
+  //   4. WORKING_DIR / SESSION_NAME / SESSION_ID の環境変数は「除外対象」なので展開されない
+  //   5. 完全な初期化（initializeForInteractiveStartup、モデルプロバイダ起動など）はここでは行わず、
+  //      マウント後の TUI に任せる
   it('loads settings and all resources at originalCwd after old resources have closed', async () => {
     vi.mocked(validateTheme).mockImplementationOnce(() => {
       // 重建项目必须在初始化前恢复 TUI 的内置插件启用契约。
+      // プロジェクトを再構築するときは、初期化（テーマ検証）より前に TUI 用の組み込みプラグイン有効化の契約を復元しておく必要がある。
       expect(next.enableBuiltinPluginsForTui).toHaveBeenCalled();
       expect(next.reloadPlugins).toHaveBeenCalledOnce();
       return null;
@@ -273,6 +309,9 @@ describe('rebuildInteractiveProject', () => {
     expect(received?.environmentOptionNames).not.toContain('sessionId');
     expect(result.config).toBe(next);
   });
+  // 【補足】端末の背景色はプロセス単位の状態。旧 Config の dispose 前に読み取り、新しい Config の
+  // storage.initialize() より前に setTerminalBackground() で引き継がれることを確認する。
+  // これが失われると auto テーマ（背景色に応じた配色切り替え）が動かなくなる。undefined もそのまま渡る。
   it.each([
     { name: 'dark', background: '#14161e' },
     { name: 'light', background: '#ffffff' },
@@ -321,6 +360,8 @@ describe('rebuildInteractiveProject', () => {
       expect(result.config).toBe(next);
     },
   );
+  // 【補足】失敗時の後始末: validateTheme で例外を起こし、作りかけの新 Config（next）が dispose され、
+  // 例外が呼び出し元へ再送出されることを確認する。後始末が無いと MCP 接続などの資源がリークする。
   it('disposes a partially initialized replacement and restores its injected environment on failure', async () => {
     vi.mocked(validateTheme).mockImplementationOnce(() => {
       throw new Error('initialization failed');
@@ -352,6 +393,7 @@ describe('rebuildInteractiveProject', () => {
     ).rejects.toThrow('initialization failed');
     expect(next.dispose).toHaveBeenCalled();
     // 初始化失败后不得保留目标项目注入值。
+    // 初期化に失敗した後は、移動先プロジェクトが注入した環境変数の値を残してはならない。
     expect(restoreLoadedEnvironment).toHaveBeenLastCalledWith();
   });
 });

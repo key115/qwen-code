@@ -354,10 +354,16 @@ export class ToolUseResultBuilder {
   }
 
   // -- Output --
+  // （最終出力を取り出すメソッド）
 
   /**
    * Produce the final ordered ToolResultMessage[].
    * Returns a defensive copy so the builder can be discarded.
+   *
+   * 日本語
+   * 最終的な順序付き ToolResultMessage[] を生成する。
+   * ビルダーを破棄できるよう、防御的コピー（defensive copy）を返す。
+   * 【補足】`[...this.messages]` はスプレッド構文による浅いコピー（Java の new ArrayList<>(list) 相当）。
    */
   build(): ToolResultMessage[] {
     return [...this.messages];
@@ -367,6 +373,10 @@ export class ToolUseResultBuilder {
    * Retrieve the context modifier function (if any tool_result carried one).
    * Used by the STE to apply serial context modification without
    * iterating over all messages.
+   *
+   * 日本語
+   * コンテキスト変更関数を取り出す（tool_result がそれを持っていた場合）。
+   * STE が全メッセージを走査せずに、逐次ツール用のコンテキスト変更を適用するために使う。
    */
   getContextModifier(): ((ctx: ToolUseContext) => ToolUseContext) | undefined {
     return this.contextModifierFn;

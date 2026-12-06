@@ -11,7 +11,13 @@
 import { describe, it, expect, vi } from 'vitest';
 import { createAfterLayoutRegistry } from './layout-effects.js';
 
+// 【補足】このファイルの役割: layout-effects.ts の createAfterLayoutRegistry() のテスト。
+// この登録簿は「Yoga のレイアウト計算が終わった直後に実行したいコールバック」（hooks/use-after-layout.ts 経由で
+// 登録される）を管理し、ink.tsx の settleLayoutForFrame() が各フレームで hasPending() / runPending() を呼ぶ。
+// ここでは、実行待ち（armed / pending）の管理、優先度順の実行、登録解除、同一パス内の再登録の扱いを検証する。
 describe('createAfterLayoutRegistry', () => {
+  // 【補足】コールバックは「実行待ち」状態のときだけ 1 回実行され、markPending() で再び実行待ちになる。
+  // 毎フレーム全コールバックを走らせないための仕組み。
   it('runs a registered callback once per arming', () => {
     const registry = createAfterLayoutRegistry();
     const callback = vi.fn();
@@ -32,6 +38,7 @@ describe('createAfterLayoutRegistry', () => {
     expect(callback).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】hasPending() は、収束ループ（settle loop）が「まだ処理すべきコールバックがあるか」を判断するのに使う。
   it('reports pending work so the settle loop knows to keep going', () => {
     const registry = createAfterLayoutRegistry();
     const callback = vi.fn();
@@ -45,6 +52,8 @@ describe('createAfterLayoutRegistry', () => {
     expect(registry.hasPending()).toBe(true);
   });
 
+  // 【補足】priority の値が小さいもの（親コンテナ = 0）から実行する。親の計測結果が子の props になることが多く、
+  // 逆順だと収束までのパスが 1 回余計にかかるため。
   it('runs lower priorities first regardless of registration order', () => {
     const registry = createAfterLayoutRegistry();
     const order: string[] = [];
@@ -59,6 +68,8 @@ describe('createAfterLayoutRegistry', () => {
     expect(order).toEqual(['container', 'items', 'diagnostics']);
   });
 
+  // 【補足】register() の戻り値（解除関数）を呼ぶと、実行待ちだったコールバックも呼ばれなくなる。
+  // アンマウント済みコンポーネントの状態更新を防ぐため。
   it('stops calling a callback after it unregisters', () => {
     const registry = createAfterLayoutRegistry();
     const callback = vi.fn();
@@ -92,6 +103,7 @@ describe('createAfterLayoutRegistry', () => {
     expect(registry.hasPending()).toBe(true);
   });
 
+  // 【補足】何も登録されていなければ、実行待ちは無く runPending() も安全に何もしない。
   it('is inert when nothing is registered', () => {
     const registry = createAfterLayoutRegistry();
     expect(registry.hasPending()).toBe(false);

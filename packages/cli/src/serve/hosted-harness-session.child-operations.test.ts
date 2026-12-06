@@ -1591,12 +1591,18 @@ describe('Hosted Harness no-tool session', () => {
     ).toBe(204);
   }, 45_000);
 
+  // 【補足】落ちた Turn が無く、待機中のメッセージだけがある場合（attempted: false）は、
+  // stop はポンプ処理を待たずに即座に応答し、待機中メッセージをキャンセル決着させる。
   it('has a stop with no crashed message turn owed answer without waiting for the pass', async () => {
     const { server, pass, stop, recoveryBlocked, settles } =
       await loadCrashedMessageTurn({ attempted: false, holdAt: 'input read' });
     // The waiting message settles cancelled at once, and nothing is left
     // that the pass could be settling. A stop that waited would hold until
     // the pass is let go, so the window can be wide.
+    //
+    // 日本語
+    // 待機中のメッセージはすぐにキャンセルとして決着し、ポンプ処理が決着させうるものは何も残らない。
+    // もし stop が待つ実装なら pass を解放するまで止まったままなので、判定の猶予（5 秒）は広く取ってよい。
     const stopping = stop();
     expect(
       await Promise.race([
@@ -1617,6 +1623,8 @@ describe('Hosted Harness no-tool session', () => {
     ).toBe(204);
   }, 45_000);
 
+  // 【補足】クローズ（DELETE）が始まった後に届いたメッセージは 409 hosted_session_closing で拒否する。
+  // ジャーナルの seal（封印）をゲートで止めて「クローズ処理の最中」を作り、その間に receive を送る。
   it('refuses a message once the Session close began', async () => {
     const { server, receive } = await loadMessageParent();
     let entered!: () => void;
@@ -1646,6 +1654,7 @@ describe('Hosted Harness no-tool session', () => {
     try {
       // The close already cancelled the pending inputs: a receipt now
       // would wait for a turn nothing runs.
+      // （クローズはすでに保留中の入力をキャンセルした。今受領すると、誰も実行しない Turn を待ち続けることになる。）
       const refused = await receive('msg_after_close');
       expect(refused.status).toBe(409);
       expect(refused.body.code).toBe('hosted_session_closing');
@@ -1663,6 +1672,9 @@ describe('Hosted Harness no-tool session', () => {
     expect(state.model).not.toHaveBeenCalled();
   });
 
+  // 【補足】逆に、クローズ開始前にチェックを通過した受信は、クローズがその完了を待ってから保留入力を
+  // キャンセルする。receive をゲートで止めている間に DELETE を送り、200ms 経ってもクローズが
+  // 終わらないこと、解放後は受信 202 → クローズ 204 で、入力は受理されてからキャンセル決着することを確認する。
   it('lets a message admitted before the close land before its pending inputs are cancelled', async () => {
     const { server, receive } = await loadMessageParent();
     let entered!: () => void;
@@ -1694,6 +1706,7 @@ describe('Hosted Harness no-tool session', () => {
         closed = true;
       });
     // The close waits for the receipt that passed its check.
+    // （クローズは、チェックを通過済みの受領を待つ。）
     await new Promise((resolve) => setTimeout(resolve, 200));
     expect(closed).toBe(false);
     release();
@@ -1703,6 +1716,7 @@ describe('Hosted Harness no-tool session', () => {
     expect((await closing).status).toBe(204);
     // Its input is cancelled with the other pending inputs, never left
     // waiting for a turn after the Session closed.
+    // （その入力は他の保留入力と一緒にキャンセルされ、Session が閉じた後に Turn を待ったまま残ることはない。）
     const events = await journalEvents();
     expect(
       events.some(
@@ -1723,6 +1737,13 @@ describe('Hosted Harness no-tool session', () => {
 
   // H4e-b1: the reopen verifier admits the lead's team roster and board, so
   // a Session that led a team reopens with its own committed history.
+  //
+  // 日本語
+  // H4e-b1: 再オープン時の検証器は、リーダー（lead）のチーム名簿（roster）とボード（board）を受け入れる。
+  // そのため、チームを率いた Session は自分がコミットした履歴のまま再オープンできる。
+  // 【補足】テスト名の「plan gate off」: teamPlan を有効にしてプランを提出（submitPlan）した後、
+  // teamPlan を無効に切り替え、無効のまま load しても team_plan ドメインを含むジャーナルを
+  // 再オープンできることを確かめる。finally で domainEnablement を既定値に戻し、他テストへの影響を防ぐ。
   it('reopens a Session whose journal carries its team, board and plan with the plan gate off', async () => {
     domainEnablement.childRun = true;
     domainEnablement.teamPlan = true;
@@ -1861,6 +1882,13 @@ describe('Hosted Harness no-tool session', () => {
   // Session — every non-plain-object lineage is a 400 with the same code
   // the malformed object shapes already get, and only absent or `null`
   // lineage means "root".
+  //
+  // 日本語
+  // 配列の `lineage`（系譜: 親 Session の情報）を、黙ってルート Session として受け入れてはならない。
+  // プレーンオブジェクト以外の lineage はすべて、形の壊れたオブジェクトと同じコードの 400 になる。
+  // 「ルート」を意味するのは lineage が無いか `null` の場合だけ。
+  // 【補足】JavaScript では typeof [] === 'object' なので、配列チェックを忘れると配列がオブジェクトとして
+  // 素通りしてしまう。それを防ぐための回帰テスト。
   it('refuses an array-valued lineage on session create', async () => {
     const server = await app(true);
     const created = await headers(supertest(server).post('/session')).send({
@@ -1897,6 +1925,16 @@ describe('Hosted Harness no-tool session', () => {
   // receive `409 child_operation_conflict` both for attach and for
   // fail-started=true. The relay reconciles from the record instead of
   // blaming the wire code, but the wire must refuse those calls anyway.
+  //
+  // 日本語
+  // 記録上の事実（record truth）は、証明されていない開始を許さない。意図（intent）しか記録されていない
+  // 子実行には、attach にも fail（started=true）にも `409 child_operation_conflict` が返る。リレーは
+  // 通信上のコードを責めるのではなく記録から整合を取り直すが、それでも通信レベルでこれらの呼び出しは拒否しなければならない。
+  // 【注意: 実装との差異】上のコメントは `child_operation_conflict` と書いているが、テストが期待している
+  // コードは 409 `child_operation_record`。
+  // 【補足】手順: モデルモックが agent ツール（同期実行の子エージェント）を呼び、child_run ドメインが
+  // コミット（intent 状態）されるのを待ってから、子操作ルートに attach / fail を送って拒否を確認する。
+  // 最後に正規の流れ（dispatch_started → attach）が 202 で通ることも確認する。
   it('refuses an attach or start-fail over a run that never dispatched', async () => {
     domainEnablement.childRun = true;
     mockBrokerBroker();
@@ -1977,6 +2015,7 @@ describe('Hosted Harness no-tool session', () => {
       { timeout: 15_000, interval: 100 },
     );
     // The intent state has no legal successor for attach or for fail-truth.
+    // （intent 状態からは、attach にも「開始済みの失敗」にも正当な遷移先が無い。）
     const attachRefused = await operation({
       kind: 'attach',
       childSessionId: '550e8400-e29b-41d4-a716-446655440001',
@@ -1991,6 +2030,7 @@ describe('Hosted Harness no-tool session', () => {
     expect(failRefused.status).toBe(409);
     expect(failRefused.body.code).toBe('child_operation_record');
     // And the lawful path the honest chain takes: dispatch then attach.
+    // （そして正直な手順が通る正規の経路: dispatch してから attach。）
     await operation({
       kind: 'dispatch_started',
       dispatchId: 'dispatch-1',
@@ -2009,6 +2049,12 @@ describe('Hosted Harness no-tool session', () => {
   // replay restating it settles, but renaming it answers the relay's
   // readable refusal — 409 child_operation_record — and a malformed id
   // never reaches the record machine at all.
+  //
+  // 日本語
+  // 「一度も開始しなかった」という判定は、払い出した（minted）子 Session を通信上で名乗る。
+  // `creation_failed` の `fail` は `childSessionId` を受け付け、同じ内容の再送（replay）は決着として通るが、
+  // 別の ID に名前を変えるとリレーが読める拒否（409 child_operation_record）になる。形式の壊れた ID は
+  // そもそも記録の状態機械（record machine）まで届かない。
   it('commits a never-started verdict naming its minted Session', async () => {
     domainEnablement.childRun = true;
     mockBrokerBroker();
@@ -2104,6 +2150,7 @@ describe('Hosted Harness no-tool session', () => {
       childSessionId,
     }).expect(202);
     // A replay restating the same Session is the same revision.
+    // （同じ Session を名乗る再送は同じリビジョン扱いで、冪等（idempotent）に 202 を返す。）
     await operation({
       kind: 'fail',
       stopReason: 'creation_failed',
@@ -2125,6 +2172,11 @@ describe('Hosted Harness no-tool session', () => {
   // Harness generation was lost — dispatched, never continued. The op
   // admits only the lost-Runtime reason, and a replay restating the same
   // verdict is the same revision.
+  //
+  // 日本語
+  // #14387: Harness の世代（generation）が失われた子実行（dispatch 済みだが継続されなかった）に対する、
+  // リレーの「復旧ブロック」決着（recovery_blocked）。この操作が受け付ける理由は Runtime 喪失
+  // （runtime_lost）だけで、同じ判定を述べる再送は同じリビジョンとして扱う。
   it('commits a recovery-blocked verdict over a lost generation', async () => {
     domainEnablement.childRun = true;
     mockBrokerBroker();
@@ -2212,6 +2264,7 @@ describe('Hosted Harness no-tool session', () => {
       generation: '1',
     }).expect(202);
     // Only the lost-Runtime reason is admitted; anything else is a 400.
+    // （受け付けるのは Runtime 喪失の理由だけ。それ以外は 400。）
     const badReason = await operation({
       kind: 'recovery_blocked',
       reason: 'child_failed',
@@ -2225,6 +2278,7 @@ describe('Hosted Harness no-tool session', () => {
       childSessionId,
     }).expect(202);
     // A replay restating the same verdict is the same revision.
+    // （同じ判定の再送は同じリビジョン扱いで、再び 202。）
     await operation({
       kind: 'recovery_blocked',
       reason: 'runtime_lost',
@@ -2237,6 +2291,13 @@ describe('Hosted Harness no-tool session', () => {
   // notification an already-idle parent only receives when the route kicks
   // its wake scheduler — the scheduler parks on an empty next() and never
   // rescans on its own. The kick fires on a replay too.
+  //
+  // 日本語
+  // #14387: バックグラウンド子実行のブロック決着は通知をコミットするが、すでにアイドルの親がそれを
+  // 受け取るのは、ルートがウェイクスケジューラーを kick したときだけ。スケジューラーは空の next() で
+  // 待機に入り、自分から再走査（rescan）はしない。kick は再送のときも発火する。
+  // 【補足】run_in_background: true の agent 呼び出しで親 Turn をすぐ決着させ、アイドルにしてから
+  // recovery_blocked を送る。kick はスパイで数えるだけ（実際のウェイクは走らせない）。
   it('kicks the wake scheduler of an idle parent on a recovery-blocked settlement', async () => {
     domainEnablement.childRun = true;
     mockBrokerBroker();
@@ -2300,6 +2361,7 @@ describe('Hosted Harness no-tool session', () => {
         }))();
     // The background launch settles the parent's turn — the Session is
     // idle when the relay's verdict lands.
+    // （バックグラウンド起動は親の Turn を決着させるので、リレーの判定が届く時点で Session はアイドル。）
     await vi.waitFor(
       async () => {
         const status = await headers(
@@ -2340,6 +2402,7 @@ describe('Hosted Harness no-tool session', () => {
     expect(kick).toHaveBeenCalledTimes(1);
     // The settlement's idempotent skip does not extend to the delivery: a
     // replay restating the verdict kicks again.
+    // （決着の冪等スキップは配送には及ばない。判定を述べ直す再送でも再び kick する。）
     kick.mockClear();
     await operation({
       kind: 'recovery_blocked',
@@ -2352,6 +2415,14 @@ describe('Hosted Harness no-tool session', () => {
   // still restores the stamped authority. A pre-try return leaking it
   // would attach the claim's lifecycle headers onto this shared client's
   // every later write, and a refusal like that restores nothing at all.
+  //
+  // 日本語
+  // claim（ライフサイクル権限の主張）付きリクエストを早期に拒否する場合（入力検証・プロファイル・ブロック）でも、
+  // スタンプした権限は必ず元に戻す。try より前で return してスタンプを漏らすと、claim のライフサイクル用ヘッダーが
+  // この共有クライアントのその後のすべての書き込みに付いてしまう。しかもそういう拒否は何も元に戻さない。
+  // 【補足】state.setLifecycleAuthority（ストアクライアントに claim をスタンプするモック）が、
+  // 最後に undefined で呼ばれている（= 解除された）ことで「漏れていない」ことを確認する。
+  // authorizeOrdinary を DRAINING で拒否させ、通常の認可経路が閉じた状況を作っている。
   it('never leaks the claimed stamp through an early refusal', async () => {
     domainEnablement.childRun = true;
     const server = await app(true);
@@ -2374,6 +2445,8 @@ describe('Hosted Harness no-tool session', () => {
     );
     // The validation arm: the childRunId the route rejects with 400
     // invalid_child_operation *after* the claim was stamped.
+    // （入力検証の分岐: claim をスタンプした「後」に、ルートが 400 invalid_child_operation で拒否する
+    // childRunId を送る。実際のボディは operationId も 'not-a-uuid' なので、それが拒否理由かもしれない【推測】。）
     state.setLifecycleAuthority.mockClear();
     const refused = await headers(
       supertest(server).post(`/session/${SESSION_ID}/children/operations`),
@@ -2395,6 +2468,8 @@ describe('Hosted Harness no-tool session', () => {
 
     // The profile arm: a Session with no child Agents at all answers
     // hosted_children_unavailable on the same seam — same restore.
+    // （プロファイルの分岐: 子エージェントを持たない Session は、同じ継ぎ目で
+    // hosted_children_unavailable を返す。こちらも同じく権限を元に戻す。）
     state.authorizeOrdinary.mockRejectedValue(
       new ManagedSessionStoreHttpError(
         409,
@@ -2433,6 +2508,16 @@ describe('Hosted Harness no-tool session', () => {
   // P1 (lifecycle fence): with ordinary authorization closed by the
   // closing parent's fence, its own child cleanup must present the
   // matching lifecycle claim to pass — and nothing else may.
+  //
+  // 日本語
+  // P1（ライフサイクルの fence）: 閉じかけの親の fence によって通常の認可が閉じている間は、
+  // 親自身の子の後片付けだけが、一致するライフサイクル claim を提示して通過できる。それ以外は何も通らない。
+  // 【補足】fence のエラーコード 2 種（managed_session_lifecycle_active / workspace_lifecycle_claim_fenced）
+  // それぞれで、次を確認する:
+  //   1. claim なしの cancel → 409 hosted_lifecycle_operation_active（authorizeLifecycle は呼ばれない）
+  //   2. claim 付き cancel → 202。子の requestStop 実行中もストアクライアントに claim がスタンプされている
+  //   3. ゲート自身が claim を拒否 → 409 hosted_lifecycle_operation_conflict、スタンプは解除される
+  //   4. 次の有効な claim（kind: delete）は前の拒否に影響されず独立に評価される
   it.each([
     'managed_session_lifecycle_active',
     'workspace_lifecycle_claim_fenced',
@@ -2513,6 +2598,7 @@ describe('Hosted Harness no-tool session', () => {
       await posted;
       // Let the launch turn settle fully: the fence must close only after
       // its answers exist, not against mid-flight writes.
+      // （起動 Turn を完全に決着させる。fence を閉じるのはその応答がそろった後であり、書き込みの途中ではない。）
       await vi.waitFor(
         async () => {
           const status = await headers(
@@ -2532,6 +2618,7 @@ describe('Hosted Harness no-tool session', () => {
           .set('X-Qwen-Client-Id', clientId)
           .send({ operationId: randomUUID(), childRunId, ...body });
       // No claim presented: the ordinary fence keeps refusing.
+      // （claim を提示しない場合: 通常の fence が拒否し続ける。）
       const active = await operation({ kind: 'cancel' });
       expect(active.status).toBe(409);
       expect(active.body.code).toBe('hosted_lifecycle_operation_active');
@@ -2542,6 +2629,14 @@ describe('Hosted Harness no-tool session', () => {
       // moment the child operation's verb commits, the store client still
       // carries the claim — the stamp is only restored at the route's
       // own boundary, never before the write.
+      //
+      // 日本語
+      // 一致するライフサイクル claim の場合: 専用のゲートで認可され、fence のフェーズが要求するライフサイクル種別
+      // （ここでは close）を渡す（副作用前の評価で DRAINING を要求することはない）。さらに、子操作の動詞
+      // （requestStop）がコミットされる瞬間にも、ストアクライアントはまだ claim を持っている。スタンプが
+      // 元に戻されるのはルート自身の境界でだけで、書き込みより前に戻されることはない。
+      // 【補足】requestStop をスパイし、実行時点の最後の setLifecycleAuthority 呼び出し引数を
+      // stampedDuringVerb に記録して確認する。
       const originalRequestStop = HostedChildAgentSession.prototype.requestStop;
       let stampedDuringVerb: unknown;
       vi.spyOn(
@@ -2572,6 +2667,8 @@ describe('Hosted Harness no-tool session', () => {
       // A claim the gate itself refuses: conflict, never a silent pass —
       // and the shared client authority is restored, so a fresh valid
       // claim can still be evaluated on the next request.
+      // （ゲート自身が拒否する claim: 黙って通さず conflict にする。共有クライアントの権限は元に戻されるので、
+      // 次のリクエストでは新しい有効な claim を改めて評価できる。）
       state.authorizeLifecycle.mockRejectedValueOnce(
         new ManagedSessionStoreHttpError(
           409,
@@ -2592,6 +2689,7 @@ describe('Hosted Harness no-tool session', () => {
       expect(state.setLifecycleAuthority).toHaveBeenLastCalledWith(undefined);
       // The very next valid claim evaluates independently of that refusal:
       // it is passed its own lifecycle kind and gets its own gate answer.
+      // （直後の有効な claim は、前の拒否とは独立に評価される。自分のライフサイクル種別が渡され、自分のゲート応答を得る。）
       await operation({
         kind: 'cancel',
         authority: {
@@ -2612,6 +2710,20 @@ describe('Hosted Harness no-tool session', () => {
     60_000,
   );
 
+  // 【補足】#14062 の回帰テスト: send_message ツールの引数が大きすぎる場合に、モデル側（ツール結果）と
+  // 記録側（Session Store のインライン上限）の境界を正しく守るか。本物のモデル通信経路
+  // （runHostedHarnessTextTurn）を、OpenAI 互換の偽モデルサーバー（SSE でストリーミング応答）に向けて動かす。
+  // 偽モデルの応答:
+  //   1 回目: send_message を巨大な message で呼ぶ（call-dense）
+  //   2 回目: 'shorter' で再試行（call-retry）
+  //   3 回目: 'RECOVERED_14062' というテキストで終了
+  // mode ごとの違い:
+  //   - member / child: チームメンバー / 子として parent に送る。1 回目は byte_limit で拒否、2 回目で配送予約
+  //   - assistant-*: 65,400 文字のアシスタント記録自体がストア上限を超え、Turn は error で終わる（要求 1 回のみ）
+  //   - hook: PreToolUse フックが入力を巨大な message に書き換え、それが byte_limit で拒否される
+  //   - member-bob / member-broadcast: メンバー間メッセージはコマンド経路（session_command）を通る
+  // 'member' では detach → load 後もトランスクリプトに拒否理由と回復結果が残ることも確認する。
+  // dense は JSON エスケープで膨らむ文字列で、「エンコード後のバイト数」で上限判定されることを突く。
   it.each([
     'member',
     'child',
@@ -2634,6 +2746,8 @@ describe('Hosted Harness no-tool session', () => {
           : mode === 'member-broadcast'
             ? '*'
             : 'parent';
+      // 【補足】コマンド経路の runCommand をスパイし、本物の処理の後でリーダーが受理・回答したことにする
+      // （handover → answered）。本来は別プロセスのリーダーが応答する部分をテスト内で代行している。
       const runCommand = HostedSessionCommandSession.prototype.runCommand;
       const commandCalls = vi
         .spyOn(HostedSessionCommandSession.prototype, 'runCommand')
@@ -2657,6 +2771,8 @@ describe('Hosted Harness no-tool session', () => {
           tool_call_id?: string;
         }>;
       }> = [];
+      // 【補足】OpenAI 互換の Chat Completions を返す偽モデルサーバー。受け取った要求を requests に
+      // 保存し、Server-Sent Events（`data: ...\n\n` 形式）で delta チャンクと [DONE] を返す。
       const modelServer = createServer(async (req, res) => {
         if (req.method !== 'POST') {
           res.writeHead(404).end();
@@ -2724,6 +2840,8 @@ describe('Hosted Harness no-tool session', () => {
       const address = modelServer.address();
       if (!address || typeof address === 'string')
         throw new Error('No model address');
+      // 【補足】設定ファイルと環境変数（vi.stubEnv）で、モデル呼び出し先を偽サーバーに向ける。
+      // finally の vi.unstubAllEnvs() で元に戻す。
       const configDir = path.join(state.root, 'config');
       await mkdir(configDir);
       await writeFile(
@@ -2769,6 +2887,8 @@ describe('Hosted Harness no-tool session', () => {
           HostedWorkspaceBroker.prototype,
           'activeHoldRuntimeSessionIds',
         ).mockResolvedValue([]);
+        // 【補足】フックの結果そのものは 60KiB 未満（記録できる大きさ）だが、書き換え後のツール引数は
+        // send_message の上限を超える、という状況を作る。下の 2 つの expect はその前提の確認。
         const hookOutput = {
           hookSpecificOutput: {
             hookEventName: HookEventName.PreToolUse,
@@ -2826,6 +2946,8 @@ describe('Hosted Harness no-tool session', () => {
             };
           });
         }
+        // 【補足】state.model は通常モックだが、この 1 回だけ本物の runHostedHarnessTextTurn を呼ぶ。
+        // vi.importActual はモック化されたモジュールの本物の実装を取り出す vitest の API。
         const actual = await vi.importActual<
           typeof import('./hosted-harness-model.js')
         >('./hosted-harness-model.js');
@@ -2897,6 +3019,8 @@ describe('Hosted Harness no-tool session', () => {
             sessionId: SESSION_ID,
           },
         });
+        // 【補足】ジャーナルでの期待: プロンプト Turn の決着は 1 件（assistant-* は error、他は completed）、
+        // session_message の配送は parent 宛ての成功時のみ 1 件、session_command はコマンド経路のときだけ。
         const settlement = journal.events.filter(
           (event) =>
             event.kind === 'turn.settled' &&
@@ -2938,6 +3062,8 @@ describe('Hosted Harness no-tool session', () => {
         } else {
           expect(commandCalls).not.toHaveBeenCalled();
         }
+        // 【補足】モデル側での期待: 2 回目の要求に 1 回目の拒否理由（byte_limit）がツール結果として、
+        // 3 回目の要求に再試行の成功（配送予約 / リーダーの回答）がツール結果として含まれる。
         expect(requests).toHaveLength(assistantOverflow ? 1 : 3);
         if (assistantOverflow)
           expect(errors).toHaveBeenCalledWith(

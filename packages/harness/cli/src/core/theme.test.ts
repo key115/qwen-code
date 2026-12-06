@@ -10,6 +10,11 @@ import { validateTheme } from './theme.js';
 import { themeManager } from '../ui/themes/theme-manager.js';
 import { type LoadedSettings } from '../config/settings.js';
 
+// 【補足】このファイルの役割: ./theme.ts の validateTheme() のテスト。validateTheme は起動時
+// （startup/rootCommandHandler.ts、interactiveProjectRuntime.ts）に設定中のテーマ名が登録済みかを
+// 確認し、見つからなければエラーメッセージ（テーマ選択ダイアログを出すきっかけ）を返す。
+// theme-manager をモックし、テーマの検索結果を自由に差し替えて分岐を検証する。
+// isAutoThemeSetting は本物と同じ判定（undefined か 'auto'）を簡易実装している。
 vi.mock('../ui/themes/theme-manager.js', () => ({
   themeManager: {
     findThemeByName: vi.fn(),
@@ -21,6 +26,8 @@ vi.mock('../ui/themes/theme-manager.js', () => ({
 describe('theme', () => {
   let mockSettings: LoadedSettings;
 
+  // 【補足】LoadedSettings の全体を作るのは大変なので、使う merged.ui.theme だけを持つ
+  // オブジェクトを `as unknown as LoadedSettings` で型を偽って渡している（テストでよく使う手法）。
   beforeEach(() => {
     vi.clearAllMocks();
     mockSettings = {

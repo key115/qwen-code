@@ -15,6 +15,16 @@ import {
 } from './headlessSession.js';
 import type { ThreadHost } from '../thread-manager/thread-session/contract/hostContext.js';
 
+// 【補足】このファイルの役割: ./headlessSession.ts の HeadlessSession（-p / stream-json 実行の本体）の
+// 単体テスト。(1) stream-json 入力のユーザーメッセージ（テキスト・画像などの構造化コンテンツ）が
+// 壊されずにスレッドマネージャー（ThreadManager）へ渡るか、(2) 終了時のバックグラウンドタスク待機
+// ポリシー（./backgroundWindDownPolicy.ts）が正しく適用されるか、を検証する。
+
+// 【補足】最小構成の HeadlessSession を作るヘルパー。submitMessage のモックは呼ばれると即座に
+// private メソッド resolveTurn で結果（success）を返し、1 ターンを完了させる。
+// `session['resolveTurn']` のようなブラケット記法は、TypeScript の private メンバーに
+// テストからアクセスするための抜け道（コンパイル時の private チェックを回避できる）。
+// openedSessionId / host を直接設定し、セッションを開いた後の状態を作っている。
 function createSession() {
   const result = { type: 'result', subtype: 'success' } as SDKMessage;
   const manager = {
@@ -40,6 +50,9 @@ describe('headless stream-json user content', () => {
     source: { type: 'base64', media_type: 'image/png', data: 'aW1hZ2U=' },
   };
 
+  // 【補足】画像のみ / テキスト・画像・テキストの混在 / URL 参照の画像、の 3 パターンで、
+  // パース結果が ThreadManager.submitMessage の第 3 引数（ユーザーメッセージ）にそのまま入ることを確認する。
+  // 構造化コンテンツが文字列に潰されると画像などが LLM に届かなくなるため。
   it.each(
     [
       [image],
@@ -66,6 +79,8 @@ describe('headless stream-json user content', () => {
     },
   );
 
+  // 【補足】後方互換: 文字列のプロンプトはテキストブロックに変換され、content が文字列なら
+  // 文字列のまま、配列内の文字列要素はテキストブロックとして扱われる。
   it('keeps plain prompts and legacy string entries working', async () => {
     const { session, manager } = createSession();
     await session['submitTurn']('hello');
@@ -80,6 +95,7 @@ describe('headless stream-json user content', () => {
     ).toEqual([{ type: 'text', text: 'hello' }, parseSdkInputBlock(image)]);
   });
 
+  // 【補足】null 要素や text が数値のブロックなど不正な content は例外にする（黙って捨てない）。
   it.each(
     [
       [null],
@@ -93,6 +109,8 @@ describe('headless stream-json user content', () => {
   });
 });
 
+// 【補足】終了時のバックグラウンドタスク待機ポリシーの検証。環境変数を未設定（undefined）に
+// stubEnv してから各テストを行い、afterEach で元に戻す。
 describe('headless background wind-down policy', () => {
   const envName = `${BRAND_FIXED_ENV_PREFIX.replace(/_$/, '')}CLI_PRINT_BG_WAIT_CEILING_MS`;
 
@@ -113,6 +131,7 @@ describe('headless background wind-down policy', () => {
     });
   });
 
+  // 【補足】待機時間を明示した場合はその値だけを使い、10 秒のハード上限は付けない（0 は無期限）。
   it.each([
     ['30000', 30_000],
     ['0', 0],

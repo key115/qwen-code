@@ -28,6 +28,12 @@ import {
   MAX_TASK_OUTPUT_BYTES_DISPLAY,
 } from './diskOutput.js';
 
+// 【補足】このファイルの役割: ./diskOutput.ts（バックグラウンドタスクやシェル出力を `<taskId>.output` ファイルとして
+// ディスクに書き出し、後から末尾・差分・サイズを読み出すモジュール）の単体テスト。
+// 出力ディレクトリはモジュール内のグローバル変数で管理されるため、各テストで一時ディレクトリを
+// setTaskOutputDir() で設定し、終了時に _resetTaskOutputDirForTest() で元に戻す。
+// 主な利用元: ./TaskOutput.ts（シェル出力のディスク退避）、agents/ 配下のサブエージェント出力。
+
 describe('diskOutput', () => {
   let tmpDir: string;
 
@@ -54,6 +60,10 @@ describe('diskOutput', () => {
     });
   });
 
+  // 【補足】出力の基底ディレクトリ（base tmpdir）の決め方の検証。POSIX では
+  // (1) $TMPDIR が設定されていればそれを優先、(2) 無ければ /tmp が書き込み可能か確認して使う、
+  // (3) 使えなければ os.tmpdir() にフォールバック、という順で決まる。結果はキャッシュされるため、
+  // 各テストで環境変数を戻し、_resetTaskOutputDirForTest() でキャッシュを消している。
   describe('base tmpdir resolution', () => {
     const originalTmpDir = process.env['TMPDIR'];
 
@@ -91,6 +101,13 @@ describe('diskOutput', () => {
       async () => {
         // The HarmonyOS app sandbox exposes a /tmp that resolves but cannot be
         // written, so resolution must not accept it on existence alone.
+        //
+        // 日本語
+        // HarmonyOS のアプリサンドボックスでは /tmp のパス解決はできるが書き込みはできない。
+        // そのため「存在するか」だけで /tmp を採用してはならない。
+        // 【補足】vi.resetModules() + vi.doMock() で node:fs の accessSync を常に失敗させ（＝書き込み不可を再現）、
+        // その状態で diskOutput.js を動的 import し直して、フォールバック先が使われることを確認する。
+        // vi.mock と違い vi.doMock は巻き上げられないため、テスト内の特定のタイミングだけモックを差し込める。
         delete process.env['TMPDIR'];
         const fallbackTmp = fs.mkdtempSync(
           path.join(os.tmpdir(), 'fallback-tmp-'),
@@ -109,6 +126,10 @@ describe('diskOutput', () => {
         // Without TMPDIR, os.tmpdir() resolves to /tmp itself on macOS, which
         // would make the assertion below hold either way. Point it elsewhere so
         // the test actually distinguishes the two branches.
+        //
+        // 日本語
+        // TMPDIR が無いと macOS では os.tmpdir() が /tmp そのものになり、どちらの分岐でも下のアサーションが
+        // 成り立ってしまう。別の場所を指させて、2 つの分岐を確実に区別できるようにする。
         vi.doMock('node:os', async () => {
           const actual =
             await vi.importActual<typeof import('node:os')>('node:os');
@@ -147,6 +168,8 @@ describe('diskOutput', () => {
       expect(fs.readFileSync(outputPath, 'utf-8')).toBe('');
     });
 
+    // 【補足】出力ディレクトリ設定が変わった後でも、新しいディレクトリを作成して書けること
+    // （ディレクトリ作成済みのキャッシュが古いディレクトリに縛られていないこと）を確認する。
     it('creates a new output directory after the configured directory changes', async () => {
       const firstDir = path.join(tmpDir, 'first');
       const secondDir = path.join(tmpDir, 'second');
@@ -162,6 +185,7 @@ describe('diskOutput', () => {
       expect(fs.existsSync(secondPath)).toBe(true);
     });
 
+    // 【補足】第 2 引数で事前に確定（capture）したパスを渡した場合、現在のグローバル設定ではなくそのパスに作成する。
     it('initializes the captured output path instead of the current global directory', async () => {
       const capturedPath = path.join(
         tmpDir,
@@ -194,6 +218,8 @@ describe('diskOutput', () => {
     });
   });
 
+  // 【補足】DiskTaskOutput は append() で書き込みをキューに積み、非同期に順次ファイルへ書くクラス。
+  // flush() はキューが空になるまで待つ Promise を返す。
   describe('DiskTaskOutput', () => {
     it('appends content and flushes to file', async () => {
       const output = new DiskTaskOutput('disk-test-1');
@@ -213,10 +239,12 @@ describe('diskOutput', () => {
       output.append('data1');
       output.cancel();
       // After cancel, flush should resolve but file may be empty or partial
+      // cancel 後も flush は（永久に待たずに）解決すること。ファイルの中身は空か途中までの可能性がある
       await output.flush();
     });
   });
 
+  // 【補足】taskId ごとの DiskTaskOutput をモジュール内のレジストリ（Map）で管理する関数版 API の検証。
   describe('appendTaskOutput / flushTaskOutput', () => {
     it('writes content via the global registry', async () => {
       appendTaskOutput('global-task', 'chunk1');
@@ -246,6 +274,8 @@ describe('diskOutput', () => {
     });
   });
 
+  // 【補足】getTaskOutputDelta(taskId, fromOffset, maxBytes) は指定バイト位置から差分を読み、次回の読み出し位置
+  // newOffset を返す（ログの追いかけ読み用）。ファイル末尾より先を指定しても例外にせず空文字を返す。
   describe('getTaskOutputDelta', () => {
     it('reads delta from offset', async () => {
       appendTaskOutput('delta-task', 'AAABBBCCC');
@@ -305,6 +335,7 @@ describe('diskOutput', () => {
     });
   });
 
+  // 【補足】ディスク出力の上限（5GB）の表示用文字列。切り詰め通知メッセージに埋め込まれる。
   describe('MAX_TASK_OUTPUT_BYTES_DISPLAY', () => {
     it('is a human-readable string', () => {
       expect(MAX_TASK_OUTPUT_BYTES_DISPLAY).toBe('5GB');

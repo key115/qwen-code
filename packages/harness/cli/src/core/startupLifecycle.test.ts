@@ -17,6 +17,19 @@ import {
 } from '@qwen-code/core';
 import { registerCleanup } from '../utils/cleanup.js';
 
+// 【補足】このファイルの役割: ./startupLifecycle.ts の runAfterConfigInitializedStartup() のテスト。
+// この関数は Config 初期化後に 1 度だけ、(1) bash シェルの事前ウォームアップ（prewarmShellProvider）と
+// (2) システムプロンプト用 git 状態の事前取得（getSystemContext）を「待たずに」開始し、
+// 終了時のクリーンアップ（registerCleanup）で中断シグナル（AbortSignal）を発火させる。
+// 呼び出し元は startup/startupCoordinator.ts。
+// 以下を検証する:
+// - 未初期化なら何もせず false、初期化後は true
+// - Bash ツールが無い / 未信頼フォルダーでは対応する事前処理をしない
+// - 事前処理の完了を待たない（永遠に解決しない Promise でも即座に true が返る）
+// - クリーンアップ関数を呼ぶと進行中の処理が abort される
+
+// 【補足】重い外部処理（git 実行・シェル起動）とログを vi.fn() に差し替え、
+// 呼ばれ方（引数・回数）だけを観測する。...actual で残りは本物を使う。
 vi.mock('@qwen-code/core', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@qwen-code/core')>();
   return {
@@ -38,6 +51,10 @@ vi.mock('../utils/cleanup.js', () => ({
 describe('startupLifecycle', () => {
   let config: Config;
 
+  // 【補足】本物の startupRuntime を作り、起動ゲート 'base' を開いておく（markReady）。
+  // これにより runOnceWhenReady('base', ...) が待たずに実行される。
+  // Config は必要なメソッドだけを持つスタブを `as unknown as Config` で渡す。
+  // ツールレジストリは 'Bash' のときだけツールを返し、Bash 事前ウォームアップの分岐に入るようにしている。
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(prewarmShellProvider).mockResolvedValue(undefined);
@@ -64,6 +81,8 @@ describe('startupLifecycle', () => {
     } as unknown as Config;
   });
 
+  // 【補足】1 回目は isInitialized が false（mockReturnValueOnce）なのでスキップして false。
+  // スキップは「1 回実行済み」として記録されず、2 回目の呼び出しでは正しく実行されて true になる。
   it('skips startup work while config is not initialized', async () => {
     vi.mocked(config.isInitialized).mockReturnValueOnce(false);
 
@@ -71,6 +90,9 @@ describe('startupLifecycle', () => {
     await expect(runAfterConfigInitializedStartup(config)).resolves.toBe(true);
   });
 
+  // 【補足】bash の事前ウォームアップが AbortSignal 付きで 1 回呼ばれ、クリーンアップが 2 つ
+  // （シェル用と git 用）登録されることを確認する。登録されたクリーンアップを全部呼ぶと
+  // シグナルが aborted になる＝CLI 終了時に未完了の事前処理が残らない。
   it('prewarms Bash and aborts unfinished work during cleanup', async () => {
     await expect(runAfterConfigInitializedStartup(config)).resolves.toBe(true);
 
@@ -92,6 +114,8 @@ describe('startupLifecycle', () => {
     expect(signal?.aborted).toBe(true);
   });
 
+  // 【補足】Bash ツールが無効化されている場合はシェルを温めても無駄なので呼ばない。
+  // クリーンアップは git 用の 1 つだけになる。
   it('does not prewarm when the Bash tool is unavailable', async () => {
     vi.mocked(config.getToolRegistry).mockReturnValueOnce({
       getTool: vi.fn(() => undefined),
@@ -103,6 +127,8 @@ describe('startupLifecycle', () => {
     expect(registerCleanup).toHaveBeenCalledOnce();
   });
 
+  // 【補足】`new Promise(() => {})` は永遠に解決しない Promise。それでも関数が完了するので、
+  // 事前処理を await していない（起動をブロックしない）ことが分かる。
   it('does not wait for shell prewarming to complete', async () => {
     vi.mocked(prewarmShellProvider).mockReturnValueOnce(
       new Promise<void>(() => {}),
@@ -113,6 +139,8 @@ describe('startupLifecycle', () => {
     expect(prewarmShellProvider).toHaveBeenCalledOnce();
   });
 
+  // 【補足】git 状態の事前取得がセッション ID と作業ディレクトリで呼ばれ、
+  // 開始（scheduled）と完了（completed）のログが出ることを確認する。ログは非同期なので waitFor で待つ。
   it('prewarms the git system context for the session working directory', async () => {
     await expect(runAfterConfigInitializedStartup(config)).resolves.toBe(true);
 
@@ -133,6 +161,8 @@ describe('startupLifecycle', () => {
     });
   });
 
+  // 【補足】abort イベントで reject する getSystemContext のモックを使い、クリーンアップ時に
+  // git の事前取得が中断され 'cancelled' ログが出ることを確認する（終了時に git プロセスを残さない）。
   it('cancels the git system context prewarm during cleanup', async () => {
     vi.mocked(getSystemContext).mockImplementationOnce(
       (_sessionId, _cwd, options) => {
@@ -162,6 +192,8 @@ describe('startupLifecycle', () => {
     });
   });
 
+  // 【補足】未信頼フォルダーでは git を実行しない（悪意あるリポジトリの git 設定・フック経由で
+  // コードが実行されるのを避けるため【推測】）。
   it('does not prewarm the git system context in an untrusted folder', async () => {
     vi.mocked(config.isTrustedFolder).mockReturnValue(false);
 

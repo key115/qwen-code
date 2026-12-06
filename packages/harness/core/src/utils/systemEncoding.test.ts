@@ -14,12 +14,26 @@ import * as os from 'node:os';
 import { detect as chardetDetect } from 'chardet';
 import { runLogger } from './runLogger.js';
 
+// 【補足】このファイルの役割: systemEncoding.ts（シェル出力などのバイト列をどの文字コードで
+// デコードするかを決める処理）のテスト。判定の流れ:
+//   1. システムの文字コードを調べる（結果はキャッシュ）
+//      - Windows: `chcp` コマンドの出力からコードページ番号を取り出し、windowsCodePageToEncoding で名前に変換
+//        （例: 932 → shift_jis、65001 → utf-8）
+//      - Unix 系: 環境変数 LC_ALL > LC_CTYPE > LANG の順でロケールを見て「.」の後ろを取り出す
+//        （例: ja_JP.UTF-8 → utf-8）。どれも無ければ `locale charmap` コマンドを実行
+//   2. システムの文字コードが分からなければ、chardet ライブラリでバイト列の内容から推定（キャッシュしない）
+//   3. それも失敗したら utf-8 にフォールバック
+// child_process / os / chardet は vi.mock で自動モック（全関数がダミーの vi.fn() になる）にしている。
+// 【補足】この harness 版とほぼ同じ実装が packages/core/src/utils/systemEncoding.ts にもある。
+
 // Mock dependencies
+// 依存モジュールをモックする
 vi.mock('child_process');
 vi.mock('os');
 vi.mock('chardet');
 
 // Import the functions we want to test after refactoring
+// テスト対象の関数を import する（リファクタリング後のモジュールから）
 import {
   getCachedEncodingForBuffer,
   getSystemEncoding,
@@ -41,9 +55,11 @@ describe('Shell Command Processor - Encoding Functions', () => {
     mockedChardetDetect = vi.mocked(chardetDetect);
 
     // Reset the encoding cache before each test
+    // テストごとに文字コードのキャッシュをリセットする
     resetEncodingCache();
 
     // Clear environment variables that might affect tests
+    // テスト結果に影響しうるロケール系の環境変数を消す
     delete process.env['LC_ALL'];
     delete process.env['LC_CTYPE'];
     delete process.env['LANG'];
@@ -54,6 +70,7 @@ describe('Shell Command Processor - Encoding Functions', () => {
     resetEncodingCache();
   });
 
+  // 【補足】Windows のコードページ番号 → Node.js/iconv で使う文字コード名の対応表。未知の番号は null と警告。
   describe('windowsCodePageToEncoding', () => {
     it('should map common Windows code pages correctly', () => {
       expect(windowsCodePageToEncoding(437)).toBe('cp437');
@@ -88,6 +105,7 @@ describe('Shell Command Processor - Encoding Functions', () => {
     });
   });
 
+  // 【補足】chardet による内容ベースの推定。結果は小文字に正規化し、例外・null・文字列以外の戻り値はすべて null 扱い。
   describe('detectEncodingFromBuffer', () => {
     it('should detect encoding using chardet successfully', () => {
       const buffer = Buffer.from('test content', 'utf8');
@@ -140,6 +158,8 @@ describe('Shell Command Processor - Encoding Functions', () => {
     });
   });
 
+  // 【補足】Windows: chcp の出力（言語により文言が変わりうる）から末尾の数値を取り出す。
+  // コマンド失敗・解析不能・数値でない場合は null を返して警告する。
   describe('getSystemEncoding - Windows', () => {
     beforeEach(() => {
       mockedOsPlatform.mockReturnValue('win32');
@@ -211,12 +231,15 @@ describe('Shell Command Processor - Encoding Functions', () => {
       const result = getSystemEncoding();
       expect(result).toBe(null);
       // Should warn about unknown code page from windowsCodePageToEncoding
+      // windowsCodePageToEncoding から未知のコードページについての警告が出るはず
       expect(consoleWarnSpy).toHaveBeenCalledWith(
         'Unable to determine encoding for windows code page 99999.',
       );
     });
   });
 
+  // 【補足】Unix 系: LC_ALL > LC_CTYPE > LANG の優先順位でロケールを読む（POSIX の規則どおり）。
+  // 「.」が無いロケール（'C' など）はそのまま小文字で返す。空文字の環境変数は未設定扱いで locale charmap に進む。
   describe('getSystemEncoding - Unix-like', () => {
     beforeEach(() => {
       mockedOsPlatform.mockReturnValue('linux');
@@ -314,6 +337,9 @@ describe('Shell Command Processor - Encoding Functions', () => {
     });
   });
 
+  // 【補足】getCachedEncodingForBuffer: 上記を組み合わせた最終判定。システムの文字コード（null も含む）は
+  // 初回だけ調べてキャッシュし、外部コマンドを毎回実行しないようにする（シェル出力のたびに呼ばれるため）。
+  // 一方、chardet の推定結果はバッファの内容ごとに違うのでキャッシュしない。
   describe('getEncodingForBuffer', () => {
     beforeEach(() => {
       mockedOsPlatform.mockReturnValue('linux');
@@ -324,19 +350,23 @@ describe('Shell Command Processor - Encoding Functions', () => {
       const buffer = Buffer.from('test');
 
       // First call
+      // 1 回目の呼び出し
       const result1 = getCachedEncodingForBuffer(buffer);
       expect(result1).toBe('utf-8');
 
       // Change environment (should not affect cached result)
+      // 環境変数を変更する（キャッシュされた結果には影響しないはず）
       process.env['LANG'] = 'fr_FR.ISO-8859-1';
 
       // Second call should use cached value
+      // 2 回目の呼び出しはキャッシュ値を使うはず
       const result2 = getCachedEncodingForBuffer(buffer);
       expect(result2).toBe('utf-8');
     });
 
     it('should fall back to buffer detection when system encoding fails', () => {
       // No environment variables set
+      // 環境変数は未設定
       mockedExecSync.mockImplementation(() => {
         throw new Error('locale command failed');
       });

@@ -8,6 +8,13 @@ import { describe, expect, it, vi } from 'vitest';
 import type { VoiceRecorder } from '../hooks/use-voice-input.js';
 import { createVoiceRecorder } from './voice-recorder.js';
 
+// 【補足】このファイルの役割: voice-recorder.ts の createVoiceRecorder() のテスト。
+// これは複数の録音バックエンドを優先順位付きで試す「フォールバック付き録音器」を作る:
+// ネイティブ録音（@qwen-code/audio-capture）→ SoX →（Linux のみ）arecord。
+// 呼び出し元は ui/hooks/use-prompt-voice-input.ts。各バックエンドの生成関数を引数で注入できるので、
+// ここでは偽の録音器を渡して、選択順・フォールバック時のログ・ストリーミング対応の判定・インスタンス再利用を検証する。
+
+// 【補足】core のデバッグロガーをモックし、警告ログ（warn）の呼び出しを検証できるようにする。
 const debugLogger = vi.hoisted(() => ({
   warn: vi.fn(),
 }));
@@ -16,6 +23,7 @@ vi.mock('@qwen-code/qwen-code-core', () => ({
   createDebugLogger: () => debugLogger,
 }));
 
+// 【補足】成功する偽の録音器を作るヘルパー。overrides で start を失敗させる等の差し替えができる。
 function recorder(overrides: Partial<VoiceRecorder> = {}): VoiceRecorder {
   return {
     start: vi.fn().mockResolvedValue(undefined),
@@ -71,6 +79,7 @@ describe('createVoiceRecorder', () => {
     expect(soxRecorder.stop).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】ネイティブ録音が使えずフォールバックしたとき、原因が分からなくならないよう警告ログに残すことを確認する回帰テスト。
   it('logs the native backend failure when degrading to the fallback (#5583)', async () => {
     const nativeRecorder = recorder({
       start: vi
@@ -97,6 +106,8 @@ describe('createVoiceRecorder', () => {
     expect(soxRecorder.start).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】Linux では SoX を arecord より優先する。SoX は無音検出による自動停止ができるため、
+  // タップモード（キーを 1 回押して話し、黙ると自動で止まる操作）で必要になる。
   it('prefers sox before arecord on Linux so tap mode can auto-stop on silence', async () => {
     const nativeRecorder = recorder({
       start: vi.fn().mockRejectedValue(new Error('native unavailable')),
@@ -121,6 +132,9 @@ describe('createVoiceRecorder', () => {
     expect(arecordRecorder.start).not.toHaveBeenCalled();
   });
 
+  // 【補足】supportsStreaming() は「録音中の PCM を少しずつ取り出してリアルタイム ASR に送れるか」を示す。
+  // 実際に使われているバックエンドの申告をそのまま返し、シェル（SoX 等）にフォールバックした場合は
+  // drain を持っていても false になることを確認する。
   it('reports streaming support from the active native recorder', async () => {
     const nativeRecorder = recorder({
       supportsStreaming: vi.fn(() => true),
@@ -156,6 +170,8 @@ describe('createVoiceRecorder', () => {
     expect(voiceRecorder.supportsStreaming?.()).toBe(false);
   });
 
+  // 【補足】warmup（事前読み込み）・microphoneStatus（マイク権限照会）・start で同じバックエンドを使い回し、
+  // 生成関数が 1 回しか呼ばれないことを確認する（毎回作り直すとネイティブアドオンの再読み込み等が無駄に発生する）。
   it('reuses backend instances across warmup, status, and start', async () => {
     const nativeRecorder = recorder({
       warmup: vi.fn().mockResolvedValue(undefined),
@@ -179,6 +195,7 @@ describe('createVoiceRecorder', () => {
     expect(nativeRecorder.start).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】warmup の失敗は致命的ではなくログに残すだけで、その後の start() は通常どおりフォールバックできることを確認する。
   it('logs warmup failures and still lets start fall back', async () => {
     const nativeRecorder = recorder({
       warmup: vi.fn().mockRejectedValue(new Error('native load failed')),

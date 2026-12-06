@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: シェルコマンドのキャンセル・プロセスツリー後始末の「結合テスト」。
+// モックを使わず本物の子プロセスを起動し、ShellCommand.ts の wrapSpawn()、process-utils.ts の
+// killProcessGroup()、execFileNoThrow.ts の Windows プロセスツリー後始末が、実 OS 上で子孫プロセスまで
+// 確実に止めることを検証する。エージェントが実行したシェルコマンドをユーザーが中断（Esc 等）したとき、
+// 裏でプロセスが動き続けてファイルを書き換える事故を防ぐための重要な性質。
+// OS 依存の挙動を調べるため、it.skipIf で macOS（darwin）専用・Windows 専用のテストに分かれている。
+//
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import {
@@ -25,6 +32,17 @@ import { execFileNoThrow } from './execFileNoThrow.js';
 
 // Real process fan-out deliberately widens Darwin's child-before-parent group
 // signal delivery window. No signal traps or replacement sleep/touch binaries.
+//
+// 日本語
+// 実際に大量の子プロセスを生成（fan-out）することで、Darwin（macOS）で「プロセスグループへのシグナルが
+// 親より先に子へ届く」タイミングの窓を意図的に広げている。シグナルトラップや、sleep/touch の差し替え
+// バイナリは使わない（本物の挙動で検証する）。
+// 【補足】シナリオ:
+//   1. シェルで /bin/sleep を 128 個バックグラウンド起動し、続けて「sleep 30 → touch remote-finished.txt」を実行させる。
+//   2. ps でシェルの子として 129 個の sleep が揃うまで待つ（準備完了）。
+//   3. AbortController.abort() または command.kill() でキャンセルする。
+//   4. 結果が中断（interrupted）・SIGTERM であり、次のコマンド（touch）が実行されていないことを確認する。
+// 子の sleep が先に死ぬとシェルが次のコマンドへ進んでしまう競合を検出するのが狙い。
 it.skipIf(process.platform !== 'darwin').each(['/bin/zsh', '/bin/bash'])(
   'cancels %s without advancing to the next command when group members exit',
   async (shell) => {
@@ -80,6 +98,8 @@ it.skipIf(process.platform !== 'darwin').each(['/bin/zsh', '/bin/bash'])(
         expect(result.signal).toBe(os.constants.signals.SIGTERM);
         // The child can fork touch before the shell itself receives a group
         // signal. Observe beyond result settlement, not just root exit.
+        // シェル自身がグループシグナルを受け取る前に、子プロセスが touch を fork する可能性がある。
+        // ルートの終了だけでなく、結果確定後もしばらく観察する。
         await delay(100);
         expect(existsSync(path.join(dir, 'remote-finished.txt'))).toBe(false);
       } finally {
@@ -87,6 +107,7 @@ it.skipIf(process.platform !== 'darwin').each(['/bin/zsh', '/bin/bash'])(
           process.kill(-child.pid!, 'SIGKILL');
         } catch {
           /* already gone */
+          // （既に終了済み）
         }
         await exited;
         command.cleanup();
@@ -96,6 +117,9 @@ it.skipIf(process.platform !== 'darwin').each(['/bin/zsh', '/bin/bash'])(
   },
 );
 
+// 【補足】リーダープロセスが、SIGTERM を無視する detached（別プロセスグループ）の子を起動した後、
+// エスカレーション（SIGKILL への切り替え）前にリーダーだけが終了したケース。killProcessGroup が
+// 既知の子孫を取りこぼさず回収（reclaim）し、子が 30 秒後に書くはずのマーカーファイルが作られないことを検証する。
 it.skipIf(process.platform !== 'darwin')(
   'reclaims a known detached child after the leader exits before escalation',
   async () => {
@@ -124,6 +148,7 @@ it.skipIf(process.platform !== 'darwin')(
     });
     const exit = once(leader, 'exit');
     let escapedPid: number | undefined;
+    // 【補足】process.kill(pid, 0) はシグナルを送らずにプロセスの存在だけを確かめる Unix の慣用句。
     const alive = (pid: number) => {
       try {
         process.kill(pid, 0);
@@ -164,6 +189,7 @@ it.skipIf(process.platform !== 'darwin')(
           process.kill(pid, 'SIGKILL');
         } catch {
           /* already gone */
+          // （既に終了済み）
         }
       }
       await exit;
@@ -172,6 +198,9 @@ it.skipIf(process.platform !== 'darwin')(
   },
 );
 
+// 【補足】Windows 用: 子孫プロセスが標準出力パイプを継承していると、親が終了してもパイプが閉じず
+// 呼び出し側が待ち続けてしまう。タイムアウト時・キャンセル時のどちらでも execFileNoThrow が
+// プロセスツリー全体を後始末し、すべての PID が消えることを検証する。
 it.skipIf(process.platform !== 'win32').each(['timeout', 'cancelled'])(
   'reclaims a Windows process tree with inherited pipes after %s',
   async (stopReason) => {

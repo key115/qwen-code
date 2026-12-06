@@ -13,11 +13,19 @@ import stripAnsi from 'strip-ansi';
 import { fallbackWrapAnsi, wrapAnsi } from './wrapAnsi.js';
 import { stringWidth } from './stringWidth.js';
 
+// 【補足】このファイルの役割: wrapAnsi.ts のテスト。wrapAnsi() は ANSI 装飾付きの文字列を指定の列数で折り返す関数で、
+// 実行環境によってホスト側の実装・npm の wrap-ansi・ローカルの代替実装（fallbackWrapAnsi）のいずれかが使われる。
+// ここでは主に fallbackWrapAnsi() について、装飾の引き継ぎ、折り返し位置の空白の扱い（trim）、
+// 書記素クラスター（絵文字の結合など）・全角文字の扱い、巨大な 1 行入力での性能を検証する。
+// 空白の扱いを誤ると、render-node-to-output.ts で付け直すスタイルやリンク（OSC 8）が 1 列ずれる（下の回帰テスト参照）。
+
+// 【補足】/remote-control のバナーを模した 1 行。幅 87 だと URL の直前の空白で折り返される。
 const SESSION_URL =
   'https://example.com/agents/session/qs_01kz87vg4wzd4878em4hhzm3x3';
 const BANNER_LINE = `    Scan the QR or visit: ${SESSION_URL}`;
 
 describe('wrapAnsi', () => {
+  // 【補足】npm パッケージが関数として呼べない環境でも例外を出さず、ローカル実装で折り返せること。
   it('falls back to a local implementation when the npm package is not callable', () => {
     const options = { hard: true, trim: false } as const;
 
@@ -33,6 +41,7 @@ describe('wrapAnsi', () => {
     expect(fallbackWrapAnsi('hello world', 5, options)).toBe('hello\nworld');
   });
 
+  // 【補足】折り返した次の行の先頭にも赤（ESC[31m）を付け直し、色が途切れないこと。
   it('preserves ansi styles across wrapped lines', () => {
     expect(
       fallbackWrapAnsi('\u001b[31mhello world\u001b[39m', 5, {
@@ -61,6 +70,7 @@ describe('wrapAnsi', () => {
     expect(stripAnsi(wrapped).replace(/\n/g, '')).toBe(BANNER_LINE);
   });
 
+  // 【補足】同じ入力で、ローカル実装の結果が実際に選ばれる wrapAnsi() の結果と一致すること。
   it('matches the npm implementation for a soft-wrapped inline link', () => {
     const options = { hard: true, trim: false } as const;
 
@@ -69,12 +79,14 @@ describe('wrapAnsi', () => {
     );
   });
 
+  // 【補足】trim: true なら従来どおり行頭・行末の空白を落とす（先頭のインデントも消え、1 行に収まる）。
   it('still drops the break-point space when trimming is enabled', () => {
     expect(
       fallbackWrapAnsi(BANNER_LINE, 87, { hard: true, trim: true }).split('\n'),
     ).toEqual([`Scan the QR or visit: ${SESSION_URL}`]);
   });
 
+  // 【補足】trim: true でも空白だけの行は削除せず、空行として残す（行数が変わらない）。
   it('preserves whitespace-only lines when trimming is enabled', () => {
     expect(
       fallbackWrapAnsi('first\n   \nlast', 5, {
@@ -84,6 +96,8 @@ describe('wrapAnsi', () => {
     ).toBe('first\n\nlast');
   });
 
+  // 【補足】ペアになっていないサロゲート（\ud800、不正な UTF-16）の直後の ESC を巻き込んで、
+  // 色指定を文字として扱ってしまわないこと。
   it('does not let a lone surrogate hide a following ANSI sequence', () => {
     const input = '\ud800\u001b[31mred\u001b[39m';
     const wrapped = fallbackWrapAnsi(input, 3, {
@@ -94,6 +108,8 @@ describe('wrapAnsi', () => {
     expect(wrapped).toBe(input);
   });
 
+  // 【補足】家族の絵文字は複数のコードポイントをゼロ幅接合子（ZWJ）でつないだ 1 つの書記素クラスター。
+  // 途中で折り返すと別々の絵文字に分解されて表示が崩れるので、まとめて次の行へ送る。
   it('does not split a grapheme cluster across wrapped lines', () => {
     const family = '👨‍👩‍👧‍👦';
 
@@ -133,6 +149,7 @@ describe('wrapAnsi', () => {
     }
   });
 
+  // 【補足】空白を含まない日本語の長文を強制折り返し（hard: true）しても、文字が欠けず各行が 10 列以内に収まること。
   it('does not drop wide characters when hard-wrapping CJK text without spaces', () => {
     const cjk = '日本語のテキストはとても長いですここで折り返しが発生します';
     const wrapped = fallbackWrapAnsi(cjk, 10, { hard: true, trim: false });

@@ -5,7 +5,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: oauth-flow.ts（OAuth 2.0 認可コードフロー + PKCE の共通処理）の単体テスト。
+// 対象は PKCE パラメータ生成、コールバック URL のポート取得、認可 URL の組み立て、
+// ローカルのコールバック受信サーバー、認可コード → トークン交換、リフレッシュトークンによる更新、
+// トークンエンドポイントのエラー解釈（OAuthTokenEndpointError / isInvalidCredentialsError）。
+// 本体は mcp/connector/oauth/provider.ts（MCP サーバーへの OAuth 認証）から使われる。
+// 通信はグローバル fetch をモックして検証し、コールバックサーバーのテストだけは本物の fetch で
+// 実際にローカルサーバーへ HTTP リクエストを送る。
+//
 import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
+// 【補足】副作用のみの import。undici の fetch をグローバル fetch に委譲させ、下の mockFetch で捕まえられるようにする。
 import '../test-utils/mock-undici-fetch-with-global.js';
 import type {
   OAuthFlowConfig,
@@ -25,14 +34,22 @@ import {
 } from './oauth-flow.js';
 
 // Save real fetch for startCallbackServer tests (which hit a real local server)
+// 本物の fetch を退避しておく（startCallbackServer のテストは実際のローカルサーバーにアクセスするため）
 const realFetch = global.fetch;
 
 // Mock fetch globally for token exchange/refresh tests
+// トークン交換・更新のテスト用に、グローバルな fetch をモックに差し替える
+// 【補足】モジュール読み込み時点で global.fetch を書き換えるので、このファイルの全テストに効く。
 const mockFetch = vi.fn();
 global.fetch = mockFetch;
 
 /**
  * Helper to create a mock Response object.
+ *
+ * 日本語
+ * モックの Response オブジェクトを作るヘルパー。
+ * 【補足】テスト対象が使う ok / status / text() / headers だけを持つ最小限の偽オブジェクト。
+ * contentType を変えることで JSON 応答と form-urlencoded 応答の両方を再現できる。
  */
 function createMockResponse(
   body: string,
@@ -60,6 +77,8 @@ const basePkceParams: PKCEParams = {
 };
 
 describe('oauth-flow', () => {
+  // 【補足】OAUTH_CALLBACK_PORT（コールバック受信ポートの固定指定）を空にして、テスト環境の
+  // 環境変数に左右されないようにする。vi.stubEnv の変更は afterEach の unstubAllEnvs で元に戻る。
   beforeEach(() => {
     vi.stubEnv('OAUTH_CALLBACK_PORT', '');
     mockFetch.mockReset();
@@ -70,6 +89,8 @@ describe('oauth-flow', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】PKCE（Proof Key for Code Exchange）: 認可コード横取り攻撃を防ぐ仕組み。
+  // ランダムな codeVerifier と、そのハッシュ codeChallenge、CSRF 対策用の state を生成する。
   describe('generatePKCEParams', () => {
     it('should return codeVerifier, codeChallenge, and state', () => {
       const params = generatePKCEParams();
@@ -78,6 +99,7 @@ describe('oauth-flow', () => {
       expect(params).toHaveProperty('state');
     });
 
+    // 【補足】RFC 7636 では code_verifier は 43〜128 文字と定められている。
     it('should generate a code verifier of at least 43 characters', () => {
       const params = generatePKCEParams();
       expect(params.codeVerifier.length).toBeGreaterThanOrEqual(43);
@@ -90,6 +112,7 @@ describe('oauth-flow', () => {
       expect(params1.state).not.toBe(params2.state);
     });
 
+    // 【補足】URL のクエリに載せるため、+ / = を含まない base64url 形式であることを確認する。
     it('should generate base64url-encoded values', () => {
       const params = generatePKCEParams();
       const base64urlRegex = /^[A-Za-z0-9_-]+$/;
@@ -99,6 +122,7 @@ describe('oauth-flow', () => {
     });
   });
 
+  // 【補足】getPortFromUrl はリダイレクト URI から明示的なポート番号を取り出す（無ければ undefined）。
   describe('getPortFromUrl', () => {
     it('should return undefined for undefined input', () => {
       expect(getPortFromUrl(undefined)).toBeUndefined();
@@ -129,6 +153,7 @@ describe('oauth-flow', () => {
     });
   });
 
+  // 【補足】ユーザーがブラウザで開く認可 URL に、client_id・PKCE・scope などのクエリが正しく載るかを検証する。
   describe('buildAuthorizationUrl', () => {
     it('should build a valid authorization URL with required parameters', () => {
       const url = buildAuthorizationUrl(baseConfig, basePkceParams, 3000);
@@ -195,6 +220,7 @@ describe('oauth-flow', () => {
       );
     });
 
+    // 【補足】resource パラメータ（RFC 8707）は、トークンの利用先（例: MCP サーバー）を指定するためのもの。
     it('should include resource parameter when provided', () => {
       const url = buildAuthorizationUrl(
         baseConfig,
@@ -215,6 +241,9 @@ describe('oauth-flow', () => {
     });
   });
 
+  // 【補足】startCallbackServer(state) はブラウザからのリダイレクト（認可コード付き）を受け取る
+  // ローカル HTTP サーバーを起動する。戻り値の port は待ち受けポートの Promise、response は
+  // コールバック内容（code, state）の Promise。正しいコールバックを受けるとサーバーは閉じる。
   describe('startCallbackServer', () => {
     it('should start a server and resolve port', async () => {
       const server = startCallbackServer('test-state');
@@ -222,6 +251,7 @@ describe('oauth-flow', () => {
       expect(port).toBeGreaterThan(0);
 
       // Make a successful callback request to close the server
+      // 正常なコールバックリクエストを送ってサーバーを閉じさせる
       const res = await realFetch(
         `http://localhost:${port}${REDIRECT_PATH}?code=abc&state=test-state`,
       );
@@ -242,12 +272,16 @@ describe('oauth-flow', () => {
       expect(response.state).toBe('my-state');
     });
 
+    // 【補足】state が一致しない場合は CSRF 攻撃の可能性があるとして拒否することを検証する（セキュリティ上重要）。
     it('should reject on state mismatch', async () => {
       const server = startCallbackServer('expected-state');
       const port = await server.port;
 
       // Attach rejection handler BEFORE triggering the callback to prevent
       // unhandled rejection race with Vitest's detection.
+      // コールバックを発生させる「前に」拒否ハンドラーを付けておく。こうしないと、
+      // Vitest が「未処理の Promise 拒否（unhandled rejection）」として検出する競合が起きる。
+      // 【補足】then(成功時, 失敗時) で拒否を値（Error）に変換しておき、後で await して中身を検証する。
       const responseResult = server.response.then(
         () => new Error('Expected rejection'),
         (e: Error) => e,
@@ -257,6 +291,7 @@ describe('oauth-flow', () => {
         `http://localhost:${port}${REDIRECT_PATH}?code=abc&state=wrong-state`,
       ).catch(() => {
         // Connection may be reset by server closing — expected
+        // サーバーが閉じることで接続がリセットされる場合があるが、想定どおり（エラーは無視してよい）
       });
 
       const error = await responseResult;
@@ -268,6 +303,7 @@ describe('oauth-flow', () => {
       const port = await server.port;
 
       // Attach rejection handler BEFORE triggering the callback
+      // コールバックを発生させる「前に」拒否ハンドラーを付けておく
       const responseResult = server.response.then(
         () => new Error('Expected rejection'),
         (e: Error) => e,
@@ -277,6 +313,7 @@ describe('oauth-flow', () => {
         `http://localhost:${port}${REDIRECT_PATH}?error=access_denied&error_description=User+denied`,
       ).catch(() => {
         // Connection may be reset by server closing — expected
+        // サーバーが閉じることで接続がリセットされる場合があるが、想定どおり（エラーは無視してよい）
       });
 
       const error = await responseResult;
@@ -291,12 +328,14 @@ describe('oauth-flow', () => {
       expect(res.status).toBe(404);
 
       // Clean up: send valid callback to close the server
+      // 後片付け: 正常なコールバックを送ってサーバーを閉じる
       await realFetch(
         `http://localhost:${port}${REDIRECT_PATH}?code=abc&state=test-state`,
       );
       await server.response;
     });
 
+    // 【補足】環境変数のポート指定が数値でない場合、port と response の両方の Promise が拒否されることを検証する。
     it('should reject when OAUTH_CALLBACK_PORT env var is invalid', async () => {
       vi.stubEnv('OAUTH_CALLBACK_PORT', 'not-a-number');
 
@@ -311,6 +350,8 @@ describe('oauth-flow', () => {
     });
   });
 
+  // 【補足】exchangeCodeForToken は、受け取った認可コードと codeVerifier をトークンエンドポイントに
+  // POST してアクセストークンを得る。JSON と form-urlencoded の両方の応答形式に対応している。
   describe('exchangeCodeForToken', () => {
     it('should exchange code for token with JSON response', async () => {
       const tokenResponse = {
@@ -398,6 +439,7 @@ describe('oauth-flow', () => {
       expect(body.get('resource')).toBe('https://mcp.example.com');
     });
 
+    // 【補足】GitHub など一部のプロバイダーは application/x-www-form-urlencoded でトークンを返すため、その形式も解釈できることを検証する。
     it('should handle form-urlencoded token response', async () => {
       mockFetch.mockResolvedValueOnce(
         createMockResponse(
@@ -447,6 +489,8 @@ describe('oauth-flow', () => {
     it('should throw when JSON response has no access_token and form-urlencoded fallback also fails', async () => {
       // JSON that parses but has no access_token — falls through to form-urlencoded
       // which also has no access_token
+      // JSON としてはパースできるが access_token を含まない → form-urlencoded としての解釈に回るが、
+      // そちらにも access_token は無い
       mockFetch.mockResolvedValueOnce(
         createMockResponse(JSON.stringify({ error: 'server_error' })),
       );
@@ -475,6 +519,7 @@ describe('oauth-flow', () => {
       expect(body.get('redirect_uri')).toBe('https://custom.example.com/cb');
     });
 
+    // 【補足】応答に token_type が無い場合は 'Bearer' を既定値として補うことを検証する。
     it('should default token_type to Bearer when missing from JSON response', async () => {
       mockFetch.mockResolvedValueOnce(
         createMockResponse(JSON.stringify({ access_token: 'tok' })),
@@ -490,6 +535,8 @@ describe('oauth-flow', () => {
     });
   });
 
+  // 【補足】refreshAccessToken はリフレッシュトークンで新しいアクセストークンを取得する。
+  // 期限切れのトークンを、ユーザーに再ログインさせずに更新するために使う。
   describe('refreshAccessToken', () => {
     const refreshConfig: OAuthRefreshConfig = {
       clientId: 'test-client-id',
@@ -618,6 +665,10 @@ describe('oauth-flow', () => {
       ).rejects.toThrow('Token refresh failed');
     });
 
+    // 【補足】JSON の error が文字列でない（undefined / null / 数値 / オブジェクト）場合に、
+    // error_description 中の `&error=invalid_grant&` を form データとして誤解釈しないことを検証する。
+    // 誤解釈すると「資格情報が無効」と判定され、不要なログアウトや再認証が起きてしまう。
+    // it.each の %j は引数を JSON 文字列としてテスト名に埋め込む書式。
     it.each([undefined, null, 401, { code: 'invalid_grant' }])(
       'does not reinterpret JSON with a non-string error as form data: %j',
       async (errorCode) => {
@@ -643,6 +694,8 @@ describe('oauth-flow', () => {
       },
     );
 
+    // 【補足】正しい OAuth エラー（invalid_grant）は JSON / form-urlencoded どちらの応答でも
+    // code として保持され、isInvalidCredentialsError() が true になる（＝再認証が必要と判断できる）ことを検証する。
     it.each([
       ['application/json', JSON.stringify({ error: 'invalid_grant', error_description: 'expired' })],
       ['application/x-www-form-urlencoded', 'error=invalid_grant&error_description=expired'],

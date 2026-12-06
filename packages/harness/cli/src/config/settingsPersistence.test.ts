@@ -5,6 +5,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 設定ファイルの安全な書き込み処理のテスト。
+// - 前半（settingsPersistence）: ./settingsPersistence.ts の mutateSettingsFile()（実体は
+//   packages/harness/resource/src/settings/settingsPersistence.ts）を直接検証する。この関数は
+//   「ファイルロック取得 → 最新内容を読み直す → 変更関数（mutation）を適用 → 一時ファイルに書いて rename で置換」
+//   という読み込み・変更・保存のトランザクションを行う。コメント保持、変更なしなら書かない、失敗時に元ファイルを壊さない、
+//   シンボリックリンク、再入防止、ロック競合などを確認する。
+// - 後半（LoadedSettings transactional updates）: メモリ上の設定（LoadedSettings）を通した更新が、
+//   読み込み後に他プロセスがファイルへ追加した内容（例: MCP サーバー）を古いスナップショットで上書き・削除しないことを確認する。
+// 複数の CLI プロセスや外部エディタが同じ settings.json を触っても設定が失われないことが、このテスト群の目的。
 import { createLoadedSettings } from './settings.js';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -18,6 +27,10 @@ import {
   toPlainJsonValue,
 } from '../utils/commentJson.js';
 
+// 【補足】vi.mock() のファクトリはファイル先頭に巻き上げられて import より先に実行されるため、そこから参照する
+// モック関数も vi.hoisted() で先に作っておく必要がある。fs の書き込み系関数を差し替え可能にしておき、
+// 既定では本物の fs をそのまま呼ぶ（resetFsMocks 参照）。失敗注入をしたいテストで個別に挙動を変えられるようにする意図。
+// warn は runLogger.warn（診断ログ）を捕まえて、ロック解除失敗の警告が出たかを検証するためのもの。
 const mocks = vi.hoisted(() => ({
   warn: vi.fn(),
   actualFs: undefined as typeof import('node:fs') | undefined,
@@ -28,6 +41,8 @@ const mocks = vi.hoisted(() => ({
   lstatSync: vi.fn(),
 }));
 
+// 【補足】node:fs を「本物 + 一部をモック関数に差し替え」たものにする。本物は mocks.actualFs に保存して、
+// resetFsMocks() で本物への委譲を設定する。
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   mocks.actualFs = actual;
@@ -41,6 +56,7 @@ vi.mock('node:fs', async (importOriginal) => {
   };
 });
 
+// 【補足】core の runLogger.warn だけを差し替え、診断ログの出力内容を検証できるようにする。
 vi.mock('@qwen-code/core', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('@qwen-code/core')>();
@@ -50,6 +66,8 @@ vi.mock('@qwen-code/core', async (importOriginal) => {
   };
 });
 
+// 【補足】ここから下の import は vi.mock の後に書かれているが、ESM の import は巻き上げられるので
+// 実行順に意味はない（vi.mock 自体が先頭へ巻き上げられるため、いずれにせよモックが適用される）。
 import { mutateSettingsFile } from './settingsPersistence.js';
 import { createPluginSettingsAccessor } from '@qwen-code/core/plugin-management';
 import { disableSkill } from '../utils/skillSettings.js';
@@ -63,6 +81,8 @@ import {
   type SettingsFile,
 } from './settings.js';
 
+// 【補足】各モック関数をリセットし、引数をそのまま本物の fs 関数に渡す実装を設定する。
+// Reflect.apply(fn, thisArg, args) は fn.apply(thisArg, args) と同じ意味（this を actual に固定して呼ぶ）。
 function resetFsMocks(): void {
   const actual = mocks.actualFs!;
   mocks.writeFileSync.mockReset().mockImplementation((...args) =>
@@ -82,6 +102,9 @@ function resetFsMocks(): void {
   );
 }
 
+// 【補足】ユーザー設定だけを持つ LoadedSettings をテスト用に組み立てる。workspace / local は空の読み取り専用ファイル。
+// structuredClone で深いコピーを渡すのは、settings と originalSettings が同じオブジェクトを共有して
+// 片方の変更がもう片方に波及するのを防ぐため。
 function makeLoadedSettings(
   userPath: string,
   userSettings: Settings,
@@ -108,6 +131,7 @@ function makeLoadedSettings(
 describe('settingsPersistence', () => {
   let tempDir: string;
   let settingsPath: string;
+  // 【補足】外部ロック競合テストで取得したロックの解放関数。テストが失敗しても afterEach で必ず解放する。
   let releaseExternalLock: (() => void) | undefined;
 
   beforeEach(() => {
@@ -124,6 +148,8 @@ describe('settingsPersistence', () => {
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
+  // 【補足】ui.theme だけを変更し、既存の // コメント・既存の mcpServers・スキーマにない unknown フィールドが
+  // 保持されることを確認する。comment-json を使ってコメント付き JSON（JSONC）をそのまま往復させている。
   it('mutates only the requested path and preserves comments and unknown fields', () => {
     fs.writeFileSync(
       settingsPath,
@@ -149,6 +175,8 @@ describe('settingsPersistence', () => {
     });
   });
 
+  // 【補足】削除は deleteCommentJsonProperty で明示的に行ったものだけが反映される。
+  // 「変更関数が触れなかったキー（mcpServers）」は省略扱いで削除されない、という区別の確認。
   it('supports explicit deletion without treating omission as deletion', () => {
     fs.writeFileSync(
       settingsPath,
@@ -164,6 +192,8 @@ describe('settingsPersistence', () => {
     });
   });
 
+  // 【補足】変更関数が false（変更なし）を返したらファイルを書き直さない。不要な書き込みは
+  // ファイル監視（watcher）の誤発火や更新時刻の変化を招くため。
   it('does not rewrite a no-op mutation', () => {
     const original = '{ "value": 1 }\n';
     fs.writeFileSync(settingsPath, original);
@@ -174,6 +204,10 @@ describe('settingsPersistence', () => {
     expect(fs.readFileSync(settingsPath, 'utf8')).toBe(original);
   });
 
+  // 【補足】失敗時の安全性を確認する:
+  //   1. 既存ファイルが不正 JSON なら例外を投げ、ファイルはそのまま。
+  //   2. 例外メッセージにファイル内容（API キーなどの秘密値 'private-value'）を含めない。
+  //   3. 変更関数が例外を投げてもファイルはそのままで、一時ファイル（*.tmp.*）も残らない。
   it('leaves the original file intact when parsing or mutation fails', () => {
     const invalid = '{ "apiKey": "private-value", invalid';
     fs.writeFileSync(settingsPath, invalid);
@@ -200,6 +234,9 @@ describe('settingsPersistence', () => {
     );
   });
 
+  // 【補足】一時ファイル + rename で置き換えても、既存ファイルのパーミッション（0o640）が維持されること、
+  // 新規作成時は newFileMode（0o600 = 所有者のみ読み書き）が適用されることを確認する。
+  // API キーを含みうるユーザー設定を他ユーザーに読まれないようにするため。
   it('preserves an existing mode and applies a private mode to a new user file', () => {
     fs.writeFileSync(settingsPath, '{}\n', { mode: 0o640 });
     mutateSettingsFile(settingsPath, (latest) =>
@@ -216,6 +253,8 @@ describe('settingsPersistence', () => {
     expect(fs.statSync(privatePath).mode & 0o777).toBe(0o600);
   });
 
+  // 【補足】settings.json が相対パスのシンボリックリンク（symlink）の場合、リンク自体を通常ファイルで置き換えず、
+  // リンク先の実ファイルを更新することを確認する（dotfiles 管理などでリンクを使う利用者への配慮）。
   it('updates a relative symlink target without replacing the symlink', () => {
     const targetDir = path.join(tempDir, 'target');
     fs.mkdirSync(targetDir);
@@ -234,6 +273,8 @@ describe('settingsPersistence', () => {
     });
   });
 
+  // 【補足】親ディレクトリがシンボリックリンク（Windows では junction）の場合も、リンク先ディレクトリ内の
+  // ファイルへ正しく書き込めることを、ファイルが既にある場合とない場合の両方で確認する。
   it.each([false, true])(
     'writes through a directory symlink (existing file: %s)',
     (exists) => {
@@ -256,6 +297,7 @@ describe('settingsPersistence', () => {
     },
   );
 
+  // 【補足】リンク先がまだ存在しない（dangling）シンボリックリンクでも、リンクを保ったままリンク先にファイルを作る。
   it('creates a dangling symlink target while preserving the link', () => {
     const targetDir = path.join(tempDir, 'target');
     fs.mkdirSync(targetDir);
@@ -272,6 +314,7 @@ describe('settingsPersistence', () => {
     });
   });
 
+  // 【補足】リンク先のディレクトリ自体が無い場合は例外にし、リンクを通常ファイルで上書きしたりしない。
   it('does not replace a dangling symlink when its target directory is missing', () => {
     const targetPath = path.join(tempDir, 'missing', 'actual.json');
     fs.symlinkSync(path.join('missing', 'actual.json'), settingsPath);
@@ -286,6 +329,9 @@ describe('settingsPersistence', () => {
     expect(fs.existsSync(targetPath)).toBe(false);
   });
 
+  // 【補足】変更関数の中から同じファイルに対して mutateSettingsFile を再度呼ぶ（再入: reentrancy）と、
+  // 同じロックを待ってデッドロックするため、即座に /Reentrant/ エラーにする。その後の通常の書き込みは成功し、
+  // 再入検出用の状態が正しく後片付けされていることも確認する。
   it('rejects same-path reentrancy immediately and recovers for the next write', () => {
     fs.writeFileSync(settingsPath, '{}\n');
     expect(() =>
@@ -302,6 +348,7 @@ describe('settingsPersistence', () => {
     ).toBe(true);
   });
 
+  // 【補足】別ファイルに対する入れ子の呼び出しは許可され、両方とも正しく書き込まれる。
   it('allows a nested mutation for a different settings file', () => {
     const otherPath = path.join(tempDir, 'other.json');
     fs.writeFileSync(settingsPath, '{}\n');
@@ -322,6 +369,9 @@ describe('settingsPersistence', () => {
     });
   });
 
+  // 【補足】変更関数の中でロック用ディレクトリ（settings.json.lock）を消して同名の通常ファイルに置き換え、
+  // ロック解除をわざと失敗させる。書き込み自体はコミット済みなので結果は成功扱いとし、
+  // 解除失敗は警告ログ（'unlock (settings.json, ENOTDIR)'）として報告されるだけであることを確認する。
   it('treats unlock failures as post-commit diagnostics', () => {
     fs.writeFileSync(settingsPath, '{}\n');
 
@@ -341,6 +391,8 @@ describe('settingsPersistence', () => {
   });
 
   it(
+    // 【補足】別プロセス相当のロックを proper-lockfile の lockSync で先に取っておき、mutateSettingsFile が
+    // 約 3 秒待ってからタイムアウト例外を投げ、ファイルを変更しないことを確認する（テスト自体のタイムアウトは 6 秒）。
     'times out under external lock contention without changing the file',
     () => {
       const original = '{ "value": 1 }\n';
@@ -376,6 +428,10 @@ describe('LoadedSettings transactional updates', () => {
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
+  // 【補足】メモリ上のスナップショット（initial）が古く、ディスクには外部で追加された mcpServers・プラグイン・フックがある状態で、
+  // プラグイン有効化の変更、スキル無効化（disableSkill）、フック削除（removeHook）を行う。
+  // それぞれの変更が「最新のディスク内容を読み直してから差分だけ適用」されるため、
+  // 外部追加分（external の MCP、keep@market、PostToolUse フック）が消えずに残ることを確認する。
   it('preserves external MCP and unrelated entries when plugin, skill and hook edits use a stale snapshot', () => {
     const hook = { type: 'command' as const, command: 'echo remove' };
     const initial: Settings = {
@@ -420,6 +476,9 @@ describe('LoadedSettings transactional updates', () => {
     expect(saved.hooks).toEqual({ PostToolUse: latest.hooks.PostToolUse });
   });
 
+  // 【補足】読み込み後に外部で MCP サーバーが 5 件追加された状態で ui.theme を変更しても、それらが削除されないこと。
+  // さらに、ディスクの基準値（originalSettings）には外部追加分が取り込まれる一方、実行時の設定（settings）には
+  // 反映されない（ホットロードしない）ことを確認する。
   it('does not delete MCP servers added after the settings snapshot was loaded', () => {
     const initial: Settings = { ui: { theme: 'default' } };
     fs.writeFileSync(settingsPath, `${JSON.stringify(initial, null, 2)}\n`);
@@ -446,6 +505,8 @@ describe('LoadedSettings transactional updates', () => {
     expect(loaded.user.settings.mcpServers).toBeUndefined();
   });
 
+  // 【補足】同じ値を設定する（実質変更なし）場合でも、ディスク基準値（originalSettings / rawJson）は最新に更新するが、
+  // 他のフィールドを実行時設定に取り込みはしないことを確認する。
   it('refreshes the disk baseline on a no-op without hot-loading other fields', () => {
     const initial: Settings = { ui: { theme: 'dark' } };
     fs.writeFileSync(settingsPath, `${JSON.stringify(initial)}\n`);
@@ -467,6 +528,9 @@ describe('LoadedSettings transactional updates', () => {
     expect(loaded.user.settings.mcpServers).toBeUndefined();
   });
 
+  // 【補足】mutateScope() で複数の編集（set / update / delete）を一括で行うケース。
+  // mutablePath を set 後に書き換えても影響しないこと（呼び出し時にパスがコピーされている）も確認している。
+  // 触ったキーだけが実行時設定に反映され、外部追加の mcpServers は実行時には入らない。
   it('tracks batch edits automatically and refreshes touched no-op values only', () => {
     const initial: Settings = { ui: { theme: 'default' } };
     const loaded = makeLoadedSettings(settingsPath, initial);
@@ -492,6 +556,8 @@ describe('LoadedSettings transactional updates', () => {
     expect(loaded.user.originalSettings.mcpServers).toEqual(latest.mcpServers);
   });
 
+  // 【補足】最新のディスク内容が解析できない場合は書き込みを中止して false を返し、実行時の状態・基準値・ファイル内容の
+  // いずれも変更しないことを確認する。
   it('keeps runtime state unchanged when the latest file cannot be parsed', () => {
     const initial: Settings = { ui: { theme: 'default' } };
     const loaded = makeLoadedSettings(settingsPath, initial);
@@ -503,6 +569,8 @@ describe('LoadedSettings transactional updates', () => {
     expect(fs.readFileSync(settingsPath, 'utf8')).toBe('{ invalid');
   });
 
+  // 【補足】'model.preferences.model.v2/fast' のようにドット区切り文字列でパスを渡すと、モデル ID 中のドットで
+  // 誤って分割されてしまう。配列でパスの各段（segment）を明示すれば、'model.v2/fast' を 1 つのキーとして扱えることを確認する。
   it('uses explicit segments for model IDs containing dots and slashes', () => {
     const initial: Settings = { model: { preferences: {} } };
     fs.writeFileSync(settingsPath, `${JSON.stringify(initial)}\n`);

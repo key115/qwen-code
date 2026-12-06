@@ -24,11 +24,24 @@ import {
 } from './terminal-image-renderer.js';
 import { MAX_INLINE_IMAGE_ENCODED_LENGTH } from './inline-image-parts.js';
 
+// 【補足】このファイルの役割: ./terminal-image-renderer.ts（端末内への PNG 画像表示）のテスト。
+// 表示方式は 2 つ:
+//   - Kitty グラフィックスプロトコル（Kitty / Ghostty）: 画像をエスケープシーケンスで転送し、
+//     Unicode プレースホルダー文字 U+10EEEE を並べたセルに表示する。
+//   - chafa（外部コマンド）: 画像を ANSI カラーのブロック文字に変換する。どの端末でも使えるフォールバック。
+// テストの工夫:
+//   - 本物の chafa の代わりに、一時ディレクトリに Node 製の偽 chafa スクリプトを置き PATH を差し替えて呼ばせる。
+//   - 1x1 の PNG を用意し、IHDR チャンクの幅・高さ（バイト 16〜23）を書き換えて任意サイズに見せかける。
+//   - vi.spyOn(Buffer, 'from') でデコード回数を数え、キャッシュが効いているかを確認する。
+// 本体は packages/cli/src/ui/components/TerminalImage.tsx などから使われる。
+
 const PNG_1X1 = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=',
   'base64',
 );
 
+// 【補足】PNG ヘッダー（IHDR）の幅・高さフィールドだけを書き換えたバッファを返す。画素データは 1x1 のままだが、
+// サイズ判定ロジックはヘッダーしか読まないので、大きな画像を実際に作らずにサイズ計算を検証できる。
 function pngWithSize(width: number, height: number): Buffer {
   const png = Buffer.from(PNG_1X1);
   png.writeUInt32BE(width, 16);
@@ -36,6 +49,10 @@ function pngWithSize(width: number, height: number): Buffer {
   return png;
 }
 
+// 【補足】表示サイズ計算のテーブル。各要素は [説明, 画像幅px, 画像高さpx, 利用可能な幅(セル),
+// 利用可能な端末高さ(行, undefined なら既定上限), 期待する幅(セル), 期待する行数]。
+// 1 セル ≒ 幅 8px・高さ 16px として換算し、縦横比を保ったまま幅・高さの上限に収める。
+// 小さい画像は拡大しない、などの仕様を確認する。Array<[name: string, ...]> はラベル付きタプル型。
 const IMAGE_SIZE_CASES: Array<
   [
     name: string,
@@ -65,6 +82,8 @@ describe('terminalImageRenderer', () => {
     // The fake renderer executables below are CommonJS scripts; scope them
     // explicitly so a "type": "module" package.json above os.tmpdir()
     // cannot flip them to ESM.
+    // 下で作る偽のレンダラー実行ファイルは CommonJS スクリプトなので、os.tmpdir() より上位に
+    // "type": "module" の package.json があっても ESM 扱いに変わらないよう、明示的に範囲を限定する。
     await fs.writeFile(
       path.join(tempDir, 'package.json'),
       '{"type":"commonjs"}',
@@ -77,6 +96,8 @@ describe('terminalImageRenderer', () => {
     await fs.rm(tempDir, { recursive: true, force: true });
   });
 
+  // 【補足】Kitty 端末なら kind: 'kitty' の結果になり、転送用シーケンス（a=T: 転送して表示, f=100: PNG,
+  // q=2: 応答抑制, U=1: Unicode プレースホルダー使用, c/r: 列数/行数）と、プレースホルダー行が返ることを確認。
   it('renders a Kitty virtual image with placeholder rows', () => {
     const result = renderTerminalImage({
       display: {
@@ -99,6 +120,7 @@ describe('terminalImageRenderer', () => {
     expect(result.placeholder.lines[0]).toContain('\u{10EEEE}');
   });
 
+  // 【補足】base64 のインライン画像（モデル応答内の画像など）も Kitty 経路で描画され、代替テキストに寸法が入ることを確認。
   it('renders bounded inline PNG data through the Kitty path', () => {
     const prepared = prepareInlineTerminalImage({
       data: PNG_1X1.toString('base64'),
@@ -116,6 +138,7 @@ describe('terminalImageRenderer', () => {
     expect(prepared.result.placeholder.lines).toHaveLength(1);
   });
 
+  // 【補足】壊れた base64、PNG でないデータ、MIME 型の不一致は描画せず代替テキストだけを返すことを確認。
   it('validates inline PNG payloads before rendering', () => {
     for (const testCase of [
       { data: 'AB==', mimeType: 'image/png', fallback: '[image: png]' },
@@ -142,6 +165,15 @@ describe('terminalImageRenderer', () => {
     }
   });
 
+  // 【補足】不正なペイロードの「失敗結果」もキャッシュ（ネガティブキャッシュ）し、同じデータを毎回デコードしない。
+  // 上限 INLINE_DECODE_NEGATIVE_CACHE_LIMIT 件の LRU（最も古く使われたものから追い出す）であることを、
+  // Buffer.from の呼び出し回数で確かめる。手順:
+  //   1. 上限件数ぶん処理 → デコード回数 = 上限
+  //   2. サイズ超過データ → デコード前に弾かれるので回数は増えない
+  //   3. 先頭データを再処理 → キャッシュヒット（かつ最近使用扱いに更新）
+  //   4. 新しいデータを追加 → 1 件追い出される（先頭は最近使ったので残り、2 番目が追い出される）
+  //   5. 先頭はヒット、2 番目はミスして再デコード
+  // createHash が呼ばれないこと＝キーにハッシュを使わず、重い計算をしていないことも確認。
   it('caches invalid inline payloads with bounded LRU eviction', () => {
     const sharedPrefix = 'A'.repeat(64);
     const invalidPayloads = Array.from(
@@ -201,6 +233,9 @@ describe('terminalImageRenderer', () => {
     }
   });
 
+  // 【補足】件数だけでなく合計バイト数でもネガティブキャッシュを制限する。Buffer.byteLength を上限の半分を
+  // 返すようモックし、2 件で満杯になる状況を作る。3 件目追加で最も古い未使用エントリ（[1]）が追い出され、
+  // 再処理時に再デコードされることを確認。
   it('bounds invalid inline payload cache entries by total bytes', () => {
     const invalidPayloads = Array.from({ length: 3 }, (_, index) =>
       Buffer.from(`invalid byte budget payload ${index}`).toString('base64'),
@@ -235,6 +270,7 @@ describe('terminalImageRenderer', () => {
     }
   });
 
+  // 【補足】巨大な base64 はデコード前（Buffer.from 前）に拒否し、メモリを無駄に確保しないことを確認。
   it('rejects inline payloads above the shared image limit before decoding', () => {
     const oversizedBase64 = 'A'.repeat(MAX_INLINE_IMAGE_ENCODED_LENGTH + 1);
     const bufferFrom = vi.spyOn(Buffer, 'from');
@@ -258,6 +294,7 @@ describe('terminalImageRenderer', () => {
     }
   });
 
+  // 【補足】ヘッダー上の寸法が異常に大きい PNG（解凍爆弾などの防御）を拒否する。
   it('rejects inline PNG dimensions above the shared image limit', () => {
     expect(
       prepareInlineTerminalImage({
@@ -284,6 +321,7 @@ describe('terminalImageRenderer', () => {
     ).toEqual({ fallbackText: '[image: png]', result: null });
   });
 
+  // 【補足】disabled: true（画像表示オフ）なら描画結果は null、代替テキストだけ返す。
   it('does not render inline image data when output is disabled', () => {
     expect(
       prepareInlineTerminalImage({
@@ -297,6 +335,7 @@ describe('terminalImageRenderer', () => {
     ).toEqual({ fallbackText: '[image: 1x1 png]', result: null });
   });
 
+  // 【補足】同じ入力なら同じ key を返し、React コンポーネントが再マウントされても画像を再転送せずに済むことを確認。
   it('exposes a stable render key on Kitty results so remounts can skip re-transmission', async () => {
     await fs.writeFile(imagePath, pngWithSize(1600, 800));
     const options = {
@@ -321,6 +360,7 @@ describe('terminalImageRenderer', () => {
 
     // A different placement shape is a different image on the terminal grid and
     // therefore gets its own transmission key.
+    // 配置サイズが異なれば端末グリッド上では別の画像になるので、別の転送キーを持つ。
     const resized = renderTerminalImage({ ...options, contentWidth: 30 });
     expect(resized.kind).toBe('kitty');
     if (resized.kind === 'kitty') {
@@ -328,6 +368,9 @@ describe('terminalImageRenderer', () => {
     }
   });
 
+  // 【補足】セッション中に転送済みの画像キーを記録する集合（wasKittyImageWritten / markKittyImageWritten）が
+  // 上限 TRANSMITTED_KEY_LIMIT 件で古いものから追い出されることを確認。モジュールレベルの状態なので
+  // Date.now() で他テストと衝突しない一意な接頭辞を使っている。
   it('tracks transmitted Kitty images for the session and bounds the set', () => {
     const unique = `transmit-${Date.now()}-`;
     expect(wasKittyImageWritten(`${unique}0`)).toBe(false);
@@ -335,6 +378,7 @@ describe('terminalImageRenderer', () => {
     expect(wasKittyImageWritten(`${unique}0`)).toBe(true);
 
     // Exceeding the limit evicts the oldest key, so the set stays bounded.
+    // 上限を超えると最も古いキーが追い出され、集合のサイズは上限内に保たれる。
     for (let i = 1; i <= TRANSMITTED_KEY_LIMIT; i++) {
       markKittyImageWritten(`${unique}${i}`);
     }
@@ -379,6 +423,7 @@ describe('terminalImageRenderer', () => {
     },
   );
 
+  // 【補足】tmux・SSH 経由・非 TTY では Kitty プロトコルを使わない（中継層でシーケンスが壊れる・届かない恐れ）。
   it('disables native placement in tmux, SSH, and non-TTY output', () => {
     expect(supportsKittyImageProtocol({ TERM: 'xterm-kitty' }, true)).toBe(
       true,
@@ -424,6 +469,8 @@ describe('terminalImageRenderer', () => {
     ).toBe(false);
   });
 
+  // 【補足】Warp は Kitty の Unicode プレースホルダーに対応しないため、TERM が kitty でも使わない。
+  // chafa も無ければ getTerminalImageRenderSupport は available: false と理由を返す。
   it('does not use Kitty Unicode placeholders in Warp', () => {
     expect(
       supportsKittyImageProtocol(
@@ -453,6 +500,10 @@ describe('terminalImageRenderer', () => {
     });
   });
 
+  // 【補足】it.runIf(cond) は条件が真のときだけ実行するテスト（Windows では shebang スクリプトが動かないため除外）。
+  // 偽 chafa は受け取った --colors と --size を出力する。期待値から、Kitty 非対応端末では chafa に切り替わり、
+  // 幅 20 セル・縦横比から 5 行のサイズ指定で呼ばれることを確認する。
+  // また TEST_RENDERER_SECRET が子プロセスに渡っていない（環境変数を絞って起動している）ことも検証する。
   it.runIf(process.platform !== 'win32')(
     'falls back to chafa symbol output',
     async () => {
@@ -499,6 +550,8 @@ describe('terminalImageRenderer', () => {
     },
   );
 
+  // 【補足】インライン画像は一時ファイルを作らず標準入力（引数 '-'）で chafa に渡すことを確認。
+  // 偽 chafa は最後の引数と受信データ先頭 8 バイト（PNG シグネチャ 89504e47...）を出力する。
   it.runIf(process.platform !== 'win32')(
     'passes inline PNG bytes to chafa over stdin',
     async () => {
@@ -531,6 +584,9 @@ describe('terminalImageRenderer', () => {
     },
   );
 
+  // 【補足】Windows で chafa が .CMD シム（npm 等が作るバッチファイル）の場合、シェル経由で起動されるため、
+  // パスに '&' などの cmd.exe メタ文字があるとコマンドインジェクションになり得る。その場合は起動前に拒否する。
+  // process.platform は読み取り専用なので Object.defineProperty で一時的に 'win32' に書き換え、finally で戻す。
   it('rejects cmd.exe metacharacters before invoking a shell shim', async () => {
     const dangerousImagePath = path.join(tempDir, 'chart & whoami.png');
     await fs.writeFile(dangerousImagePath, PNG_1X1);
@@ -576,6 +632,8 @@ describe('terminalImageRenderer', () => {
 
   it.runIf(process.platform !== 'win32')(
     'does not trust a project-local node_modules/.bin/chafa',
+    // 【補足】プロジェクト内の node_modules/.bin にある chafa は（リポジトリ由来の悪意ある実行ファイルの恐れがあるため）
+    // PATH 上にあっても信頼せず、「未インストール」扱いにすることを確認するセキュリティテスト。
     async () => {
       const localBin = path.join(tempDir, 'node_modules', '.bin');
       await fs.mkdir(localBin, { recursive: true });
@@ -625,6 +683,7 @@ describe('terminalImageRenderer', () => {
 
   it.runIf(process.platform !== 'win32')(
     'surfaces chafa stderr when rendering fails',
+    // 【補足】chafa が失敗したら、その標準エラー出力を理由としてユーザーに見せることを確認。
     async () => {
       const binDir = path.join(tempDir, 'bin');
       await fs.mkdir(binDir);
@@ -659,6 +718,7 @@ describe('terminalImageRenderer', () => {
 
   it.runIf(process.platform !== 'win32')(
     'bounds a verbose chafa failure to a capped first line',
+    // 【補足】長いエラー出力は 1 行目だけ・最大 200 文字＋'…' に切り詰め、UI が崩れないことを確認。
     async () => {
       const binDir = path.join(tempDir, 'bin');
       await fs.mkdir(binDir);
@@ -694,12 +754,17 @@ describe('terminalImageRenderer', () => {
 
   it.runIf(process.platform !== 'win32')(
     'caches a render so resize and restore do not re-spawn chafa',
+    // 【補足】同期描画のため描画結果をキャッシュし、同じ条件では chafa を再起動しないことを確認。
+    // 偽 chafa は起動されるたびに count.txt に 'x' を追記し、起動回数を数えられるようにしている。
+    // キャッシュキーには画像の形（サイズ）とファイルの更新時刻（mtime）が含まれることも確かめる。
     async () => {
       const binDir = path.join(tempDir, 'bin');
       await fs.mkdir(binDir);
       // Pin the fake chafa to CommonJS: with no package type, Node's module
       // detection runs this extensionless require(...) script as ESM and the
       // require call fails.
+      // 偽 chafa を CommonJS に固定する: package の type 指定が無いと、Node のモジュール判定が
+      // 拡張子なしの require(...) スクリプトを ESM として実行してしまい、require 呼び出しが失敗する。
       await fs.writeFile(
         path.join(binDir, 'package.json'),
         '{"type":"commonjs"}\n',
@@ -742,12 +807,14 @@ describe('terminalImageRenderer', () => {
       expect(await spawnCount()).toBe(1);
 
       // A different shape misses the cache and re-spawns the renderer.
+      // 形が違えばキャッシュミスとなり、レンダラーを再起動する。
       await fs.writeFile(imagePath, pngWithSize(800, 1600));
       const third = renderTerminalImage(options);
       expect(third.kind).toBe('ansi');
       expect(await spawnCount()).toBe(2);
 
       // The same shape with a newer mtime invalidates the cached entry.
+      // 形が同じでも更新時刻（mtime）が新しければキャッシュエントリは無効になる。
       const future = new Date(Date.now() + 10_000);
       await fs.utimes(imagePath, future, future);
       const fourth = renderTerminalImage(options);
@@ -756,6 +823,7 @@ describe('terminalImageRenderer', () => {
     },
   );
 
+  // 【補足】Kitty 非対応かつ chafa も無い場合は、人が読める理由付きで 'unavailable' を返す。
   it('returns a readable fallback when chafa is unavailable', () => {
     const result = renderTerminalImage({
       display: {
@@ -779,6 +847,8 @@ describe('terminalImageRenderer', () => {
     });
   });
 
+  // 【補足】セッション復元時などに再描画する際、ファイルが消えている・PNG でない・サイズ上限（8MiB）超過の
+  // いずれでも例外にせず 'unavailable' を返すことを確認。truncate で中身の無い大きなファイルを作っている。
   it('rejects missing and invalid PNG files during restored rendering', async () => {
     const missing = renderTerminalImage({
       display: {
@@ -829,6 +899,8 @@ describe('terminalImageRenderer', () => {
   });
 });
 
+// 【補足】モデルが指定した画像パスに cmd.exe の特殊文字（& | < > ^ % " ! ( ) 改行）が含まれるかの判定。
+// 通常のパス（空白や Windows のバックスラッシュを含む）は誤検知しないことも確認する。
 describe('containsCmdShellMetacharacters', () => {
   it('flags cmd.exe metacharacters in a model-supplied path', () => {
     for (const dangerous of [

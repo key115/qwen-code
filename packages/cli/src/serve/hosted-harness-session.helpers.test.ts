@@ -709,6 +709,11 @@ describe('settleCancelledHookTurn', () => {
   it('settles a monitor wake that already started and parks', async () => {
     // A wake that started — the projection holds its records — and then
     // parked are its own settled owner: the cancelled settle must act.
+    //
+    // 日本語
+    // 開始済みで（投影 projection にそのレコードがある）その後パークしたウェイクは、それ自身が決着の
+    // 持ち主になる。よって cancelled での決着処理はこれを対象にしなければならない。
+    // 【補足】sink.project が daemonPromptId 'monitor:1:notify:1' を返す＝試行済みであることを表している。
     const events = [
       {
         kind: 'input.accepted',
@@ -737,6 +742,11 @@ describe('settleCancelledHookTurn', () => {
     // Once the wake ran, its turn parks exactly like a prompt's: the
     // cancelled settle must own it, or the Session stays blocked and every
     // later prompt answers hosted_turn_recovery_required.
+    //
+    // 日本語
+    // ウェイクが一度実行されると、そのターンはプロンプトとまったく同じようにパークする。cancelled の決着処理が
+    // それを引き受けなければ、セッションはブロックされたままになり、以後のすべてのプロンプトが
+    // hosted_turn_recovery_required（ターン回復が必要）で応答されてしまう。
     expect(extensionRecordsInDomain).toHaveBeenCalledWith('hook_execution');
   });
 });

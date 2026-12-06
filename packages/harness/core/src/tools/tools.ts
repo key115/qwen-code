@@ -487,20 +487,22 @@ export abstract class DeclarativeTool<
     return NO_EXPOSURE_HINTS;
   }
   constructor(
-    readonly name: string, // 模型可见，调用时使用的 Tool 名称
-    readonly displayName: string, // UI 展示名称、参数校验报错名称
-    readonly description: string, // 模型可见，主 Agent 可以看到的工具描述
-    readonly kind: Kind, // Tool 分类
-    readonly parameterSchema: unknown, // 模型可见，工具入参 JSON Schema，模型调用 Tool 后会基于 Schema 进行本地参数校验
-    readonly isOutputMarkdown: boolean = true, // Tool 结果是否作为 markdown 渲染
-    readonly canUpdateOutput: boolean = false, // Tool 是否支持执行期间持续更新输出。
-    readonly pluginName?: string, // Tool 来源 Plugin 的可读名称。
-    readonly pluginId?: string, // Tool 来源 Plugin 的稳定唯一标识。
+    readonly name: string, // 模型可见，调用时使用的 Tool 名称 （モデルに見える、呼び出し時に使うツール名）
+    readonly displayName: string, // UI 展示名称、参数校验报错名称 （UI 表示名。引数検証エラーメッセージにも使う）
+    readonly description: string, // 模型可见，主 Agent 可以看到的工具描述 （モデルに見える、メインエージェント向けのツール説明）
+    readonly kind: Kind, // Tool 分类 （ツール分類）
+    readonly parameterSchema: unknown, // 模型可见，工具入参 JSON Schema，模型调用 Tool 后会基于 Schema 进行本地参数校验 （モデルに見える引数の JSON Schema。モデルがツールを呼ぶと、このスキーマでローカルに引数検証する）
+    readonly isOutputMarkdown: boolean = true, // Tool 结果是否作为 markdown 渲染 （結果を Markdown として描画するか）
+    readonly canUpdateOutput: boolean = false, // Tool 是否支持执行期间持续更新输出。 （実行中に出力を逐次更新できるか）
+    readonly pluginName?: string, // Tool 来源 Plugin 的可读名称。 （ツール提供元プラグインの表示名）
+    readonly pluginId?: string, // Tool 来源 Plugin 的稳定唯一标识。 （ツール提供元プラグインの安定した一意 ID）
   ) {}
 
-  /** Stable legacy class name for configuration matching across product subclasses. */
+  /** Stable legacy class name for configuration matching across product subclasses. （製品ごとのサブクラスをまたいで設定と照合するための、安定した旧クラス名） */
   readonly configurationName?: string;
 
+  // 【補足】プロトタイプ（クラス）を保ったまま、自身のフィールドを浅くコピーした複製を返す。
+  // 戻り値型 `this` はサブクラスで呼んだらサブクラス型が返ることを表す（Java の共変戻り値に近い）。
   clone(): this {
     return Object.assign(
       // eslint-disable-next-line eslint-js/no-restricted-syntax
@@ -519,23 +521,29 @@ export abstract class DeclarativeTool<
     };
   }
 
+  // 【補足】Kind が Read/Search/Fetch のいずれかなら読み取り専用とみなす（READ_ONLY_KINDS はファイル末尾）。
   get isReadOnly(): boolean {
     return READ_ONLY_KINDS.includes(this.kind);
   }
 
-  /** Override for input-dependent concurrency decisions. */
+  /** Override for input-dependent concurrency decisions. （入力に応じて並行実行可否を変えたい場合にオーバーライドする） */
+  // 【補足】tool-executor はモデルが 1 ターンで複数のツールを呼んだとき、true のものを並列実行し、
+  // false のものは排他的に順番に実行する。既定は「読み取り専用なら並列 OK」。
   isConcurrencySafe(_input?: TParams): boolean {
     return this.isReadOnly;
   }
 
+  // 【補足】削除など取り消しにくい操作か。権限判定・表示で参照される（既定は false）。
   isDestructive(_input?: TParams): boolean {
     return false;
   }
 
+  // 【補足】ワークスペース外の「開かれた世界」（ネットワーク等）に作用するか（既定は false）。
   isOpenWorld(_input?: TParams): boolean {
     return false;
   }
 
+  // 【補足】ユーザーが割り込み（新しい入力）をしたときの挙動。'block' は実行完了を待つ既定値。
   interruptBehavior(): InterruptBehavior {
     return 'block';
   }
@@ -549,6 +557,13 @@ export abstract class DeclarativeTool<
    * AskUserQuestion qualifies because it exists to collect an answer; the plan
    * lifecycle tools qualify because entering and leaving plan mode is a
    * workflow decision no mode can make on the user's behalf.
+   *
+   * 日本語
+   * このツールが機能するためにそもそもユーザーとの対話を必要とするか（バイパス不可）。
+   * true なら「確認する（ask）」判定は bypassPermissions を含むどの権限モードでも残る。
+   * ダイアログで集める情報はユーザー以外には提供できないからである。
+   * AskUserQuestion は回答を集めるためのツールなので該当する。プランモードの開始・終了ツールも、
+   * プランモードへの出入りはどのモードもユーザーの代わりに決められないワークフロー上の判断なので該当する。
    */
   requiresUserInteraction(): boolean {
     return false;
@@ -564,6 +579,16 @@ export abstract class DeclarativeTool<
    * that runs; unserializable input becomes a placeholder.
    * Returning '' means the tool has no classifier-relevant input — but for
    * non-allowlisted tools this will cause the classifier to DENY (fail-closed).
+   *
+   * 日本語
+   * AI 分類器（classifier）に渡す、簡略化した入力表現を生成する。
+   * 自動権限モード（auto mode）の分類器が、そのツール操作を許可してよいか判定するのに使う。
+   * サブクラスでオーバーライドして、判定に必要な部分だけを返すようにする。
+   * 既定: 生の入力をそのまま返す（審査した操作＝実際に実行される操作、となるように）。
+   * 直列化できない入力はプレースホルダーに置き換える。
+   * '' を返すと「分類器が見るべき入力がない」意味になるが、許可リスト外のツールでは
+   * 分類器が DENY する（fail-closed: 判断できないときは安全側で拒否）。
+   * 【補足】呼び出し元は permissions/permission-modes/auto/classifier.ts。
    */
   toClassifierInput(input: TParams): unknown {
     try {
@@ -579,15 +604,25 @@ export abstract class DeclarativeTool<
    * Override in subclasses to set tool-specific limits.
    * - Infinity = exempt from truncation (e.g., Read)
    * - 0 = use DEFAULT_MAX_RESULT_SIZE_CHARS (50,000)
+   *
+   * 日本語
+   * ツールごとの結果切り詰め（truncation）に使う最大結果サイズ（文字数）。
+   * サブクラスでオーバーライドしてツール固有の上限を設定する。
+   * - Infinity = 切り詰め対象外（例: Read）
+   * - 0 = DEFAULT_MAX_RESULT_SIZE_CHARS（50,000）を使う
+   * 【補足】参照元は tool-executor/streaming/tool-call-runner.ts。巨大な結果で
+   * コンテキストウィンドウを圧迫しないための制限。
    */
   get maxResultSizeChars(): number {
     return 0;
   }
 
+  // 【補足】MCP のツールアノテーション（readOnlyHint 等）。組み込みツールは持たないので undefined。
   get toolAnnotations(): Record<string, unknown> | undefined {
     return undefined;
   }
 
+  // 【補足】モデルへ送るツール定義。parametersJsonSchema に JSON Schema をそのまま載せる。
   getSchema(_modelId?: string): FunctionDeclaration {
     return {
       name: this.name,
@@ -604,14 +639,19 @@ export abstract class DeclarativeTool<
    * Validates the raw tool parameters.
    * Subclasses should override this to add custom validation logic
    * beyond the JSON schema check.
-   * @param params The raw parameters from the model.
-   * @returns An error message string if invalid, null otherwise.
+   *
+   * 日本語
+   * 生のツール引数を検証する。JSON Schema のチェック以外に独自検証を加えたい場合、
+   * サブクラスでオーバーライドする。
+   * @param params The raw parameters from the model.（モデルから来た生の引数）
+   * @returns An error message string if invalid, null otherwise.（不正ならエラーメッセージ、正しければ null）
    */
   validateToolParams(
     _params: TParams,
     _context?: ToolUseContext,
   ): string | null {
     // Base implementation can be extended by subclasses.
+    // 基底実装。サブクラスで拡張できる。
     return null;
   }
 
@@ -619,8 +659,12 @@ export abstract class DeclarativeTool<
    * The core of the new pattern. It validates parameters and, if successful,
    * returns a `ToolInvocation` object that encapsulates the logic for the
    * specific, validated call.
-   * @param params The raw, untrusted parameters from the model.
-   * @returns A `ToolInvocation` instance.
+   *
+   * 日本語
+   * 新方式の中核。引数を検証し、成功したら、その検証済み呼び出し固有のロジックを
+   * カプセル化した `ToolInvocation` オブジェクトを返す。
+   * @param params The raw, untrusted parameters from the model.（モデルから来た、信頼できない生の引数）
+   * @returns A `ToolInvocation` instance.（`ToolInvocation` インスタンス）
    */
   abstract build(
     params: TParams,
@@ -630,10 +674,14 @@ export abstract class DeclarativeTool<
   /**
    * A convenience method that builds and executes the tool in one step.
    * Throws an error if validation fails.
-   * @param params The raw, untrusted parameters from the model.
-   * @param signal AbortSignal for tool cancellation.
-   * @param updateOutput Optional callback to stream output.
-   * @returns The result of the tool execution.
+   *
+   * 日本語
+   * build と実行を 1 ステップで行う便利メソッド。検証に失敗すると例外を投げる。
+   * 【補足】hooks や権限確認を通らない直接実行なので、主にテストや内部用途向け。
+   * @param params The raw, untrusted parameters from the model.（モデルから来た、信頼できない生の引数）
+   * @param signal AbortSignal for tool cancellation.（ツールキャンセル用の中断シグナル）
+   * @param updateOutput Optional callback to stream output.（出力をストリーミングする任意のコールバック）
+   * @returns The result of the tool execution.（ツール実行結果）
    */
   async buildAndExecute(
     params: TParams,
@@ -647,8 +695,11 @@ export abstract class DeclarativeTool<
 
   /**
    * Similar to `build` but never throws.
-   * @param params The raw, untrusted parameters from the model.
-   * @returns A `ToolInvocation` instance.
+   *
+   * 日本語
+   * `build` と同様だが例外を投げない（失敗時は Error オブジェクトを戻り値で返す）。
+   * @param params The raw, untrusted parameters from the model.（モデルから来た、信頼できない生の引数）
+   * @returns A `ToolInvocation` instance.（`ToolInvocation` インスタンス、または Error）
    */
   private silentBuild(
     params: TParams,
@@ -666,9 +717,16 @@ export abstract class DeclarativeTool<
   /**
    * A convenience method that builds and executes the tool in one step.
    * Never throws.
-   * @param params The raw, untrusted parameters from the model.
-   * @param abortSignal a signal to abort.
-   * @returns The result of the tool execution.
+   *
+   * 日本語
+   * build と実行を 1 ステップで行う便利メソッド。例外は投げない。
+   * 【補足】処理の流れ:
+   * 1. silentBuild() で検証。失敗なら INVALID_TOOL_PARAMS のエラー結果（診断データ付き）を返す。
+   * 2. execute() を実行。例外が出たら EXECUTION_FAILED のエラー結果に変換して返す。
+   * どちらの場合も llmContent にエラー理由を入れるので、モデルは失敗を見て引数を直して再試行できる。
+   * @param params The raw, untrusted parameters from the model.（モデルから来た、信頼できない生の引数）
+   * @param abortSignal a signal to abort.（中断用シグナル）
+   * @returns The result of the tool execution.（ツール実行結果）
    */
   async validateBuildAndExecute(
     params: TParams,
@@ -712,19 +770,35 @@ export abstract class DeclarativeTool<
  * New tools should extend this class, which provides a `build` method that
  * validates parameters before deferring to a `createInvocation` method for
  * the final `ToolInvocation` object instantiation.
+ *
+ * 日本語
+ * 検証と実行を分離した宣言的ツールの（新方式の）基底クラス。新しいツールはこのクラスを継承すること。
+ * `build` メソッドが引数を検証し、その後で `createInvocation` に最終的な
+ * `ToolInvocation` オブジェクトの生成を委ねる（テンプレートメソッドパターン）。
+ * 【補足】サブクラスが実装するのは主に createInvocation() と、必要なら validateToolParamValues()
+ * （スキーマでは表せない値の検証。例: 「パスは絶対パスであること」）。
  */
 export abstract class BaseDeclarativeTool<
   TParams extends object,
   TResult extends ToolResult,
 > extends DeclarativeTool<TParams, TResult> {
+  // 【補足】検証に使う JSON Schema。既定はモデルに見せるスキーマと同じだが、サブクラスで差し替え可能。
   protected get parameterValidationSchema(): unknown {
     return this.schema.parametersJsonSchema;
   }
 
+  // 【補足】'coerce' は「"5" → 5 のような軽微な型ずれを補正してから検証する」モード
+  // （モデルは数値を文字列で返すことがあるため）。詳細は utils/schemaValidator.ts。
   protected get schemaValidationMode(): SchemaValidationMode {
     return 'coerce';
   }
 
+  // 【補足】build() の流れ:
+  // 1. 補正前の引数の「形」（各値の型）を記録する（診断用）。
+  // 2. validateToolParams() でスキーマ検証＋独自検証。
+  // 3. エラーなら、スキーマ違反の詳細（どのプロパティがどう違うか）か独自検証の診断データを付けて
+  //    ToolParameterValidationError を投げる。この診断データはテレメトリ等で使われる。
+  // 4. 問題なければ createInvocation() で呼び出しオブジェクトを作る。
   build(params: TParams, context?: ToolUseContext): ToolInvocation<TParams, TResult> {
     const originalShapes = captureParameterShapes(params);
     const validationError = this.validateToolParams(params, context);
@@ -753,6 +827,8 @@ export abstract class BaseDeclarativeTool<
     return this.createInvocation(params, this.name, this.displayName);
   }
 
+  // 【補足】スキーマ違反ではなく独自検証（validateToolParamValues）で失敗したときの診断データ。
+  // 既定は「原因不明の独自検証」として記録する。サブクラスで詳しい分類を返せる。
   protected createCustomParameterValidationDiagnostic(
     _params: TParams,
     _validationError: string,
@@ -765,6 +841,12 @@ export abstract class BaseDeclarativeTool<
     });
   }
 
+  // 【補足】引数検証の本体。
+  // 1. オブジェクト/配列であるべき引数が JSON 文字列で来ていたらパースして補正する
+  //    （coerceContainerArgsToSchema。モデルがネストした引数を文字列化して返す誤りへの対策）。
+  //    補正結果は Object.assign で params 自体に書き戻す（呼び出し側も補正後の値を使う）。
+  // 2. JSON Schema で検証し、エラーがあればその文字列を返す。
+  // 3. 通過したら、サブクラス固有の値検証 validateToolParamValues() を行う。
   override validateToolParams(params: TParams, context?: ToolUseContext): string | null {
     const schema = this.parameterValidationSchema;
     const schemaProps = getSchemaProperties(schema);
@@ -790,9 +872,11 @@ export abstract class BaseDeclarativeTool<
 
   protected validateToolParamValues(_params: TParams, _context?: ToolUseContext): string | null {
     // Base implementation can be extended by subclasses.
+    // 基底実装。サブクラスで拡張できる。
     return null;
   }
 
+  // 【補足】検証済み引数から、そのツール専用の Invocation クラスを生成する（サブクラス必須実装）。
   protected abstract createInvocation(
     params: TParams,
     _toolName?: string,
@@ -800,6 +884,8 @@ export abstract class BaseDeclarativeTool<
   ): ToolInvocation<TParams, TResult>;
 }
 
+// 【補足】JSON Schema から `properties`（引数ごとの定義）を安全に取り出す。
+// 形が不正なら undefined を返す。
 export function getSchemaProperties(
   schema: unknown,
 ): Record<string, unknown> | undefined {
@@ -815,13 +901,21 @@ export function getSchemaProperties(
 
 /**
  * A type alias for a declarative tool where the specific parameter and result types are not known.
+ *
+ * 日本語
+ * 引数型・結果型を特定しない宣言的ツールの型エイリアス（ツールレジストリ等で全ツールを扱うときに使う）。
  */
 export type AnyDeclarativeTool = DeclarativeTool<object, ToolResult>;
 
 /**
  * Type guard to check if an object is a Tool.
- * @param obj The object to check.
- * @returns True if the object is a Tool, false otherwise.
+ *
+ * 日本語
+ * オブジェクトがツールかどうかを判定する型ガード。
+ * 【補足】instanceof ではなく「name と build 関数を持つか」で判定する（ダックタイピング）。
+ * 別バンドル由来のクラスでも判定できるようにするため。
+ * @param obj The object to check.（判定対象）
+ * @returns True if the object is a Tool, false otherwise.（ツールなら true）
  */
 export function isTool(obj: unknown): obj is AnyDeclarativeTool {
   return (
@@ -842,16 +936,25 @@ export function isTool(obj: unknown): obj is AnyDeclarativeTool {
  *
  * Tool-produced images belong in `llmContent` so they remain attached to the
  * matching tool_result. Use this field only for genuinely separate context.
+ *
+ * 日本語
+ * ツールが生成する補助メッセージ。tool_result とは独立して会話履歴に追加される。
+ * - 常に user ロール（ツール結果は user ターンに属するため）。
+ * - 内容はテキストまたはメディアで、意図的に tool_result の外に置くもの。
+ * ツールが生成した画像は、対応する tool_result に紐づくよう `llmContent` に入れること。
+ * このフィールドは本当に別立てのコンテキストにだけ使う。
  */
 export interface NewToolMessage {
-  /** Must be 'user' — tool supplementary messages are part of the user turn. */
+  /** Must be 'user' — tool supplementary messages are part of the user turn. （必ず 'user'。ツールの補助メッセージは user ターンの一部） */
   readonly role: 'user';
-  /** Content for this message. String is shorthand for a single text part. */
+  /** Content for this message. String is shorthand for a single text part. （メッセージ内容。文字列は単一テキストパートの省略形） */
   readonly content: PartListUnion;
-  /** When true, the message is visible to the model but hidden in the UI. */
+  /** When true, the message is visible to the model but hidden in the UI. （true ならモデルには見えるが UI には表示しない） */
   readonly isMeta?: boolean;
 }
 
+// 【補足】ファイル書き込み成功時の詳細事実（ホスト内部専用）。ToolResult.fileWrite に入り、
+// 元の内容・提案された内容・実際に書いた内容を後続処理（チェックポイントや hooks 等）に渡す。
 export interface FileWriteFacts {
   filePath: string;
   workspacePath: string;
@@ -860,10 +963,17 @@ export interface FileWriteFacts {
   writtenContent: string;
 }
 
+// 【補足】ツール実行結果。全ツールの execute() がこれ（またはその拡張）を返す。
+// 最重要なのは 2 つ: llmContent（モデルへ tool_result として返す内容）と
+// returnDisplay（ユーザーの画面に出す内容）。同じ結果でも「モデル向け」と「人間向け」を分けて持つ。
+// 「Host-only」と書かれたフィールドは CLI 内部専用で、モデルや transcript には送られない。
 export interface ToolResult {
   /**
    * Content meant to be included in LLM history.
    * This should represent the factual outcome of the tool execution.
+   *
+   * 日本語
+   * LLM の会話履歴に入れる内容。ツール実行の事実としての結果を表すべきもの。
    */
   llmContent: PartListUnion;
 
@@ -873,15 +983,24 @@ export interface ToolResult {
    * NOTE: This might also be considered UI-specific and could potentially be
    * removed or modified in a further refactor if the server becomes purely API-driven.
    * For now, we keep it as the core logic in ReadFileTool currently produces it.
+   *
+   * 日本語
+   * ユーザー表示用の Markdown 文字列（または構造化表示データ）。
+   * 結果をユーザーに分かりやすく要約・可視化したもの。
+   * 注意: これは UI 固有とも言え、サーバーが純粋に API 駆動になれば将来のリファクタリングで
+   * 削除・変更される可能性がある。現状は ReadFileTool のコアロジックが生成しているため残している。
    */
   returnDisplay: ToolResultDisplay;
 
   /**
    * If this property is present, the tool call is considered a failure.
+   *
+   * 日本語
+   * このプロパティがあれば、そのツール呼び出しは失敗とみなされる。
    */
   error?: {
-    message: string; // raw error message
-    type?: ToolErrorType; // An optional machine-readable error type (e.g., 'FILE_NOT_FOUND').
+    message: string; // raw error message （生のエラーメッセージ）
+    type?: ToolErrorType; // An optional machine-readable error type (e.g., 'FILE_NOT_FOUND'). （任意の機械可読なエラー種別）
   };
 
   /**
@@ -893,17 +1012,32 @@ export interface ToolResult {
    * tool_result block so the model can see the failure semantics. It does
    * however participate in the failure lifecycle: `PostToolUseFailure` fires
    * and execution records `failed` (see `coreToolHookTriggers.ts`).
+   *
+   * 日本語
+   * 意味的なエラーフラグ: ツール自体は正常に動いたが、処理側が失敗という結果を示した場合
+   * （例: MCP の CallToolResult.isError = true、シェルコマンドが非ゼロで終了）。
+   * `error` と違い結果は破棄されない。処理側が返した `llmContent` はそのままモデルに届き、
+   * 生成される tool_result ブロックに `is_error: true` が付くだけなので、モデルは失敗だと理解できる。
+   * ただし失敗のライフサイクルには参加する: `PostToolUseFailure` hook が発火し、
+   * 実行記録は `failed` になる（`coreToolHookTriggers.ts` 参照）。
    */
   isError?: boolean;
 
   /**
    * When true, the agent loop records this tool result and then ends the
    * current turn without requesting another model response.
+   *
+   * 日本語
+   * true の場合、エージェントループはこのツール結果を記録したうえで、
+   * 次のモデル応答を要求せずに現在のターンを終える。
    */
   endsTurn?: boolean;
 
   /**
    * Optional data payload for passing structured information back to the caller.
+   *
+   * 日本語
+   * 呼び出し側へ構造化情報を返すための任意のデータ（例: BackgroundExecutionData や診断データ）。
    */
   data?: Record<string, unknown>;
 
@@ -912,26 +1046,35 @@ export interface ToolResult {
    *
    * This is persisted in transcripts and rendered again on resume. It must be
    * semantic tool output, not a pre-rendered display string.
+   *
+   * 日本語
+   * ユーザーに見せる結果を描画するための構造化されたツール出力。
+   * transcript（会話記録）に保存され、セッション再開（resume）時に再描画される。
+   * そのため描画済みの表示文字列ではなく、意味を持つツール出力データでなければならない。
    */
   toolUseResult?: unknown;
 
-  /** Host-only MCP result metadata persisted separately from semantic output. */
+  /** Host-only MCP result metadata persisted separately from semantic output. （ホスト専用。意味的な出力とは別に保存する MCP 結果のメタデータ） */
   mcpMeta?: McpResultMeta;
-  /** Complete MCP result for CodeMode; never persisted and invalidated by output hooks. */
+  /** Complete MCP result for CodeMode; never persisted and invalidated by output hooks. （CodeMode 用の完全な MCP 結果。保存されず、出力を書き換える hook があると無効になる） */
   mcpResult?: McpCallResult;
   /**
    * Host-only target snapshot from a delegated MCP call. The outer execution
    * layer consumes and removes it before Post hooks and downstream output;
    * it is not semantic tool output or transcript data.
+   *
+   * 日本語
+   * ホスト専用。委譲された MCP 呼び出しの呼び出し先スナップショット。外側の実行レイヤーが
+   * Post hooks や下流出力の前に取り出して削除する。意味的なツール出力でも transcript データでもない。
    */
   mcpHookContext?: McpToolContext;
-  /** Host-only complete facts for a successful file write. */
+  /** Host-only complete facts for a successful file write. （ホスト専用。成功したファイル書き込みの完全な事実情報） */
   fileWrite?: FileWriteFacts;
-  /** Host-only actual Read path when a hook replaced its output. */
+  /** Host-only actual Read path when a hook replaced its output. （ホスト専用。hook が Read の出力を置き換えたときの実際のパス） */
   readOutputReplacement?: string;
-  /** Host-only: this successful poll should not count toward repeated-call detection. */
+  /** Host-only: this successful poll should not count toward repeated-call detection. （ホスト専用。この成功したポーリングは「同じ呼び出しの繰り返し」検出の回数に数えない） */
   repeatNeutral?: boolean;
-  /** Host-only hook effects already appended to llmContent, kept for programmatic consumers. */
+  /** Host-only hook effects already appended to llmContent, kept for programmatic consumers. （ホスト専用。llmContent に追記済みの hook の効果。プログラム的な利用者向けに保持） */
   hookNotices?: string[];
 
   /**
@@ -943,6 +1086,15 @@ export interface ToolResult {
    *
    * Use this for tools that need to influence subsequent executions
    * (e.g., caching file state, recording permission decisions).
+   *
+   * 日本語
+   * このツールの完了後に ToolUseContext に適用する任意の変換関数。
+   * ストリーミング実行器は、並行実行不可（concurrency-unsafe）なツールに限り、そのツールの
+   * 排他バリアの内側で即座に適用する。また結果メッセージにも載せられ、バッチ完了後に
+   * ループレベルで伝播される。
+   * 後続の実行に影響を与える必要のあるツールで使う（例: ファイル状態のキャッシュ、権限判定の記録）。
+   * 【補足】並列実行中のツールが同時にコンテキストを書き換えると競合するため、即時適用は排他実行のツールに限定している。
+   * 使用例: skills/inlineSkillActivation.ts（skill が指定するモデル等の上書き）。
    */
   contextModifier?: (ctx: ToolUseContext) => ToolUseContext;
 
@@ -954,16 +1106,29 @@ export interface ToolResult {
    * independent messages. Tool-produced images must be returned through
    * llmContent rather than this field.
    *
+   * 日本語
+   * メインの tool_result メッセージの「後」に会話履歴へ追加するメッセージ。
+   * llmContent（tool_result になる）と違い、独立したメッセージになる。
+   * ツールが生成した画像はこのフィールドではなく llmContent で返すこと。
    */
   newMessages?: NewToolMessage[];
 }
 
 /**
  * Detects cycles in a JSON schemas due to `$ref`s.
- * @param schema The root of the JSON schema.
- * @returns `true` if a cycle is detected, `false` otherwise.
+ *
+ * 日本語
+ * JSON Schema 内の `$ref` による循環参照を検出する。
+ * 【補足】MCP サーバー等から受け取ったスキーマに循環があると、スキーマを展開・変換する処理が
+ * 無限再帰に陥るため、事前に検出する。アルゴリズムは深さ優先探索（DFS）:
+ * - pathRefs: 現在たどっている経路上の $ref（ここに再登場したら循環）
+ * - visitedRefs: 既に調べ終えた $ref（二度調べないための枝刈り）
+ * 例: { "$ref": "#/definitions/A" } で A の中に再び "#/definitions/A" があれば循環。
+ * @param schema The root of the JSON schema.（JSON Schema のルート）
+ * @returns `true` if a cycle is detected, `false` otherwise.（循環があれば true）
  */
 export function hasCycleInSchema(schema: object): boolean {
+  // 【補足】"#/a/b" 形式のローカル参照だけを解決する（外部 URL の $ref は対象外で null）。
   function resolveRef(ref: string): object | null {
     if (!ref.startsWith('#/')) {
       return null;
@@ -1007,24 +1172,27 @@ export function hasCycleInSchema(schema: object): boolean {
       const ref = node.$ref;
       if (ref === '#' || ref === '#/' || pathRefs.has(ref)) {
         // A ref to just '#/' is always a cycle.
-        return true; // Cycle detected!
+        // ルート（'#/'）そのものへの参照は常に循環になる。
+        return true; // Cycle detected! （循環を検出）
       }
       if (visitedRefs.has(ref)) {
-        return false; // Bail early, we have checked this ref before.
+        return false; // Bail early, we have checked this ref before. （この ref は調査済みなので早期に抜ける）
       }
 
       const resolvedNode = resolveRef(ref);
       if (resolvedNode) {
         // Add it to both visited and the current path
+        // 調査済み集合と現在の経路の両方に追加する
         visitedRefs.add(ref);
         pathRefs.add(ref);
         const hasCycle = traverse(resolvedNode, visitedRefs, pathRefs);
-        pathRefs.delete(ref); // Backtrack, leaving it in visited
+        pathRefs.delete(ref); // Backtrack, leaving it in visited （バックトラック。visited には残す）
         return hasCycle;
       }
     }
 
     // Crawl all the properties of node
+    // ノードの全プロパティを再帰的にたどる
     for (const key in node) {
       if (Object.prototype.hasOwnProperty.call(node, key)) {
         if (
@@ -1049,6 +1217,8 @@ export interface TodoList {
   todos: Todo[];
 }
 
+// 【補足】シェル系ツールが実行中に UI へ流すライブ出力。isShellLiveOutput: true は
+// ユニオン型（ToolLiveOutput）の中でこの型を見分けるための「判別用の印」。
 export interface ShellLiveOutput {
   isShellLiveOutput: true;
   output: string;
@@ -1065,18 +1235,19 @@ export function isShellLiveOutput(obj: unknown): obj is ShellLiveOutput {
   );
 }
 
-/** One tool call a CodeMode script made, for in-session display only. */
+/** One tool call a CodeMode script made, for in-session display only. （CodeMode スクリプトが行った 1 回のツール呼び出し。セッション中の表示専用） */
 export interface CodeModeChildDisplay {
-  /** Native host result shared by live notifications and incremental call records. */
+  /** Native host result shared by live notifications and incremental call records. （ライブ通知と逐次の呼び出し記録で共有する、ホスト側の生の結果） */
+  // 【補足】`import('...').Type` は型の位置で使うインライン import（実行時の import は発生しない）。
   hostResult?: import('../protocol/schemas/sdk-message.js').SDKCodeModeHostResult;
   callId: string;
-  /** Registered tool name, e.g. `Read`. */
+  /** Registered tool name, e.g. `Read`. （登録済みツール名。例: `Read`） */
   name: string;
   args: Record<string, unknown>;
-  /** True when transcript arguments are only a bounded preview. */
+  /** True when transcript arguments are only a bounded preview. （transcript 上の引数が上限付きのプレビューにすぎない場合 true） */
   argsTruncated?: boolean;
   status: CoreToolCallStatus;
-  /** The child's own `returnDisplay` once it settles. */
+  /** The child's own `returnDisplay` once it settles. （子呼び出しが確定した後の、その子自身の `returnDisplay`） */
   resultDisplay?: ToolResultDisplay;
   error?: string;
   notice?: string;
@@ -1085,23 +1256,27 @@ export interface CodeModeChildDisplay {
 /**
  * CodeMode progress and result as the TUI renders it. Never persisted: a
  * resumed session falls back to the summaries in `toolUseResult.calls`.
+ *
+ * 日本語
+ * TUI が描画する CodeMode の進捗と結果。保存はされない。再開（resume）したセッションでは
+ * `toolUseResult.calls` 内の要約にフォールバックする。
  */
 export interface CodeModeDisplay {
   isCodeModeDisplay: true;
-  /** Script state, independent of whether the exec/wait tool response has returned. */
+  /** Script state, independent of whether the exec/wait tool response has returned. （スクリプトの状態。exec/wait ツールの応答が返ったかどうかとは独立） */
   status?: ScriptStatus | 'running';
-  /** Calls not already shown in their current state by an earlier poll of the same cell. */
+  /** Calls not already shown in their current state by an earlier poll of the same cell. （同じセルの以前のポーリングで、現在の状態のまま既に表示済みのものを除いた呼び出し） */
   children: CodeModeChildDisplay[];
-  /** Every call the script has made, when `children` omits some. */
+  /** Every call the script has made, when `children` omits some. （`children` が一部を省いている場合の、スクリプトが行った呼び出しの総数） */
   totalCalls?: number;
-  /** Successful discovery without child calls. The preview fits the script output budget. */
+  /** Successful discovery without child calls. The preview fits the script output budget. （子呼び出しを伴わないツール検索の成功結果。プレビューはスクリプト出力の予算内に収まる） */
   toolSearch?: {
     count: number;
     matches: CompactToolMatch[];
-    /** The script's whole output is a search result, so the candidates replace it in the view. */
+    /** The script's whole output is a search result, so the candidates replace it in the view. （スクリプトの出力全体が検索結果なので、表示では候補一覧が出力を置き換える） */
     coversOutput?: boolean;
   };
-  /** Script error and printed output, separate from the header's status and count. */
+  /** Script error and printed output, separate from the header's status and count. （スクリプトのエラーと出力。ヘッダーの状態・件数とは別に表示） */
   summary?: string;
 }
 
@@ -1114,7 +1289,9 @@ export function isCodeModeDisplay(obj: unknown): obj is CodeModeDisplay {
   );
 }
 
-/** The text under a CodeMode header; search candidates that cover the output replace it. */
+/** The text under a CodeMode header; search candidates that cover the output replace it. （CodeMode ヘッダー下に出すテキスト。出力全体を占める検索候補がある場合は出力を省く） */
+// 【補足】エラー・ストア障害・出力・切り詰め表示を存在するものだけ改行で連結する
+// （filter(Boolean) で undefined や空文字を除去）。
 export function codeModeSummary(parts: {
   error?: string;
   storeError?: string;
@@ -1132,7 +1309,9 @@ export function codeModeSummary(parts: {
     .join('\n');
 }
 
-/** Pending summaries occur in running cells; stopped, unsettled calls are cancelled. */
+/** Pending summaries occur in running cells; stopped, unsettled calls are cancelled. （pending の要約は実行中のセルで出現する。停止して未確定のままの呼び出しは cancelled 扱い） */
+// 【補足】保存された要約の状態文字列（pending/completed/error）を UI の CoreToolCallStatus に変換する。
+// 未知の値や undefined は Cancelled になる。
 export function codeModeChildStatus(
   status: string | undefined,
 ): CoreToolCallStatus {
@@ -1153,6 +1332,8 @@ export function isCodeModeDisplayStatus(
   return status === 'running' || SCRIPT_STATUSES.includes(status as ScriptStatus);
 }
 
+// 【補足】ツール実行中に updateOutput コールバックで UI に送れる途中経過の型（ユニオン型）。
+// 受け手は isShellLiveOutput() などの型ガードで種類を判別して描画を切り替える。
 export type ToolLiveOutput =
   | string
   | SubagentProgress
@@ -1177,6 +1358,7 @@ export function isStructuredToolResult(
 export const hasSummary = (res: unknown): res is { summary: string } =>
   isStructuredToolResult(res);
 
+// 【補足】ツールがキャンセル／拒否されたときの表示用結果。kind: 'tool-status' で他の結果型と区別する。
 export type ToolStatusResultStatus = 'cancelled' | 'denied';
 
 export interface ToolStatusResult extends StructuredToolResult {
@@ -1205,8 +1387,11 @@ export const isToolStatusResult = (res: unknown): res is ToolStatusResult => {
   );
 };
 
+// 【補足】ここから下は各ツールの toolUseResult / returnDisplay に入る「表示用の構造化結果」の型と、
+// それを判別する型ガード群。UI（packages/cli 側）は unknown な結果をこれらの型ガードで判別して
+// ツールごとの表示コンポーネントを選ぶ。transcript から復元された古い形式も受け付ける必要がある。
 export interface GrepResult {
-  /** True when pagination or persisted-result bounding omitted data. */
+  /** True when pagination or persisted-result bounding omitted data. （ページングや保存時のサイズ制限でデータが省略された場合 true） */
   truncated?: boolean;
   mode?: 'content' | 'files_with_matches' | 'count';
   numFiles: number;
@@ -1218,9 +1403,9 @@ export interface GrepResult {
   totalLines?: number;
   appliedLimit?: number;
   appliedOffset?: number;
-  /** @deprecated Present only in transcripts written before Grep matched the cc output protocol. */
+  /** @deprecated Present only in transcripts written before Grep matched the cc output protocol. （非推奨。Grep が cc の出力プロトコルに合わせる前に書かれた transcript にだけ存在する） */
   matches?: GrepMatch[];
-  /** @deprecated Present only in transcripts written before Grep matched the cc output protocol. */
+  /** @deprecated Present only in transcripts written before Grep matched the cc output protocol. （非推奨。同上、旧形式の transcript にだけ存在する） */
   summary?: string;
 }
 
@@ -1247,6 +1432,8 @@ function hasCurrentGrepResultShape(res: unknown): boolean {
   );
 }
 
+// 【補足】現行形式（mode/filenames/numFiles を持つ）か、旧形式（summary と matches 配列を持つ）の
+// どちらかなら GrepResult とみなす。古い transcript を再開しても表示できるようにするため。
 export const isGrepResult = (res: unknown): res is GrepResult => {
   if (typeof res !== 'object' || res === null) {
     return false;
@@ -1264,9 +1451,9 @@ export interface GlobResult {
   numFiles: number;
   filenames: string[];
   truncated: boolean;
-  /** Total matching files before truncation. Absent on results persisted by older CLI versions. */
+  /** Total matching files before truncation. Absent on results persisted by older CLI versions. （切り詰め前の一致ファイル総数。古い CLI が保存した結果には無い） */
   totalMatches?: number;
-  /** False when the search returned only a partial result set. */
+  /** False when the search returned only a partial result set. （検索が結果の一部しか返さなかった場合 false） */
   countIsComplete?: boolean;
 }
 
@@ -1284,6 +1471,8 @@ export const isGlobResult = (res: unknown): res is GlobResult =>
 
 // ---------------------------------------------------------------------------
 // Cron tool result types
+// Cron ツール（定期実行タスクの作成・削除・一覧）の結果型。
+// cronResultType で 3 種類を判別する（判別可能なユニオン型 / discriminated union）。
 // ---------------------------------------------------------------------------
 
 export interface CronCreateResultDisplay {
@@ -1340,6 +1529,8 @@ export const isTodoWriteResult = (res: unknown): res is TodoWriteResult =>
   'newTodos' in res &&
   Array.isArray(res.newTodos);
 
+// 【補足】Read ツールの結果。type（text / image / notebook / pdf / parts / file_unchanged）で
+// 中身の形が変わる判別可能なユニオン型。file_unchanged は「前回読んでから変更なし」を表す。
 export type FileReadResult =
   | {
       type: 'text';
@@ -1439,7 +1630,7 @@ export interface VideoGenResult {
   filePath?: string;
   videoUrl?: string;
   seconds?: number;
-  /** Wire size value, when set on submit. */
+  /** Wire size value, when set on submit. （送信時に指定された場合の、API 送信形式のサイズ値） */
   size?: string;
   error?: VideoGenError;
 }
@@ -1576,7 +1767,7 @@ export const isExitPlanModeResult = (res: unknown): res is ExitPlanModeResult =>
     res.status === 'rejected') &&
   (!('feedback' in res) || typeof res.feedback === 'string');
 
-/** Generic structured result with an expandable payload section. */
+/** Generic structured result with an expandable payload section. （展開可能なペイロード部分を持つ汎用の構造化結果） */
 export interface PayloadResult extends StructuredToolResult {
   payload: string;
 }
@@ -1587,6 +1778,8 @@ export const isPayloadResult = (res: unknown): res is PayloadResult => {
   return typeof payload === 'string';
 };
 
+// 【補足】ToolResult.returnDisplay に入りうる全ての型のユニオン。文字列（Markdown）か、
+// 上で定義した各ツールの構造化結果のいずれか。
 export type ToolResultDisplay =
   | string
   | CodeModeDisplay
@@ -1632,6 +1825,11 @@ export interface FileDiff {
    * True when the display was reconstructed from a compact persisted result.
    * In that form `fileDiff` is authoritative and the complete before/after
    * file bodies are intentionally unavailable.
+   *
+   * 日本語
+   * 保存されたコンパクトな結果から表示を復元した場合 true。その形式では `fileDiff` が
+   * 正であり、変更前後のファイル全文は意図的に保持していない。
+   * 【補足】`?: true` は「存在するなら必ず true」というリテラル型。
    */
   contentOmitted?: true;
   originalContent: string | null;
@@ -1647,6 +1845,8 @@ export const isFileDiff = (res: unknown): res is FileDiff =>
   'fileName' in res &&
   'filePath' in res;
 
+// 【補足】unified diff の 1 ハンク（変更のかたまり）。oldStart/oldLines は変更前の開始行と行数、
+// newStart/newLines は変更後、lines は '+', '-', ' ' で始まる各行。
 export interface StructuredPatchHunk {
   oldStart: number;
   oldLines: number;
@@ -1701,6 +1901,8 @@ export const isFileEditResult = (res: unknown): res is FileEditResult =>
   'structuredPatch' in res &&
   Array.isArray(res.structuredPatch);
 
+// 【補足】差分の統計。model_* はモデルが提案した変更量、user_* はユーザーが確認時に
+// エディタで手直しした変更量（テレメトリ用）。
 export interface DiffStat {
   model_added_lines: number;
   model_removed_lines: number;
@@ -1712,6 +1914,8 @@ export interface DiffStat {
   user_removed_chars: number;
 }
 
+// 【補足】ここから下は「確認ダイアログでユーザーが返す追加データ（ペイロード）」の型。
+// 例: 編集確認で内容を手直しした結果、AskUserQuestion の回答、プラン承認の可否など。
 export interface ToolEditConfirmationPayload {
   newContent: string;
 }
@@ -1722,28 +1926,34 @@ export interface ToolAskUserConfirmationPayload {
 }
 
 export interface ToolExitPlanModeConfirmationPayload {
-  /** Whether the user approved the plan */
+  /** Whether the user approved the plan （ユーザーがプランを承認したか） */
   approved: boolean;
-  /** If rejected, the user's feedback */
+  /** If rejected, the user's feedback （却下した場合のユーザーのフィードバック） */
   feedback?: string;
-  /** True when the user edited the plan file in an external editor before approving */
+  /** True when the user edited the plan file in an external editor before approving （承認前にユーザーが外部エディタでプランファイルを編集した場合 true） */
   planWasEdited?: boolean;
   /**
    * When true, immediately activate the goal loop after exiting plan mode
    * (ExitPlanModeDialog "Yes, start goal execution" option).
+   *
+   * 日本語
+   * true なら、プランモード終了直後にゴールループを起動する
+   * （ExitPlanModeDialog の「Yes, start goal execution」選択肢）。
    */
   startGoal?: boolean;
 }
 
 export interface ToolCancelFeedbackPayload {
-  /** User's feedback/suggestions for why the tool execution was rejected */
+  /** User's feedback/suggestions for why the tool execution was rejected （ツール実行を拒否した理由についてのユーザーのフィードバック／提案） */
   cancelFeedback: string;
 }
 
 export interface ToolWorkflowConfirmationPayload {
-  /** Edited workflow script content to run instead of the original source. */
+  /** Edited workflow script content to run instead of the original source. （元のソースの代わりに実行する、編集済みのワークフロースクリプト） */
   script: string;
-  /** Clear source selectors when an edited script should run inline. */
+  /** Clear source selectors when an edited script should run inline. （編集済みスクリプトをインラインで実行する場合、ソース指定を消す） */
+  // 【補足】型が `undefined` のプロパティは「値を持たせない」ことを型で強制する書き方。
+  // 元の呼び出し引数とマージしたときに scriptPath/name を確実に消すため。
   scriptPath?: undefined;
   name?: undefined;
 }
@@ -1758,6 +1968,11 @@ export type ToolConfirmationPayload =
 /**
  * Extract the user's cancel feedback from a confirmation payload, if present.
  * Returns the feedback string or a default message.
+ *
+ * 日本語
+ * 確認ペイロードにユーザーのキャンセル理由があれば取り出す。
+ * あればその文字列を、無ければ既定メッセージ（'User cancelled.'）を返す。
+ * 【補足】この文字列はモデルへの tool_result に入り、モデルが方針を変える手がかりになる。
  */
 export function extractCancelFeedback(
   payload: ToolConfirmationPayload | undefined,
@@ -1768,6 +1983,9 @@ export function extractCancelFeedback(
   return 'User cancelled.';
 }
 
+// 【補足】確認ダイアログでのユーザーの選択結果。
+// ProceedOnce＝今回だけ許可、ProceedSession＝このセッション中は常に許可、
+// ProceedPersist＝常に許可して設定に保存、ModifyWithEditor＝エディタで修正、Cancel＝拒否。
 export enum ToolConfirmationOutcome {
   ProceedOnce = 'proceed_once',
   ProceedSession = 'proceed_always',
@@ -1776,6 +1994,8 @@ export enum ToolConfirmationOutcome {
   Cancel = 'cancel',
 }
 
+// 【補足】ツールの種別。権限判定（例: Edit 系は確認が必要）、読み取り専用判定、
+// 並行実行可否、UI のアイコン表示などに使われる。
 export enum Kind {
   Read = 'read',
   Edit = 'edit',
@@ -1794,6 +2014,7 @@ export enum Kind {
 }
 
 // Function kinds that have side effects
+// 副作用を持つツール種別
 export const MUTATOR_KINDS: Kind[] = [
   Kind.Edit,
   Kind.Delete,
@@ -1802,6 +2023,7 @@ export const MUTATOR_KINDS: Kind[] = [
 ] as const;
 
 // Function kinds that are safe to run in parallel
+// 並列実行しても安全なツール種別（DeclarativeTool.isReadOnly の判定に使われる）
 export const READ_ONLY_KINDS: Kind[] = [
   Kind.Read,
   Kind.Search,
@@ -1810,7 +2032,9 @@ export const READ_ONLY_KINDS: Kind[] = [
 
 export interface ToolLocation {
   // Absolute path to the file
+  // ファイルの絶対パス
   path: string;
   // Which line (if known)
+  // 対象の行番号（分かる場合）
   line?: number;
 }

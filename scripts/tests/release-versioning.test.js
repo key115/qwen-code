@@ -21,9 +21,26 @@ import semver from 'semver';
 import { INDEPENDENT_PACKAGES } from '../release-packages.mjs';
 import { getWorkspacePackageJsonPaths } from '../workspaces.js';
 
+// 【補足】このファイルの役割: リリース時のバージョン更新スクリプト scripts/version.js の
+// 統合的なテスト。リポジトリのマニフェスト類（package.json 群・pnpm-lock.yaml・関連スクリプト）を
+// 一時ディレクトリへコピーし、node_modules はシンボリックリンクで共有して、実際に
+// `node scripts/version.js <version>` を実行し、結果のファイルを検証する。確認する性質:
+// 1. 連動（coupled）パッケージはすべてルートと同じバージョンに揃う（遅れている内部パッケージも）
+// 2. 独立（INDEPENDENT_PACKAGES、scripts/release-packages.mjs）パッケージは一切変わらない
+// 3. @qwen-code/channel-base の依存指定・peer 範囲、拡張機能マニフェスト、sandboxImageUri も更新される
+// 4. pnpm-lock.yaml は変わらない
+// 5. pnpm が書き換えたマニフェストのレイアウト（キー順・空ブロック）が元に戻される
+// 実在のリポジトリ内容を使うため、パッケージ構成が変わるとこのテストの更新も必要になりうる。
+
 // A coupled manifest no later step rewrites: steps 6-8 of version.js only
 // touch the root, packages/cli (config.sandboxImageUri) and packages/channels/*
 // (the @qwen-code/channel-base pin), so any text change here is pnpm's.
+//
+// 日本語
+// 後続のどのステップも書き換えない連動マニフェスト（カナリア / canary）: version.js のステップ
+// 6〜8 が触るのはルート、packages/cli（config.sandboxImageUri）、packages/channels/*
+// （@qwen-code/channel-base の固定バージョン）だけなので、ここでのテキスト変化はすべて pnpm に
+// よるもの。
 const LAYOUT_CANARY = 'packages/vscode-ide-companion/package.json';
 
 /**
@@ -32,6 +49,13 @@ const LAYOUT_CANARY = 'packages/vscode-ide-companion/package.json';
  * The tree as committed is already in pnpm's order, so without this the
  * restore loop in version.js has nothing to undo and a raw-text assertion
  * would stay green with the loop deleted.
+ *
+ * 日本語
+ * マニフェストを `pnpm version` が書き換えてしまう配置にする: 依存エントリを pnpm が出力する
+ * ソート順の逆に並べ、pnpm が削除する空のブロックも加える。コミット済みのツリーは既に pnpm の
+ * 順序になっているので、これをしないと version.js の復元ループには元に戻すものが何も無く、
+ * 生テキストのアサーションはループを削除しても通ったままになってしまう。
+ * 【補足】つまり「テストが本当に復元処理を検証できる」状態を人工的に作るための前処理。
  */
 function perturbManifestLayout(text) {
   const manifest = JSON.parse(text);
@@ -42,6 +66,10 @@ function perturbManifestLayout(text) {
   return JSON.stringify(manifest, null, 2) + '\n';
 }
 
+// 【補足】'patch'（ルートの現バージョンからパッチを 1 つ上げる）と明示バージョン
+// '99.0.0-preview.1' のそれぞれについて、msteams チャネルが遅れている／いないの 2 通り、
+// 計 4 ケースを実行する（flatMap で組み合わせを生成）。実際に pnpm を呼ぶため遅く、
+// タイムアウトは 60 秒（最後の引数）。
 it.each(
   ['patch', '99.0.0-preview.1'].flatMap((version) => [
     { version, laggingChannel: false },
@@ -97,6 +125,10 @@ it.each(
       }
       // An internal workspace can lag behind; patch must resolve from the root,
       // not bump each package's existing version independently.
+      //
+      // 日本語
+      // 内部のワークスペースパッケージは遅れていることがある。patch はルートを基準に解決すべきで、
+      // 各パッケージの現バージョンを個別に上げてはならない。
       const internalPath = 'packages/core/package.json';
       writeFileSync(
         join(directory, internalPath),
@@ -173,6 +205,15 @@ it.each(
       // the two `pnpm version` calls, or inverting its `updated !== original`
       // guard all let pnpm's re-serialized layout through, which is what
       // reordered the companion's generated NOTICES.txt in #12486.
+      //
+      // 日本語
+      // パース済み JSON ではなく生テキストで比較する: 上のマニフェスト比較はすべて JSON.parse を
+      // 経由しているので、キーの順序を区別せず、空の依存ブロックが消えても気付けない。これこそが
+      // version.js のスナップショット／復元の配線を固定するアサーション — そのループを削除したり、
+      // スナップショットを 2 回の `pnpm version` 呼び出しより後に移したり、`updated !== original`
+      // ガードを反転させたりすると、pnpm が再シリアライズしたレイアウトが素通りしてしまう。これが
+      // #12486 で companion の生成物 NOTICES.txt の並びが変わった原因だった。
+      // 【補足】期待値は「乱した後のレイアウトのまま、version 行だけが新バージョン」。
       expect(
         readFileSync(join(directory, LAYOUT_CANARY), 'utf8'),
         LAYOUT_CANARY,

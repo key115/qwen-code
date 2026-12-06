@@ -7,6 +7,15 @@
 import { describe, expect, it } from 'vitest';
 import { safeTarget } from './paths.js';
 
+// 【補足】このファイルの役割: paths.ts の safeTarget() の単体テスト。
+// safeTarget() は /review コマンドの対象（PR 番号やファイルパス、例: `src/foo.ts`）を、
+// 一時ファイル名・キャッシュ名に安全に使える「スラッグ（slug）」に変換する関数。
+// 主な呼び出し元: packages/cli/src/commands/review/run.ts、cleanup.ts、capture-local.ts、lib/paths.ts。
+// 親プロセス（run.ts）と子プロセスが同じ名前規則でファイルを書く／監視するため、
+// 変換結果が少しでも変わると「ファイルが見つからずレビューが終わらない」不具合になる。
+// そのため、出力のバイト単位の一致・冪等性（2 回かけても同じ）・接頭辞の衝突回避を細かく固定している。
+// テストは 2 つ: 長いパスを 64 文字に切り詰める「長さ上限」の挙動と、基本的な文字変換規則。
+
 describe('safeTarget — the length cap', () => {
   it('caps a legal-but-deep path instead of throwing ENAMETOOLONG', () => {
     // Every component here is well under NAME_MAX; only the FLATTENED
@@ -132,6 +141,8 @@ describe('safeTarget — the length cap', () => {
   });
 });
 
+// 【補足】基本の変換規則: パス区切りは `_` に、`..`（ディレクトリトラバーサル）は無害化し、
+// 使えない文字は `_` に置き換え、先頭の `.` / `_` を除き、何も残らなければ 'target' にする。
 describe('safeTarget', () => {
   it('flattens separators but preserves dotted slugs', () => {
     expect(safeTarget('src/foo.ts')).toBe('src_foo.ts');
@@ -150,6 +161,8 @@ describe('safeTarget', () => {
     expect(safeTarget('foo-bar')).toBe('foo-bar');
   });
 
+  // 【補足】`../../evil` のような親ディレクトリ参照でファイル名が一時ディレクトリの外を
+  // 指さないようにする（パストラバーサル対策）。
   it('neutralizes traversal tokens', () => {
     expect(safeTarget('../../evil')).toBe('evil');
     expect(safeTarget('..\\..\\evil')).toBe('evil');

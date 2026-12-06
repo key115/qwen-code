@@ -13,6 +13,14 @@ import {
   registerProfilingSignalHandlers,
 } from './runtimeProfilingSignals.js';
 
+// 【補足】このファイルの役割: runtimeProfilingSignals.ts の registerProfilingSignalHandlers() のテスト。
+// この関数は Unix シグナルにプロファイラー操作を割り当てる（Windows では登録しない）:
+//   - SIGUSR1: CPU プロファイルの開始／停止を切り替え
+//   - SIGUSR2: ヒープスナップショットを取得
+// 例えば `kill -USR1 <pid>` で、動いている CLI を止めずに性能調査ができる。
+// プロファイラー本体（runtimeProfiler.ts）とロガーはモックにして、シグナル処理のロジックだけを検証する。
+
+// 【補足】initializeRuntimeProfiler が返すプロファイラーのモック。vi.hoisted で vi.mock より先に用意する。
 const runtimeProfilerMocks = vi.hoisted(() => {
   const profiler = {
     hasPendingCpuProfile: vi.fn(),
@@ -74,6 +82,7 @@ describe('profiling-signals', () => {
     expect(() => registerProfilingSignalHandlers()).not.toThrow();
   });
 
+  // 【補足】冪等性（idempotent）: 2 回呼んでも process.on の登録は増えない（ハンドラーの二重実行を防ぐ）。
   it('is idempotent', () => {
     const addListenerSpy = vi.spyOn(process, 'on');
 
@@ -97,6 +106,8 @@ describe('profiling-signals', () => {
     removeListenerSpy.mockRestore();
   });
 
+  // 【補足】process.on をスパイして登録されたリスナーを横取りし、実際にシグナルを送らずに直接呼び出す。
+  // 登録時に渡した outputDir が、シグナル受信時に作られるプロファイラーへ引き継がれることを確認。
   it('passes configured output directory to a signal-created profiler', async () => {
     const listeners = new Map<string, () => Promise<void>>();
     vi.spyOn(process, 'on').mockImplementation((signal, listener) => {
@@ -114,6 +125,8 @@ describe('profiling-signals', () => {
     );
   });
 
+  // 【補足】前回の SIGUSR1 処理（非同期の計測開始）が終わる前に次の SIGUSR1 が来たら、
+  // 2 回目は無視して警告ログを出す（開始と停止が競合して状態が壊れるのを防ぐ）。
   it('ignores overlapping SIGUSR1 handlers', async () => {
     const listeners = new Map<string, () => Promise<void>>();
     vi.spyOn(process, 'on').mockImplementation((signal, listener) => {

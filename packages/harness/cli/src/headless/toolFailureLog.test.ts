@@ -26,6 +26,22 @@ import {
   type HeadlessSessionParams,
 } from './headlessSession.js';
 
+// 【補足】このファイルの役割: ./toolFailureLog.ts の ToolFailureLog と、それを組み込んだ
+// HeadlessSession（./headlessSession.ts）のテスト。
+// ToolFailureLog はヘッドレス実行中の SDK メッセージを観察し、失敗したツール実行
+// （tool_result の is_error: true）を "Error executing tool <名前>: <内容>" として runLogger.warn に記録する。
+// tool_result には tool_use_id しか無いので、先に来た tool_use から id → ツール名の対応表を作る。
+// 検証観点:
+// - メインエージェントとサブエージェント（parent_tool_use_id 単位）で同じ ID が衝突しない
+// - バックグラウンドタスクの状態はターンをまたいで保持し、タスク終了時に解放する
+// - 重複結果の抑止、名前不明時の表示、結果内容の整形
+// - 実際の ReadFileTool の失敗が headless ホスト経由で記録され、stdout / stderr を汚さない
+// テスト内の log['childScopes'] などは private フィールドをブラケット記法で覗いて、
+// メモリが解放されたか（Map / Set のサイズ）を確認している。
+
+// 【補足】以下 3 つは SDK メッセージを組み立てるヘルパー:
+// toolUse = assistant のツール呼び出し、toolResult = user ロールのツール結果（既定で失敗）、
+// childMessage = サブエージェント由来であることを示す parent_tool_use_id を付ける。
 function toolUse(id: string, name: string): SDKMessage {
   return {
     type: 'assistant',
@@ -56,6 +72,7 @@ function childMessage(message: SDKMessage, parentId = 'agent-1'): SDKMessage {
   return { ...message, parent_tool_use_id: parentId } as SDKMessage;
 }
 
+// 【補足】runLogger.warn の出力を抑止しつつ、呼び出し内容を記録するスパイ。
 function spyOnWarn() {
   return vi.spyOn(runLogger, 'warn').mockImplementation(() => {});
 }
@@ -74,6 +91,8 @@ function createSession(outputFormat = OutputFormat.TEXT) {
 afterEach(() => vi.restoreAllMocks());
 
 describe('ToolFailureLog', () => {
+  // 【補足】同じ tool_use_id 'same-id' がメイン（Read）・agent-1（Bash）・agent-2（Grep）で使われても、
+  // スコープが分かれているので、それぞれの結果に正しいツール名が付く。
   it('isolates equal tool IDs in the main agent and different subagents', () => {
     const warn = spyOnWarn();
     const log = new ToolFailureLog();
@@ -90,6 +109,8 @@ describe('ToolFailureLog', () => {
     ]);
   });
 
+  // 【補足】メインのターン終了（clearTurn）後も、サブエージェント側の対応表と処理済み集合は残る。
+  // そのため、ターン後に届いた Read の失敗は名前付きで記録され、処理済みの Bash の結果は二重記録されない。
   it('preserves background names and dedupe state across main turn completion', () => {
     const warn = spyOnWarn();
     const log = new ToolFailureLog();
@@ -105,6 +126,8 @@ describe('ToolFailureLog', () => {
     ]);
   });
 
+  // 【補足】task_started でタスクと親 tool_use_id を結び付けておき、task_updated で終了状態
+  // （completed / failed / killed）になったら、そのサブエージェントのスコープを解放する（メモリリーク防止）。
   it.each(['completed', 'failed', 'killed'] as const)(
     'releases background state on task_updated status %s',
     (status) => {
@@ -129,6 +152,8 @@ describe('ToolFailureLog', () => {
     },
   );
 
+  // 【補足】フォアグラウンドのサブエージェントは task_notification で解放され、
+  // 終了時の clear() ではバックグラウンドを含むすべての状態が解放される。
   it('releases foreground state on task_notification and all state on exit', () => {
     const log = new ToolFailureLog();
     log.observe(childMessage(toolUse('pending', 'Read')));
@@ -152,6 +177,7 @@ describe('ToolFailureLog', () => {
     expect(log['taskScopes'].size).toBe(0);
   });
 
+  // 【補足】並列実行されたツールの結果が呼び出し順と逆に届いても、ID で正しい名前に対応付ける。
   it('associates out-of-order parallel results with their own names', () => {
     const warn = spyOnWarn();
     const log = new ToolFailureLog();
@@ -165,6 +191,8 @@ describe('ToolFailureLog', () => {
     ]);
   });
 
+  // 【補足】対応する tool_use が無い失敗結果も捨てずに、名前の代わりに tool_use_id を表示して記録する
+  // （同じ結果の 2 回目は重複として抑止）。
   it('preserves a failed result and its call ID when the name is unavailable', () => {
     const warn = spyOnWarn();
     const log = new ToolFailureLog();
@@ -177,6 +205,7 @@ describe('ToolFailureLog', () => {
     ]);
   });
 
+  // 【補足】成功した呼び出しはログに出さず、対応表からも即座に削除する。
   it('releases successful calls without logging or retaining their names', () => {
     const warn = spyOnWarn();
     const log = new ToolFailureLog();
@@ -186,6 +215,7 @@ describe('ToolFailureLog', () => {
     expect(log['toolNames'].size).toBe(0);
   });
 
+  // 【補足】同じ結果の繰り返しも、呼び出し＋結果の組の再送（リプレイ）も、1 回しか記録しない。
   it('deduplicates both repeated results and replayed call/result pairs', () => {
     const warn = spyOnWarn();
     const log = new ToolFailureLog();
@@ -198,6 +228,8 @@ describe('ToolFailureLog', () => {
     expect(log['toolNames'].size).toBe(0);
   });
 
+  // 【補足】結果内容の整形: 配列などは JSON 文字列化し、undefined / null / 空文字は
+  // 既定文言 'Tool execution failed' にする。`$expected` はテスト名に各ケースの値を埋め込む書式。
   it.each([
     {
       content: [{ type: 'text', text: 'missing file' }],
@@ -214,6 +246,8 @@ describe('ToolFailureLog', () => {
     expect(warn).toHaveBeenCalledWith(`Error executing tool Read: ${expected}`);
   });
 
+  // 【補足】clear() 後は未完了の呼び出しも処理済み集合も空になり、同じ ID が次のターンで
+  // 再利用されても新しい呼び出しとして正しく記録される。
   it('clears unfinished calls and dedupe state between turns', () => {
     const warn = spyOnWarn();
     const log = new ToolFailureLog();
@@ -230,6 +264,7 @@ describe('ToolFailureLog', () => {
     );
   });
 
+  // 【補足】通常のテキストメッセージ・null 要素・system/init などは無視し、例外も出さない。
   it('ignores ordinary messages and non-tool content', () => {
     const warn = spyOnWarn();
     const log = new ToolFailureLog();
@@ -250,7 +285,11 @@ describe('ToolFailureLog', () => {
   });
 });
 
+// 【補足】ここからは HeadlessSession.createThreadHost() が返すホストのイベント（host.events.emit）経由で、
+// ToolFailureLog が正しく呼ばれるかを結合的に検証する。
 describe('headless tool failure logs', () => {
+  // 【補足】メインのターンが成功（result）でも失敗（turnFailed）でも、バックグラウンドの
+  // サブエージェントの呼び出し情報は消えず、後から届いた失敗結果に名前が付く。
   it.each(['result', 'turnFailed'] as const)(
     'preserves a background call when the main turn emits %s',
     (terminal) => {
@@ -282,6 +321,9 @@ describe('headless tool failure logs', () => {
     },
   );
 
+  // 【補足】モックではなく本物の ReadFileTool で存在しないファイルを読み、その実際のエラー結果
+  // （llmContent）を headless ホストに流して、'File does not exist.' が名前付きで記録されることを確認する。
+  // Config は ReadFileTool が使う最小限のメソッドだけを持つスタブ。
   it('reports a real missing-file Read failure through the headless host', async () => {
     const directory = await mkdtemp(
       path.join(tmpdir(), 'headless-read-failure-'),
@@ -320,6 +362,9 @@ describe('headless tool failure logs', () => {
     }
   });
 
+  // 【補足】ツール失敗の記録は運用ログ（runLogger）にだけ行い、出力形式（text / json / stream-json）に
+  // 関係なく stdout / stderr へ余計なデータを出さない。stdout を解析するプログラムの入力を壊さないため。
+  // stream-json の場合だけ、本来のメッセージ（tool_use / tool_result）がそのまま stdout に出る。
   it.each([OutputFormat.TEXT, OutputFormat.JSON, OutputFormat.STREAM_JSON])(
     'logs the name in %s mode without adding stdout/stderr data',
     (format) => {
@@ -354,6 +399,8 @@ describe('headless tool failure logs', () => {
     },
   );
 
+  // 【補足】メインのターン終了時（成功・失敗とも）に、メインスコープの未完了呼び出しと
+  // 処理済み集合がクリアされる（ターンをまたいで状態が溜まり続けない）。
   it.each(['result', 'turnFailed'] as const)(
     'clears pending state on %s',
     (terminal) => {

@@ -20,11 +20,20 @@ import {
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 
+// 【補足】このファイルの役割: nativeVersionStore.ts の createNativeVersionStore() が返す
+// 低レベルのファイル操作（版ごとの実行ファイル名の解析、起動用エントリーのシンボリックリンク更新、
+// 古い版の削除、アーカイブ展開、使用中の版の取得）と、versions.ts の compareVersions() を検証する。
+// これらは nativeInstallationService.ts（install / update / rollback）から使われる部品で、
+// 一時ディレクトリ上の実ファイルを使ってテストする。
+// binaryName を 'test-cli' にしているので、版ごとのファイル名は `test-cli-<版>` になる。
+
 // ---------------------------------------------------------------------------
 // Mocks
 // ---------------------------------------------------------------------------
 // モック
 
+// 【補足】ログ出力だけを使うので、@qwen-code/core 全体の読み込みを避けて runLogger をモックにする。
+// vi.mock は先頭へ巻き上げられるため、下の import より前に効く。
 vi.mock('@qwen-code/core', () => ({
   runLogger: {
     debug: vi.fn(),
@@ -40,6 +49,10 @@ import { compareVersions } from './versions.js';
 import { MAX_KEPT_VERSIONS } from './update/updateTypes.js';
 import type { ManifestFile } from './update/updateTypes.js';
 
+// 【補足】ReturnType<typeof f> は「関数 f の戻り値の型」を取り出す TypeScript の型演算。
+// Store['updateLink'] のようにプロパティの型を参照し、各メソッドを変数に入れて使う。
+// beforeEach ごとに新しい一時ディレクトリでストアを作り直し、分割代入で各メソッドを取り出している
+// （行頭の `(` は、`{` をブロック文ではなくオブジェクトの分割代入として解釈させるため）。
 type Store = ReturnType<typeof createNativeVersionStore>;
 let fixtureDir: string;
 let updateLink: Store['updateLink'];
@@ -67,6 +80,8 @@ afterEach(async () => {
 // ---------------------------------------------------------------------------
 // テスト
 
+// 【補足】ファイル名（またはフルパス）から版を取り出す処理の検証。`test-cli-` で始まらない名前や
+// 版の付かない名前は null。.exe 拡張子やプレリリース表記にも対応する。
 describe('parseVersionFromFilename', () => {
   it('should parse version from standard filename', () => {
     expect(parseVersionFromFilename('test-cli-0.2.0')).toBe('0.2.0');
@@ -97,6 +112,8 @@ describe('parseVersionFromFilename', () => {
   });
 });
 
+// 【補足】起動用エントリー（PATH 上の qwen）を、版ごとの実行ファイルへのシンボリックリンクとして
+// 作成・置き換えする処理の検証。親ディレクトリが無ければ作ることも確認する。
 describe('updateLink', () => {
   let tmpDir: string;
 
@@ -157,6 +174,9 @@ describe('updateLink', () => {
   });
 });
 
+// 【補足】古い版の削除処理の検証。keep 件を超えた版を、semver で古い順に削除する。
+// 版の付かないファイルは対象外、使用中の版は順位に関係なく残す、ディレクトリが空・存在しない
+// 場合も例外を投げない、といった安全側の振る舞いを確認する。
 describe('cleanupOldVersions', () => {
   let binDir: string;
 
@@ -176,6 +196,8 @@ describe('cleanupOldVersions', () => {
     await writeFile(filePath, `binary-${version}`);
     // Set mtime to simulate age
     // 更新日時（mtime）を設定して、経過時間を模擬する。
+    // 【注意: 実装との差異】現在の cleanupOldVersions() は mtime ではなく semver で並べ替えるため、
+    // この mtime 設定は結果に影響しない（このテストでは版の新旧と mtime の新旧が一致している）。
     if (ageMs > 0) {
       const mtime = new Date(Date.now() - ageMs);
       const { utimes } = await import('node:fs/promises');
@@ -186,11 +208,11 @@ describe('cleanupOldVersions', () => {
   it('should keep the most recent N versions', async () => {
     // Create 5 versions with different ages
     // 作成時期の異なる 5 つのバージョンを作る。
-    await createVersionFile('0.5.0', 0); // newest （最新）
+    await createVersionFile('0.5.0', 0); // newest （最も新しい版）
     await createVersionFile('0.4.0', 10_000);
     await createVersionFile('0.3.0', 20_000);
     await createVersionFile('0.2.0', 30_000);
-    await createVersionFile('0.1.0', 40_000); // oldest （最古）
+    await createVersionFile('0.1.0', 40_000); // oldest （最も古い版）
 
     await cleanupOldVersions(binDir, 3); // keep 3 （3 件残す。）
 
@@ -269,12 +291,17 @@ describe('cleanupOldVersions', () => {
   });
 });
 
+// 【補足】起動用エントリーが存在しない場合、例外ではなく null を返すこと。
 describe('getActiveLinkedVersion', () => {
   it('returns null when the fixture has no program entry', async () => {
     expect(await getActiveLinkedVersion()).toBeNull();
   });
 });
 
+// 【補足】versions.ts の compareVersions()（a>b で 1、a<b で -1、等しければ 0 を返す。Java の
+// Comparator と同じ規約）の検証。先頭の v/V 接頭辞、要素数の違い（欠けた要素は 0 扱い）、
+// SemVer 仕様 §11 のプレリリースの優先順位、4 要素の版などを扱えることを確認する。
+// 古い版の削除や更新要否の判定に使われるため、順序の誤りは「新しい版を消す」事故につながる。
 describe('compareVersions', () => {
   // Basic semver comparison
   // semver の基本的な比較
@@ -365,7 +392,7 @@ describe('compareVersions', () => {
   });
 
   // Edge cases
-  // 境界条件
+  // 境界条件のケース
   it('should handle 0.0.0 versions', () => {
     expect(compareVersions('0.0.0', '0.0.1')).toBe(-1);
   });
@@ -391,6 +418,8 @@ describe('compareVersions', () => {
   });
 });
 
+// 【補足】アーカイブ展開に失敗したとき、エラーメッセージに失敗したツール（tar xzf）と終了コードが
+// 含まれること。障害調査で「どの段階で何が失敗したか」を特定しやすくするため。
 describe('extractArchive failure attribution', () => {
   let tmpDir: string;
 
@@ -402,6 +431,7 @@ describe('extractArchive failure attribution', () => {
     await rm(tmpDir, { recursive: true, force: true });
   });
 
+  // 【補足】展開処理は URL の拡張子で形式（.tar.gz / .zip）を判定するので、URL だけ意味のある値にする。
   function archiveFile(name: string): ManifestFile {
     return {
       os: process.platform === 'win32' ? 'windows' : process.platform,
@@ -527,6 +557,7 @@ describe('native version-store integration', () => {
 
     it('handles pre-release versions in cleanup ordering', async () => {
       // semver: 0.3.0-beta < 0.3.0
+      // semver の順序では 0.3.0-beta は 0.3.0 より前（古い）になる。
       await createVersionFile('0.1.0');
       await createVersionFile('0.2.0');
       await createVersionFile('0.3.0-beta');

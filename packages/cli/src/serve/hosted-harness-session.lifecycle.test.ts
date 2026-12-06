@@ -51,9 +51,28 @@ import type {
 } from '@qwen-code/qwen-code-core/managed-runtime/managed-hook-protocol.js';
 import { HostedChildRunSession } from './hosted-child-run-session.js';
 
+// 【補足】このファイルの役割: hosted-harness セッション（hosted-harness-session.ts が登録する HTTP ルート群）の
+// 「ライフサイクル（lifecycle）」— セッションの close / delete / detach / load（引き継ぎ）/ インスタンスの drain —
+// を、supertest で本物の Express ルートを叩いて検証する統合寄りの単体テスト。
+// 主な検証観点:
+//   - POST /session/:id/lifecycle（close/delete）で SessionEnd / SessionDelete Hook がちょうど 1 回だけ実行され、
+//     再試行（claimGeneration を上げた再送）でも再実行されない（冪等性）
+//   - ライフサイクル権限（lifecycleAuthority: operationId + claimGeneration）による引き継ぎ（adoption）と、
+//     その最中・後に通常のプロンプト等を拒否する（409 hosted_lifecycle_operation_active）こと
+//   - ストアの認可失敗を 503（再試行可能）として返す分類
+//   - v2 プロトコル（effects → prepare_resources → settle_resources の 3 フェーズ）での Shell / MCP の資源解放順序
+//   - インスタンスの drain（QUIESCING → DRAINED）でターンやウェイク入力を壊さないこと
+// 共通フィクスチャ（app / hookApp / mcpApp / state など）は hosted-harness-session.test-helper.ts にある。
+// 外部ランタイムとの通信（HostedWorkspaceBroker）と LLM（state.model）はモック。
 describe('Hosted Harness no-tool session', () => {
+  // 【補足】各テストの前後で一時ディレクトリ・モックの初期化と後片付けを行う共通セットアップ。
   useHostedTextSession();
 
+  // 【補足】モデルのストリーミング応答の途中で、コーディネーターが driveRuntimeRecovery: true 付きの
+  // load（引き継ぎ要求）を 2 回送っても、実行中のターンを中断・再実行せず同じ clientId / イベント位置を
+  // 返し直す（re-answer）ことを確認する。モデル呼び出しが 1 回のままで、最終的に完全な応答が
+  // 1 つの終端イベントとして記録されることも検証する。
+  // modelHeld / firstChunk は Promise を手動で resolve して、非同期処理の進行タイミングを固定する常套手段。
   it('re-answers a drive takeover while the resident model turn is active', async () => {
     let releaseModel!: () => void;
     let markFirstChunk!: () => void;
@@ -132,6 +151,10 @@ describe('Hosted Harness no-tool session', () => {
     );
   });
 
+  // 【補足】close なら SessionEnd、delete なら SessionEnd → SessionDelete の Hook が 1 回だけ実行され、
+  // claimGeneration を 2 にした再送でも同じ応答を返して Hook を再実行しないことを確認する。
+  // ライフサイクル処理中は prompt / cancel を 409 で拒否し、ワークスペースの release は detach まで
+  // 行わない（Hook が使った実行環境をコーディネーターが detach するまで保持する）。
   it.each(['close', 'delete'] as const)(
     'settles %s lifecycle Hooks once and retains the attachment until detach',
     async (kind) => {
@@ -184,6 +207,11 @@ describe('Hosted Harness no-tool session', () => {
     },
   );
 
+  // 【補足】コーディネーター側が Hook 効果の回復を（このハーネスへの lifecycle 要求なしに）済ませ、
+  // ストアがすでに DRAINING（通常の認可は 409）になっている状況。authority 付きの detach は
+  // ライフサイクル認可（authorizeLifecycle）経由で許可され、ジャーナルへの追記や Hook 実行を一切せずに
+  // セッションを切り離すこと、authority が無い・clientId が違う detach は 404 になることを確認する。
+  // releaseActivation を失敗させるモックは「ジャーナル追記が既にフェンスされている」状況の再現。
   it.each([true, false])(
     'authorizes detach after the coordinator recovers effects without a Harness lifecycle request (clientId=%s)',
     async (withClientId) => {
@@ -230,6 +258,10 @@ describe('Hosted Harness no-tool session', () => {
     },
   );
 
+  // 【補足】アイドル中のセッションに lifecycleAuthority 付きの load が来たとき、セッションを開き直さず
+  // （ストア記述子が増えない・トランスクリプト不変）既存のアタッチメント（同じ clientId）を引き継ぐことを確認する。
+  // 引き継ぎ後は、正しい clientId でも prompt / cancel は 409、clientId 無し・不一致は 404。
+  // 同じ lifecycle 要求を 2 回送っても Hook は 1 回だけ実行される。
   it.each(['close', 'delete'] as const)(
     'adopts the original idle attachment for %s without reopening or replaying Hooks',
     async (kind) => {
@@ -303,6 +335,10 @@ describe('Hosted Harness no-tool session', () => {
     },
   );
 
+  // 【補足】次の 2 テストは「一度も開始されなかった子ラン（child run）」の調停処理
+  // （reconcileNeverStartedChildRuns、hosted-never-started-reconcile.ts）が、新規セッションを開く際に
+  // 1 回呼ばれること、そしてその完了までセッション作成の応答が返らないことを確認する。
+  // 調停前に応答してしまうと、取り残された子ランと新しい操作が競合し得るため。
   it('runs the never-started reconcile for a fresh Session open', async () => {
     neverStartedReconcile.fn.mockClear();
     await hookApp();
@@ -341,6 +377,9 @@ describe('Hosted Harness no-tool session', () => {
     expect(opened).toBe(true);
   });
 
+  // 【補足】引き継ぎ（adoption）の load で、ストアの接続情報（テナント・ワークスペース・書き込みトークン・
+  // URL・writerId）のどれか 1 つでも元のセッションと違えば 409 で拒否し、ストアへの書き込み確認や
+  // 権限設定に一切進まないことを確認する。別テナントのセッションを乗っ取られないためのセキュリティ上の検証。
   it.each([
     { tenantId: 'foreign' },
     { workspaceId: 'foreign' },
@@ -368,6 +407,12 @@ describe('Hosted Harness no-tool session', () => {
     },
   );
 
+  // 【補足】手順:
+  //   1. ストアが引き継ぎを拒否（assertWritable が失敗）→ 503 を返し、権限を元（undefined）に戻す
+  //   2. 'current' の引き継ぎを assertWritable で保留させている間に、別の 'competing' 引き継ぎは 409
+  //   3. 'current' 成立後は、別 operationId の引き継ぎも、authority 無しの load も 409
+  //   4. 新規作成（POST /session）に lifecycleAuthority を付けるのは不正なので 400
+  // 並行する引き継ぎ要求が互いの権限を上書きしないことを確認している。
   it('restores original authority after refused adoption and guards concurrent claims', async () => {
     const { server, authorize, definition, requests } = await hookApp();
     const load = (operationId: string) =>
@@ -409,6 +454,10 @@ describe('Hosted Harness no-tool session', () => {
       .expect(204);
   });
 
+  // 【補足】通常操作（prompt / title 変更 / Hook 操作）のストア認可（authorizeOrdinary）を保留させている
+  // 間にライフサイクル引き継ぎが成立した場合、認可が後から通っても、その通常操作は 409
+  // hosted_lifecycle_operation_active で拒否され、Hook 実行・モデル呼び出し・ジャーナル追記が
+  // 一切起きないことを確認する（認可前チェック＝preflight と実行の間の競合状態（race condition）対策）。
   it.each(['prompt', 'title', 'hooks/operations'])(
     'refuses a late ordinary %s preflight after lifecycle adoption',
     async (route) => {
@@ -465,6 +514,9 @@ describe('Hosted Harness no-tool session', () => {
     },
   );
 
+  // 【補足】authority 付き detach のライフサイクル認可が失敗（古い claim）したら 503 を返し、
+  // 権限を元に戻してアタッチメントを保持すること。その後、ストアが DRAINING なので authority 無しの
+  // 通常 detach は 409、正しい claim の detach は 204 で成功することを確認する。
   it.each([true, false])(
     'retains the attachment and restores authority when a recovered detach claim is rejected (clientId=%s)',
     async (withClientId) => {
@@ -497,6 +549,8 @@ describe('Hosted Harness no-tool session', () => {
     },
   );
 
+  // 【補足】claimGeneration: 0 のような不正な authority は 400 で弾き、ライフサイクル認可や権限設定に
+  // 進まない（＝不正値でストアのフェンスを迂回させない）ことを確認する。
   it.each([true, false])(
     'rejects malformed detach authority without bypassing a persistent fence (clientId=%s)',
     async (withClientId) => {
@@ -524,6 +578,9 @@ describe('Hosted Harness no-tool session', () => {
     },
   );
 
+  // 【補足】clientId が無い・違うリクエストは、ストアへの認可問い合わせ（外部 I/O）より先に
+  // 404 hosted_session_not_found で弾くことを確認する。順序が逆だと、無関係なクライアントが
+  // ストアへの負荷をかけたり、セッションの存在有無を推測したりできてしまう。
   it.each(['title', 'prompt'] as const)(
     'checks attachment identity before ordinary Store authorization for %s',
     async (route) => {
@@ -549,6 +606,9 @@ describe('Hosted Harness no-tool session', () => {
     },
   );
 
+  // 【補足】ライフサイクルプロトコル未対応（protocol 0）の旧来クライアント向け互換性テスト。
+  // 通常の操作は拒否される状態でも、DELETE /session/:id は 'legacy-close' 種別の認可で受け付けられ、
+  // SessionEnd → SessionDelete の Hook が実行されることを確認する。
   it('uses the legacy close admission for an attached protocol zero Session with Hooks', async () => {
     const { server, authorize, requests } = await hookApp();
     state.authorizeOrdinary.mockImplementation(async (kind) => {
@@ -573,6 +633,10 @@ describe('Hosted Harness no-tool session', () => {
     ).toEqual(['SessionEnd', 'SessionDelete']);
   });
 
+  // 【補足】ストアの通常認可がネットワークエラー・503・書き込み者競合（writer_conflict）で失敗したとき、
+  // prompt / detach はどれも 503 hosted_execution_authorization_unavailable（一時的に利用不可＝再試行可）
+  // として返すことを確認する。原因ごとに別コードを返すとクライアントの再試行判断が複雑になるため、
+  // 「権限が無い」と誤解させない一律の分類にしている【推測】。
   it.each([
     ['prompt', new TypeError('network timeout')],
     ['detach', new TypeError('network timeout')],
@@ -628,6 +692,8 @@ describe('Hosted Harness no-tool session', () => {
     },
   );
 
+  // 【補足】ストアが v2 の workspace_lifecycle_claim_fenced（close が進行中）を返した場合は、
+  // 一時障害（503）ではなく 409 hosted_lifecycle_operation_active（ライフサイクル操作中）に対応付けることを確認する。
   it.each(['prompt', 'detach'])(
     'maps a fenced v2 claim to the lifecycle conflict for ordinary %s',
     async (route) => {
@@ -652,6 +718,10 @@ describe('Hosted Harness no-tool session', () => {
     },
   );
 
+  // 【補足】キャンセル要求（requestCancel）のジャーナル追記が失敗しても、実行中ターンの AbortSignal は
+  // 中断（aborted）させたうえで 503 hosted_cancel_commit_failed を返すことを確認する。
+  // 永続化に失敗したからといって中断まで諦めると、ユーザーが止めたいターンが走り続けてしまうため。
+  // appendExecutionEvent を prototype ごと spy し、requestCancel のときだけ失敗させ他は本物を呼ぶ。
   it('aborts an active Turn and returns 503 when durable cancellation fails', async () => {
     const { server, authorize } = await hookApp();
     let signal!: AbortSignal;
@@ -675,6 +745,8 @@ describe('Hosted Harness no-tool session', () => {
       // #14101: the admission crosses fsync-backed journal commits before
       // the model call; the default 1s waitFor window flaked on a loaded
       // CI runner (#13219).
+      // （#14101: 受理処理はモデル呼び出しの前に fsync 付きのジャーナルコミットを経る。既定の 1 秒の
+      //   waitFor では、負荷の高い CI ランナーで不安定だった（#13219）。）
       { timeout: settleTimeoutMs() },
     );
     const original =
@@ -710,6 +782,8 @@ describe('Hosted Harness no-tool session', () => {
       // #14101: the cancelled turn's settle crosses fsync-backed journal
       // commits before the active flag clears; the default 1s waitFor
       // window flaked on a loaded CI runner (#13219).
+      // （#14101: キャンセルされたターンの決着処理は、実行中フラグが下りる前に fsync 付きの
+      //   ジャーナルコミットを経る。既定の 1 秒の waitFor では負荷の高い CI ランナーで不安定だった（#13219）。）
       { timeout: settleTimeoutMs() },
     );
     await authorize(
@@ -730,6 +804,9 @@ describe('Hosted Harness no-tool session', () => {
       'Writer fenced',
     ),
   ])(
+    // 【補足】ストアの通常認可が失敗する状況でも、正しい clientId の cancel は認可を問い合わせずに
+    // 204 で受け付けてターンを中断することを確認する（キャンセルは安全側の操作なので、ストア障害で
+    // 止められないようにする）。clientId 無しの cancel は 404 で、ターンは中断されない。
     'cancels an active Turn despite ordinary authorization failure: %s',
     async (cause) => {
       const { server, authorize } = await hookApp();
@@ -753,6 +830,8 @@ describe('Hosted Harness no-tool session', () => {
         // #14101: the admission crosses fsync-backed journal commits before
         // the model call; the default 1s waitFor window flaked on a loaded
         // CI runner (#13219).
+        // （#14101: 受理処理はモデル呼び出しの前に fsync 付きジャーナルコミットを経るため、
+        //   既定の 1 秒では負荷の高い CI ランナーで不安定だった（#13219）。）
         { timeout: settleTimeoutMs() },
       );
       state.authorizeOrdinary.mockClear();
@@ -780,6 +859,8 @@ describe('Hosted Harness no-tool session', () => {
         // #14101: the cancelled turn's settle crosses fsync-backed journal
         // commits before the active flag clears; the default 1s waitFor
         // window flaked on a loaded CI runner (#13219).
+        // （#14101: キャンセルされたターンの決着は、実行中フラグが下りる前に fsync 付き
+        //   ジャーナルコミットを経るため、既定の 1 秒では不安定だった（#13219）。）
         { timeout: settleTimeoutMs() },
       );
       state.authorizeOrdinary.mockResolvedValue(undefined);
@@ -789,6 +870,13 @@ describe('Hosted Harness no-tool session', () => {
     },
   );
 
+  // 【補足】v2 ライフサイクルプロトコルは 3 フェーズ:
+  //   1. effects … SessionEnd / SessionDelete などの Hook（副作用）を実行
+  //   2. prepare_resources … 資源解放の準備
+  //   3. settle_resources … ワークスペース等の資源を実際に解放
+  // Shell プロファイルのセッションで、effects を 2 回（claimGeneration 1, 2）送っても Hook は 1 回だけで、
+  // release は effects の時点では呼ばれず、資源フェーズで drain: true 付きでちょうど 1 回呼ばれることを確認する。
+  // 事前の Notification Hook は、Hook セッションが既に使われている状態を作るためのもの。
   it.each(['close', 'delete'] as const)(
     'v2 Shell %s settles Hooks once before resource phases',
     async (kind) => {
@@ -863,6 +951,9 @@ describe('Hosted Harness no-tool session', () => {
     },
   );
 
+  // 【補足】prepare_resources でストアが返した特定の拒否コードを、汎用コードに書き換えず
+  // そのまま（503 + 同じ code）コーディネーターへ伝えることを確認する。コーディネーターは
+  // このコードを見て次の対処（再試行・身元確認など）を決めるため。
   it.each([
     'workspace_lifecycle_claim_fenced',
     'workspace_close_identity_unverified',
@@ -893,6 +984,10 @@ describe('Hosted Harness no-tool session', () => {
     ).expect(204);
   });
 
+  // 【補足】effects 完了後に一度 detach したセッションを、別のプロセスが「コールドロード」（メモリ上に
+  // 無い状態から load）して資源フェーズだけを続行するケース。後片付けのためのロードなので、
+  // SessionStart Hook の実行、ワークスペースの warm（事前起動）、モデル呼び出しといった新しい実行を
+  // 一切始めないことを確認する。
   it('cold-loads a v2 Shell cleanup claim without SessionStart or new execution', async () => {
     const { server, authorize, definition, requests } = await hookApp(
       'hosted-workspace-shell/1',
@@ -951,6 +1046,11 @@ describe('Hosted Harness no-tool session', () => {
       .expect(204);
   });
 
+  // 【補足】MCP（Model Context Protocol）サーバー付きセッションの v2 close。effects フェーズでは
+  // MCP の解放（mcp-release）を行わず、settle_resources で 1 回だけ解放すること、MCP セッション自身の
+  // Broker（所有者）が release されること、mcp_configuration ドメインの全レコードが released になることを確認する。
+  // さらに応答が失われた想定で settle_resources を再送しても、二重解放や再 acquire が起きないこと（冪等性）も見る。
+  // closeResources の spy は、呼び出し時の this（mock.contexts）から HostedMcpSession の実体を得るために使う。
   it('v2 MCP effects retain the owner until resources settle', async () => {
     const closeResources = vi.spyOn(
       HostedMcpSession.prototype,
@@ -987,6 +1087,10 @@ describe('Hosted Harness no-tool session', () => {
     // The terminal release happens in settle_resources, the last phase; a
     // reload of a closing Session carries a lifecycle authority, which sets
     // mcpClosing, so no acquire follows it.
+    //
+    // 日本語
+    // 最終的な解放は最後のフェーズである settle_resources で行われる。close 中のセッションを再ロードすると
+    // ライフサイクル権限を伴うので mcpClosing が立ち、その後に acquire が続くことはない。
     vi.spyOn(HostedWorkspaceBroker.prototype, 'mountClaim').mockReturnValue(
       'v2-close-claim',
     );
@@ -1005,6 +1109,10 @@ describe('Hosted Harness no-tool session', () => {
     ).toHaveLength(1);
     // The MCP session's own owner is the one released, and every row it
     // configured ends released, as the release fault gates require.
+    // （解放されるのは MCP セッション自身の所有者であり、それが構成したすべての行は、解放の故障ゲートが
+    //   要求するとおり released で終わる。）
+    // 【補足】Reflect.get で private フィールド session を読むのは、テストから内部状態を観察するため
+    // （TypeScript の private はコンパイル時だけの制約）。
     const mcp = closeResources.mock.contexts[0] as HostedMcpSession;
     expect(
       vi.mocked(HostedWorkspaceBroker.prototype.release).mock.contexts,
@@ -1020,6 +1128,8 @@ describe('Hosted Harness no-tool session', () => {
     expect(releaseStates()).toEqual(releaseStates().map(() => 'released'));
     // A retried settle_resources, as after a lost answer, finds every row
     // released: it dispatches no second release and acquires nothing.
+    // （応答が失われた後のように settle_resources が再試行されても、すべての行が released 済みなので、
+    //   2 回目の解放は送られず、何も acquire されない。）
     const acquire = vi.mocked(HostedWorkspaceBroker.prototype.acquire);
     acquire.mockClear();
     await authorize(supertest(server).post(`/session/${SESSION_ID}/lifecycle`))
@@ -1040,6 +1150,11 @@ describe('Hosted Harness no-tool session', () => {
     // With both an MCP server and a Hook catalog the Hook session borrows the
     // MCP broker, so the MCP release on a close releases the owner the
     // SessionEnd Hook ran on as well.
+    //
+    // 日本語
+    // MCP サーバーと Hook カタログの両方があると、Hook セッションは MCP の Broker を借りて使う。そのため
+    // close 時の MCP 解放は、SessionEnd Hook が実行された所有者も同時に解放することになる。
+    // 【補足】hooks.broker と mcp.broker が同一オブジェクトであること、release が 1 回で済むことを確認する。
     const catalog: ManagedHookCatalog = {
       ...hookPin,
       hooks: [HookEventName.SessionEnd, HookEventName.SessionDelete].map(
@@ -1145,6 +1260,10 @@ describe('Hosted Harness no-tool session', () => {
       .expect(204);
   });
 
+  // 【補足】delete の途中で権限（ACL）が取り消されるケース。SessionEnd の実行直後から
+  // authorizeLifecycle が失敗するようにして 1 回目は 503 で止め、権限回復後の再試行で
+  // まだ送っていない SessionDelete だけを実行し、SessionEnd を繰り返したりキャンセル（hook-cancel）したり
+  // しないことを確認する。Hook は外部に副作用を持ち得るので「実行済みを二度やらない」ことが重要。
   it('resumes the undispatched Delete Hook after revocation without cancelling or repeating End', async () => {
     const { server, authorize, requests } = await hookApp();
     let permitted = true;
@@ -1201,6 +1320,9 @@ describe('Hosted Harness no-tool session', () => {
       .expect(204);
   });
 
+  // 【補足】SessionEnd Hook が非同期（async）で、Broker が 'running'（実行中）を返し続ける間は
+  // SessionDelete を送らず 503 を返すことを確認する。End が終わった後の再試行で Delete が実行され、
+  // End のキャンセルも発生しない。End と Delete の順序保証の検証。
   it('waits for an async End child to settle before dispatching Delete', async () => {
     const { server, authorize, requests } = await hookApp(
       'hosted-workspace-files/1',
@@ -1263,6 +1385,8 @@ describe('Hosted Harness no-tool session', () => {
       .expect(204);
   });
 
+  // 【補足】無効な claim の lifecycle 要求が 503 で拒否されても、セッションに「操作中」の状態が
+  // 残らず、その後の正しい claim（別 operationId・別 kind）の操作が通常どおり実行できることを確認する。
   it('allows the valid operation after an invalid lifecycle claim is rejected', async () => {
     const { server, authorize, requests } = await hookApp();
     state.authorizeLifecycle.mockRejectedValueOnce(new Error('stale claim'));
@@ -1296,6 +1420,10 @@ describe('Hosted Harness no-tool session', () => {
       .expect(204);
   });
 
+  // 【補足】Broker が Hook の結果を 'outcome_unknown'（実行されたか不明）と返した場合、
+  // 引き継ぎ（claimGeneration 2）後も 503 のまま止めておき、SessionEnd を再送もキャンセルもしないことを
+  // 確認する。実行されたかもしれない Hook を勝手に再実行・取り消しすると副作用が二重・不整合になるため、
+  // 分からないものは「分からない」として保留する（fail-closed）設計。
   it('keeps an unknown End blocked without cancelling or redispatching it on takeover', async () => {
     const { server, authorize, requests } = await hookApp();
     const control = vi.mocked(HostedWorkspaceBroker.prototype.hookControl);
@@ -1340,6 +1468,9 @@ describe('Hosted Harness no-tool session', () => {
       .expect(204);
   });
 
+  // 【補足】DELETE でジャーナルを封印（seal: 以後の追記を禁止する確定処理）している最中に届いた
+  // 新しいプロンプトは、409 hosted_session_closing で拒否されモデルも呼ばれないことを確認する。
+  // seal を spy して entered() で開始を通知し、gate で完了を止めることで「封印中」の瞬間を作り出している。
   it('refuses a new prompt while the journal close is still sealing', async () => {
     const server = await app();
     const created = await headers(supertest(server).post('/session')).send({
@@ -1392,6 +1523,13 @@ describe('Hosted Harness no-tool session', () => {
     expect((await closing).status).toBe(204);
   });
 
+  // 【補足】自動化（automation）スケジュールの「ゲート」（発火前に Shell で実行する判定コマンド）が完了した後、
+  // ワークスペースの release が 503 で失敗した場合の drain 挙動を確認する。
+  //   - retry=false: release 失敗で資源が保持されたままなので、drain しても DRAINED にならず QUIESCING に留まり、
+  //     所有権の解放（ownershipReleases）も行わない（解放できていない資源を「空」と偽らない）
+  //   - retry=true: release を成功に戻して fire を再送すると 202 になり、drain は DRAINED まで進み
+  //     placementEpoch 1 の所有権が解放される
+  // /internal/hosted-harness/v1/instance は、このハーネスインスタンス全体の状態とカウンタを返す内部ルート。
   it.each([false, true])(
     'retains a completed gate release failure while the pool drains (retry: %s)',
     async (retry) => {
@@ -1508,6 +1646,10 @@ describe('Hosted Harness no-tool session', () => {
     },
   );
 
+  // 【補足】セッションを開いている途中（定義リソースの read を gate で止めている）に drain が来たケース。
+  // 開きかけのセッションは hosted_harness_quiescing で失敗するが、初期化が中断されたまま
+  // 結末が確定していないので、インスタンスは DRAINED を名乗らず QUIESCING（openingSessions=1）に留まり、
+  // 所有権も解放しないことを確認する。未確定の状態を「完了」と主張しない安全側の設計。
   it('keeps interrupted initialization unresolved after quiesce instead of claiming DRAINED', async () => {
     const server = await app(false, 'pod-a');
     let entered!: () => void;
@@ -1568,6 +1710,13 @@ describe('Hosted Harness no-tool session', () => {
     }
   });
 
+  // 【補足】実行中のフォアグラウンドターンがある状態で自動化を fire（ウェイク入力がキューに入る）し、drain する。
+  // 確認すること:
+  //   1. drain 直後は QUIESCING。同じ promptId の再送は冪等に 202、新しい promptId は hosted_harness_quiescing で拒否
+  //   2. 実行中ターンが終わると DRAINED になり、所有権が 1 回解放される（モデル呼び出しは 1 回のまま）
+  //   3. キューのウェイク入力はジャーナル上「受理済み（input.accepted）だが未決着（turn.settled 無し）」のまま残る
+  //      ＝開始もキャンセルもされず、次の配置先（別インスタンス）で実行できる
+  //   4. lifecycle.changed イベントは書かれない（drain はセッションのライフサイクル変更ではない）
   it('quiesces after the running Turn and releases without starting or cancelling queued wake input', async () => {
     const server = await app(false, 'pod-a');
     const created = await headers(supertest(server).post('/session')).send({

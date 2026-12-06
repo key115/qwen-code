@@ -25,13 +25,26 @@ import {
   truncateToWidth,
 } from './textUtils.js';
 
+// 【補足】このファイルの役割: ./textUtils.ts のテキスト処理ユーティリティ群のテスト。
+// - sliceTextByVisualHeight: 折り返しを考慮した「見た目の行数」で長いテキストを切り詰める（ツール出力表示など）。
+// - escapeAnsiCtrlCodes / sanitize*: ツール確認ダイアログやファイル名に混入した ANSI エスケープや制御文字を
+//   無害な可視表現に置き換える。悪意あるコマンドやファイル名が端末表示を偽装する攻撃（端末インジェクション）対策。
+// - sanitizeSensitiveText: API キーやパスワードを ***REDACTED*** に置き換える（ログ・テレメトリ向け）。
+// - truncateToWidth / clipToWidth: 表示幅（全角=2 セル）で文字列を切り詰める。
+// - getCachedStringWidth / toCodePoints: 幅計算・コードポイント分割のキャッシュ。上限付きでメモリ肥大を防ぐ。
+
 describe('textUtils', () => {
+  // 【補足】引数は (text, maxHeight, width, options)。options.overflowDirection が 'top' なら
+  // 上側を隠して末尾を残し（ストリーミング出力の最新部分を見せる用途）、'bottom' なら先頭を残す。
+  // 戻り値の hiddenLinesCount は隠した「見た目の行数」で、UI の「... N 行省略」表示に使われる。
   describe('sliceTextByVisualHeight', () => {
     it('returns the original text when maxHeight is undefined', () => {
       const sliced = sliceTextByVisualHeight('a\nb\nc', undefined, 10);
       expect(sliced).toEqual({ text: 'a\nb\nc', hiddenLinesCount: 0 });
     });
 
+    // 【補足】幅 4 で 16 文字は 4 行に折り返される。maxHeight=3 から reservedRows=1 を引いた 2 行だけ残し、
+    // 末尾の 'ijkl','mnop' を表示、上の 2 行を隠す。
     it('keeps the tail when overflowing from the top (default)', () => {
       const sliced = sliceTextByVisualHeight('abcdefghijklmnop', 3, 4, {
         minHeight: 2,
@@ -56,6 +69,7 @@ describe('textUtils', () => {
       });
     });
 
+    // 【補足】論理行数は 3 でも、幅 4 では 'bbbbbbbb' が 2 行に折り返る（ソフトラップ）ので見た目は 4 行になり、切り詰めが発生する。
     it('counts soft wraps in narrow widths as visual rows', () => {
       const sliced = sliceTextByVisualHeight('aaaa\nbbbbbbbb\ncc', 3, 4, {
         overflowDirection: 'bottom',
@@ -69,6 +83,9 @@ describe('textUtils', () => {
       // With reservedRows=1 and maxHeight=3 the visible content budget is 2.
       // A 3-line input must therefore truncate to 2 rows (not return
       // unchanged just because it fits inside the unreserved 3-row budget).
+      // reservedRows=1・maxHeight=3 なら、内容に使える行数は 2。
+      // したがって 3 行の入力は 2 行に切り詰められなければならない
+      // （予約分を引く前の 3 行枠に収まるからといって、そのまま返してはいけない）。
       const sliced = sliceTextByVisualHeight('a\nb\nc', 3, 80, {
         reservedRows: 1,
         overflowDirection: 'bottom',
@@ -78,6 +95,9 @@ describe('textUtils', () => {
     });
   });
 
+  // 【補足】escapeAnsiCtrlCodes は文字列だけでなくオブジェクト（ツール確認詳細など）を再帰的に走査し、
+  // 文字列中の ESC（\u001b）を可視の '\\u001b' に置き換える。ユーザーに承認を求めるコマンドが
+  // 色付けやカーソル移動で偽装され、実際と違う内容を承認してしまう事故を防ぐ。
   describe('escapeAnsiCtrlCodes', () => {
     describe('escapeAnsiCtrlCodes string case study', () => {
       it('should replace ANSI escape codes with a visible representation', () => {
@@ -99,6 +119,7 @@ describe('textUtils', () => {
         expect(escapeAnsiCtrlCodes('')).toBe('');
       });
 
+      // 【補足】画像データ（base64 等のバイナリ相当）は書き換えると壊れるので対象外にし、キャプション文字列だけ処理することを確認。
       it('preserves inline image data while sanitizing surrounding text', () => {
         const imageData = 'payload\u001bwith-control-code';
         const sanitized = escapeAnsiCtrlCodes({
@@ -110,6 +131,9 @@ describe('textUtils', () => {
         expect(sanitized.images[0].data).toBe(imageData);
       });
 
+      // 【補足】ツール実行前の確認ダイアログ詳細（exec/edit/mcp/info の各型）の全文字列フィールドが処理されることを確認。
+      // ToolCallConfirmationDetails は type で判別するユニオン型（discriminated union）なので、
+      // `if (sanitized.type === 'exec')` で型を絞り込んでから型固有のフィールドを検証している。
       describe('toolConfirmationDetails case study', () => {
         it('should sanitize command and rootCommand for exec type', () => {
           const details: ToolCallConfirmationDetails = {
@@ -201,6 +225,7 @@ describe('textUtils', () => {
         });
       });
 
+      // 【補足】変更不要なら同じ参照（toBe）を返す＝不要なコピーを作らない。React の再描画抑制にも効く。
       it('should not change the object if no sanitization is needed', () => {
         const details: ToolCallConfirmationDetails = {
           type: 'info',
@@ -214,6 +239,7 @@ describe('textUtils', () => {
         expect(sanitized).toBe(details);
       });
 
+      // 【補足】入れ子のオブジェクト・配列も再帰的に処理し、数値・null・関数はそのまま残すことを確認。
       it('should handle nested objects and arrays', () => {
         const details = {
           a: '\u001b[31mred\u001b[0m',
@@ -245,6 +271,7 @@ describe('textUtils', () => {
     });
   });
 
+  // 【補足】ファイル名表示用のサニタイズ。改行などの制御文字も \\n や \\uXXXX の可視表記にし、1 行に収める。
   describe('sanitizeFilenameForDisplay', () => {
     it('passes clean filenames through unchanged', () => {
       expect(sanitizeFilenameForDisplay('src/foo.ts')).toBe('src/foo.ts');
@@ -258,6 +285,8 @@ describe('textUtils', () => {
     it('escapes C0 control bytes that bypass escapeAnsiCtrlCodes', () => {
       // Bare \n / \r / NUL / BEL / BS slip past the ANSI regex but would
       // still inject layout breaks or terminal effects in `<Text>`.
+      // 単独の \n / \r / NUL / BEL / BS は ANSI 用の正規表現をすり抜けるが、
+      // Ink の `<Text>` 内ではレイアウト崩れや端末の副作用（ベル音など）を引き起こしてしまう。
       expect(sanitizeFilenameForDisplay('a\nb')).toBe('a\\nb');
       expect(sanitizeFilenameForDisplay('a\rb')).toBe('a\\rb');
       expect(sanitizeFilenameForDisplay('a\tb')).toBe('a\\tb');
@@ -277,6 +306,8 @@ describe('textUtils', () => {
       // RLO/LRE (U+202A–202E) and LRI/PDI (U+2066–2069) can visually reorder
       // a filename to spoof its extension (e.g. "report‮fdp.exe" reads as
       // "reportexe.pdf").
+      // RLO/LRE（U+202A–202E）や LRI/PDI（U+2066–2069）は、ファイル名の表示順を入れ替えて
+      // 拡張子を偽装できる（例: "report‮fdp.exe" が "reportexe.pdf" と読める）。
       expect(sanitizeFilenameForDisplay('a\u202eb')).toBe('a\\u202eb');
       expect(sanitizeFilenameForDisplay('a\u202ab')).toBe('a\\u202ab');
       expect(sanitizeFilenameForDisplay('a\u2066b')).toBe('a\\u2066b');
@@ -287,6 +318,8 @@ describe('textUtils', () => {
       // SGR color/reset and cursor movement should not survive to the
       // terminal — `escapeAnsiCtrlCodes` neutralizes the ESC byte, then
       // the control-char pass cleans up any leftover bare C0/C1 bytes.
+      // SGR（色・リセット）やカーソル移動を端末まで到達させてはならない。
+      // `escapeAnsiCtrlCodes` が ESC バイトを無害化し、続く制御文字の処理で残った C0/C1 バイトを掃除する。
       const ansi = '\x1b[31mred\x1b[0m';
       const out = sanitizeFilenameForDisplay(ansi);
       expect(out.includes('\x1b')).toBe(false);
@@ -297,6 +330,7 @@ describe('textUtils', () => {
       const crafted = `evil\x1b[2K\npath\x00.txt`;
       const out = sanitizeFilenameForDisplay(crafted);
       // No raw C0 / DEL bytes remain in the output.
+      // 出力に生の C0 / DEL バイトが 1 つも残っていないこと。
       for (let i = 0; i < out.length; i++) {
         const code = out.charCodeAt(i);
         expect(code < 0x20 || code === 0x7f).toBe(false);
@@ -307,6 +341,7 @@ describe('textUtils', () => {
     });
   });
 
+  // 【補足】複数行版。改行 \n とタブ \t は行構造を保つため残し、それ以外の制御文字（\r, BEL, C1 など）だけエスケープする。
   describe('sanitizeMultilineForDisplay', () => {
     it('preserves line structure while escaping other control bytes', () => {
       expect(sanitizeMultilineForDisplay('line one\n\tline two')).toBe(
@@ -324,6 +359,9 @@ describe('textUtils', () => {
     });
   });
 
+  // 【補足】秘密情報のマスク。OpenAI 形式キー（sk-...）、api_key=、Bearer トークン、password=、AWS キーを
+  // ***REDACTED*** に置換し、第 2 引数の最大長を超えたら末尾 '...' 込みでその長さに切り詰める。
+  // マスクより先に切り詰めると秘密が部分的に残り得るため、両方の組み合わせも確認している。
   describe('sanitizeSensitiveText', () => {
     it('should return text unchanged if no sensitive patterns', () => {
       const text = 'Hello, this is a normal prompt';
@@ -391,6 +429,7 @@ describe('textUtils', () => {
     });
   });
 
+  // 【補足】表示幅（セル数）で切り詰め、はみ出す場合は末尾に省略記号 '…'（1 セル）を付ける。
   describe('truncateToWidth', () => {
     it('returns the full text when it fits the budget', () => {
       expect(truncateToWidth('Color', 12)).toBe('Color');
@@ -411,10 +450,12 @@ describe('textUtils', () => {
 
     it('bounds CJK text by display width, not character count', () => {
       // 5 CJK characters (10 cells) plus the ellipsis fit an 11-cell budget.
+      // CJK 5 文字（10 セル）＋省略記号で 11 セルの枠に収まる。
       expect(truncateToWidth('目标配置参数设置', 11)).toBe('目标配置参…');
     });
   });
 
+  // 【補足】truncateToWidth と違い省略記号を付けず、単純に表示幅で切り取る。
   describe('clipToWidth', () => {
     it('returns the full text when it fits the budget', () => {
       expect(clipToWidth('Color', 12)).toBe('Color');
@@ -433,15 +474,19 @@ describe('textUtils', () => {
     it('bounds CJK text by display width, not character count', () => {
       expect(clipToWidth('目标配置参数设置', 10)).toBe('目标配置参');
       // A double-width cell that would straddle the budget is dropped whole.
+      // 枠の境界をまたぐ全角文字（2 セル）は半分だけ残さず丸ごと落とす。
       expect(clipToWidth('目标配置参数设置', 9)).toBe('目标配置');
       expect(clipToWidth('ab目', 3)).toBe('ab');
     });
   });
 
+  // 【補足】1 物理行として端末に描く文字列の無害化。改行類は空白に、bidi 制御文字と ANSI・制御文字は削除する。
   describe('sanitizeTerminalLine', () => {
     it('flattens the TAB/CR/LF the input buffer keeps into single spaces', () => {
       // A surviving newline paints a second physical row the caller's width
       // budget never charged.
+      // 改行が残ると 2 行目の物理行が描かれてしまい、呼び出し側が計算した幅の予算に含まれない。
+      // （例: '> /evil fake row' のような偽の入力行を表示できてしまう。）
       expect(sanitizeTerminalLine(' first\n> /evil fake row')).toBe(
         ' first > /evil fake row',
       );
@@ -458,6 +503,10 @@ describe('textUtils', () => {
     });
   });
 
+  // 【補足】幅計算などのキャッシュ（Map）が無制限に育ってメモリリークしないことの検証。
+  // ASCII だけの入力は高速経路でキャッシュしない、エントリ数は TEXT_CACHE_MAX_ENTRIES(500) で頭打ち、
+  // 追い出された後も同じ結果を再計算できる、長さ 1000 を超える文字列は幅キャッシュに入れない、を確認する。
+  // __getTextUtilsCacheSizes はテスト専用に公開された内部状態の取得関数。
   describe('text cache bounds', () => {
     it('does not grow the caches for ASCII fast-path input', () => {
       const before = __getTextUtilsCacheSizes();
@@ -480,6 +529,7 @@ describe('textUtils', () => {
       const fresh = 'fresh-é-probe';
       expect(toCodePoints(fresh)).toEqual(Array.from(fresh));
       // An evicted key must recompute to the same result.
+      // キャッシュから追い出されたキーも、再計算して同じ結果にならなければならない。
       expect(toCodePoints(probe(0))).toEqual(Array.from(probe(0)));
     });
 

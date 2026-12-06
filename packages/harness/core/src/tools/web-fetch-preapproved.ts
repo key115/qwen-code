@@ -65,7 +65,7 @@ export function createPreapprovedHostChecker(
 // 公式ドキュメントサイトが中心。ReadonlySet 型にして外部から変更できないようにしている。
 const PREAPPROVED_HOSTS: ReadonlySet<string> = new Set([
   // Qwen ecosystem
-  // Qwen 関連
+  // Qwen 関連のサイト
   'qwenlm.github.io',
   'qwen.readthedocs.io',
   'github.com/QwenLM',

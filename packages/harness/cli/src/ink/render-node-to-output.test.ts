@@ -15,6 +15,10 @@ import {
   buildCharToSegmentMap,
 } from './render-node-to-output.js';
 
+// 【補足】このファイルの役割: render-node-to-output.ts の applyStylesToWrappedText() のテスト。
+// この関数は、折り返し済みのプレーンテキスト（wrapped）に、折り返し前の区間（StyledSegment: 文字列＋色＋リンク）ごとの
+// スタイルとハイパーリンク（OSC 8）を、文字位置の対応をたどって付け直す。折り返しで空白が消える／残ると
+// 文字位置がずれるため、どちらの場合でもスタイルとリンク範囲が正しい文字に付くことを検証する。
 const SESSION_URL =
   'https://example.com/agents/session/qs_01kz87vg4wzd4878em4hhzm3x3';
 
@@ -33,12 +37,15 @@ const segments: StyledSegment[] = [
   },
 ];
 
+// 【補足】全区間を連結した折り返し前の文字列と、色指定（SGR、ESC[...m）を取り除くヘルパー。
 const plainText = segments.map((segment) => segment.text).join('');
 
 function stripSgr(value: string): string {
   return value.replace(/\u001B\[[0-9;]*m/g, '');
 }
 
+// 【補足】折り返し済み文字列にスタイルを付け直し、行ごとに分割して返すテスト用ラッパー。
+// buildCharToSegmentMap() は「元の文字列の各文字がどの区間に属するか」の対応表を作る。
 function styleWrapped(
   wrapped: string,
   styledSegments: StyledSegment[] = segments,
@@ -63,6 +70,7 @@ function hyperlinkText(styledLine: string): string | undefined {
 }
 
 describe('applyStylesToWrappedText', () => {
+  // 【補足】折り返し位置の空白が 1 行目の末尾に残る場合でも、2 行目の URL 全体がリンクになること。
   it('links the whole URL when the wrap keeps the break-point space', () => {
     const lines = styleWrapped(`    Scan the QR or visit: \n${SESSION_URL}`);
 
@@ -82,6 +90,8 @@ describe('applyStylesToWrappedText', () => {
     expect(stripSgr(lines[1]!).startsWith('\u001B]8;;')).toBe(true);
   });
 
+  // 【補足】空白を保持して折り返した（空白 3 つが行末 2 つ＋次行先頭 1 つに分かれた）場合も、
+  // 文字が欠けたり区間の境界（赤 → 青）がずれたりしないこと。
   it('keeps segment boundaries when wrapping preserves whitespace', () => {
     const boundarySegments: StyledSegment[] = [
       { text: 'AAAA', styles: { color: '#ff0000' } },

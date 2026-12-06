@@ -32,6 +32,18 @@ import {
   setPkillSelfProtectionEnabled,
 } from './pkillSelfProtection.js';
 
+// 【補足】このファイルの役割: pkillSelfProtection.ts（pkill 自己保護ガード）のテスト。
+// AI が `pkill -f node` のようなコマンドを実行すると、Qwen Code の CLI プロセス自身まで
+// 殺してしまうおそれがある。ガードはシェル関数 `pkill() { ... }` を定義して本物の pkill を包み、
+//   1. 同じ引数（シグナル指定など pkill 専用の引数は除く）で pgrep を実行して対象 PID を事前確認（preview）
+//   2. 対象に CLI の PID（環境変数 ENV_PID で渡される）が含まれていれば拒否して終了コード 1
+//   3. 含まれなければ元の引数のまま本物の pkill を実行
+// という動きをする。確認自体が失敗した場合は通常どおり実行する（fail open = ベストエフォート）。
+// bashProvider.ts がユーザーコマンドの直前に `source <ガードファイル>` を挿入して使う。
+// テストでは偽の pgrep / pkill スクリプトを PATH 先頭に置き、受け取った引数をログファイルに記録させて、
+// 「pgrep に何が渡ったか」「pkill が実行されたか（ログがあるか）」を検証する。
+
+// 【補足】保護対象として扱う架空の CLI プロセス ID。偽の procfs（tempDir/4242/comm）も用意する。
 const PROTECTED_PID = 4242;
 const describePosix = process.platform === 'win32' ? describe.skip : describe;
 const itZsh = existsSync('/bin/zsh') ? it : it.skip;
@@ -42,6 +54,12 @@ describePosix('pkill self-protection', () => {
   let pgrepLog: string;
   let pkillLog: string;
 
+  // 【補足】テスト環境の準備:
+  //   - tempDir を偽の /proc（procRoot）として使い、tempDir/4242/comm に 'qwen' を書く
+  //     （ガードは保護対象 PID が procfs に見えるかを確認するため）
+  //   - 偽 pgrep: 受け取った引数を FAKE_PGREP_LOG に書き、FAKE_PGREP_OUTPUT を出力し、
+  //     FAKE_PGREP_STATUS の終了コードで終わる
+  //   - 偽 pkill: 受け取った引数を FAKE_PKILL_LOG に書くだけ（ログが無い = pkill は実行されなかった）
   beforeEach(async () => {
     setPkillSelfProtectionEnabled(false);
     tempDir = await mkdtemp(path.join(os.tmpdir(), 'pkill-protection-'));
@@ -85,6 +103,10 @@ describePosix('pkill self-protection', () => {
     await rm(tempDir, { recursive: true, force: true });
   });
 
+  // 【補足】ガードのスクリプト本体を組み立て、`[beforeProtection]\n<ガード>\n<command>` を
+  // 実シェルで同期実行するヘルパー。beforeProtection はガード読み込み前の汚染（IFS 変更や
+  // エイリアス定義など）を再現するために使う。TARGET='godot engine' は空白を含む引数が
+  // 正しく 1 つの引数として pgrep に渡るかを確かめるための値。
   function run(
     command: string,
     options: {
@@ -124,6 +146,8 @@ describePosix('pkill self-protection', () => {
     );
   }
 
+  // 【補足】ガードは既定で無効。エントリーポイント（CLI 本体など）が明示的に有効化（opt-in）し、
+  // かつ Linux の場合のみスクリプトが生成される（darwin では null）。
   it('is disabled unless the concrete entry point opts in on Linux', () => {
     expect(
       buildPkillSelfProtectionScript('/bin/bash', {
@@ -144,6 +168,7 @@ describePosix('pkill self-protection', () => {
     ).not.toBeNull();
   });
 
+  // 【補足】bash が無く /bin/sh にフォールバックした場合は、ガードが使う構文に対応していないため何も挿入しない。
   it('leaves unsupported /bin/sh fallback commands unchanged', async () => {
     expect(
       buildPkillSelfProtectionScript('/bin/sh', {
@@ -159,6 +184,7 @@ describePosix('pkill self-protection', () => {
     ).resolves.toBeNull();
   });
 
+  // 【補足】ガードスクリプトが肥大化しないよう行数の上下限を固定する回帰防止テスト。
   it('keeps the emitted runtime guard between 25 and 60 lines', () => {
     const script = buildPkillSelfProtectionScript('/bin/bash', {
       enabled: true,
@@ -170,6 +196,9 @@ describePosix('pkill self-protection', () => {
     expect(lineCount).toBeLessThanOrEqual(60);
   });
 
+  // 【補足】複数行のガード本体はファイル（pkill-guard-*）に書き出し、コマンドには 1 行の source 文だけを入れる。
+  // ファイルには PID を直書きせず `${ENV_PID:-}` で実行時に参照する（ファイルを使い回せるように）。
+  // パーミッションは 0600（所有者のみ読み書き）で、他ユーザーによる改ざんを防ぐ。
   it('loads the multiline guard from a private file using a single-line command', async () => {
     const sourceCommand = await getPkillSelfProtectionSourceCommand(
       '/bin/bash',
@@ -197,6 +226,8 @@ describePosix('pkill self-protection', () => {
     expect((await stat(guardPath)).mode & 0o777).toBe(0o600);
   });
 
+  // 【補足】基本ケース: pgrep の結果に保護対象 PID が含まれるので拒否（終了コード 1、stderr に説明）。
+  // pgrep には変数展開後の引数（'godot engine' が 1 引数）が渡り、本物の pkill は実行されない（ログなし = ENOENT）。
   it('checks expanded argv and refuses an exact CLI pid match', async () => {
     const result = run('pkill -f "$TARGET"', {
       pgrepOutput: `111\n${PROTECTED_PID}`,
@@ -210,6 +241,8 @@ describePosix('pkill self-protection', () => {
     });
   });
 
+  // 【補足】ガード内部の補助関数名と、ユーザーが定義した同名関数（_cli_pgrep）が衝突しても、
+  // ユーザー側の定義を壊さないことを確認する。
   it('keeps a user-defined _cli_pgrep while previewing with its own helper', async () => {
     const result = run('pkill -f "$TARGET"; _cli_pgrep', {
       beforeProtection: '_cli_pgrep() { printf user-helper; }',
@@ -234,6 +267,8 @@ describePosix('pkill self-protection', () => {
     expect(await readFile(pkillLog, 'utf8')).toBe('-f\ngodot engine\n');
   });
 
+  // 【補足】fail open: pgrep がエラー（終了コード 2）になったり、保護対象 PID が procfs に見えない
+  // （コンテナ等）場合は、ユーザーの操作を妨げないよう本物の pkill をそのまま実行する。
   it('fails open when the best-effort preview cannot run', async () => {
     const result = run('pkill -f godot', { pgrepStatus: 2 });
 
@@ -255,6 +290,8 @@ describePosix('pkill self-protection', () => {
     });
   });
 
+  // 【補足】ここから引数変換のテスト。pgrep は pkill 専用のオプション（--signal, -e, -TERM などのシグナル名）を
+  // 受け付けないため、それらを除いてから pgrep に渡す。一方 -P（親 PID 指定）などの対象選択オプションは残す。
   it('drops common pkill-only arguments without parsing all procps syntax', async () => {
     const result = run('pkill --signal TERM -e -P 7 -f godot', {
       pgrepOutput: String(PROTECTED_PID),
@@ -273,6 +310,7 @@ describePosix('pkill self-protection', () => {
     expect(await readFile(pgrepLog, 'utf8')).toBe('-f\ngodot\n');
   });
 
+  // 【補足】-USR2 は -U（ユーザー指定）で始まるが、シグナル名なので除去されるべき。
   it('drops signal names that overlap selector prefixes', async () => {
     const result = run('pkill -USR2 -f godot', {
       pgrepOutput: String(PROTECTED_PID),
@@ -300,6 +338,8 @@ describePosix('pkill self-protection', () => {
     },
   );
 
+  // 【補足】IFS（単語分割の区切り文字）が呼び出し側で書き換えられていると、ガード内部の文字列分割
+  // （pgrep の出力を PID ごとに分ける等）が壊れ、保護をすり抜けうる。ガード内で IFS を固定していることを確認する。
   it.each(['IFS=,', 'IFS=', "IFS=$'x'"])(
     'pins IFS so a caller polluted with %s cannot break the preview',
     async (pollution) => {
@@ -333,6 +373,8 @@ describePosix('pkill self-protection', () => {
     });
   });
 
+  // 【補足】`--` 以降はオプションではなくパターン（プロセス名）として扱う慣例。
+  // `-KILL` のようなシグナル名風の文字列も、`--` の後ろなら除去せず pgrep に渡す。
   it('treats arguments after -- as patterns rather than signal names', async () => {
     const result = run('pkill -- -KILL', {
       pgrepOutput: String(PROTECTED_PID),
@@ -382,6 +424,7 @@ describePosix('pkill self-protection', () => {
     });
   });
 
+  // 【補足】-P7 / -U0 / -Groot / -ix はシグナル名に似ているが対象選択オプションなので残す（誤除去の防止）。
   it('keeps selector options that resemble signal names', async () => {
     const result = run('pkill -P7 -U0 -Groot -ix -f godot', {
       pgrepOutput: String(PROTECTED_PID),
@@ -393,6 +436,8 @@ describePosix('pkill self-protection', () => {
     );
   });
 
+  // 【補足】bash ではエイリアスが関数より優先される。既存の `alias pkill=...` が残っているとガード関数が
+  // 使われずにすり抜けるため、関数定義の前にエイリアスを削除していることを確認する。
   it('removes an existing alias before installing the function', () => {
     const result = run("eval 'pkill -f godot'", {
       beforeProtection:
@@ -404,6 +449,9 @@ describePosix('pkill self-protection', () => {
     expect(result.stdout).not.toContain('alias-bypass');
   });
 
+  // 【補足】エイリアス展開はコマンドの「解析時」に行われる。BASH_ENV（非対話 bash が起動時に読むファイル）で
+  // エイリアスを定義した状態でも、ユーザーコマンドを eval で包むことで解析をガード読み込み後まで遅らせ、
+  // エイリアスによるすり抜けが起きないことを確認する。`\eval` の `\` はエイリアス展開を抑止する書き方。
   it('delays parsing the user command until after sourcing the guard', async () => {
     const sourceCommand = await getPkillSelfProtectionSourceCommand(
       '/bin/bash',
@@ -448,6 +496,8 @@ describePosix('pkill self-protection', () => {
     expect(await readFile(pgrepLog, 'utf8')).toBe('-f\ngodot\n');
   });
 
+  // 【補足】`command pkill` は関数を飛ばして本物の pkill を直接呼ぶ。これは意図的な抜け道（escape hatch）
+  // であり、ガードはあくまで誤操作防止のベストエフォートであることを仕様として記録しているテスト。
   it('documents explicit command lookup as an escape hatch', async () => {
     const result = run('command pkill -f godot', {
       pgrepOutput: String(PROTECTED_PID),

@@ -13,6 +13,14 @@ import { ENV_CLI_HOME, ENV_EXPOSE_TOKEN_USAGE } from '../config/brand.js';
 import { PROCESS_LOG_FILE_NAME } from './diagnosticLogger.js';
 import { sanitizePath } from './paths.js';
 
+// 【補足】このファイルの役割: runLogger.ts の runLogger（プロセス全体のデバッグ用ロガー）と、
+// それと連動する sessionLogger / diagnosticInterceptors のログ出力先を検証する結合寄りのテスト。
+// ログは 2 系統に書き分けられる:
+//   1. プロセスログ: <CLI ホーム>/.qwen/logs/latest/<PROCESS_LOG_FILE_NAME>（人が読むテキスト形式）
+//   2. セッションセグメント: <CLI ホーム>/.qwen/logs/sessions/<プロジェクト>/<セッションID>/segments/<runId>.jsonl
+//      （構造化イベントを 1 行 1 JSON で記録。セッション単位の診断に使う）
+// 環境変数 ENV_CLI_HOME を一時ディレクトリに向けることで、実ユーザーのホームを汚さずに検証する。
+
 describe('RunLogger', () => {
   let tempDir: string;
   let moduleUnderTest: typeof import('./runLogger.js') | undefined;
@@ -30,6 +38,9 @@ describe('RunLogger', () => {
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
+  // 【補足】runLogger はモジュール読み込み時に環境変数からログ出力先を決めるシングルトン。
+  // そのため環境変数を差し替えた後に vi.resetModules() でモジュールキャッシュを消し、
+  // 動的 import で新しいインスタンスを読み込み直す（Java でいう static 初期化をやり直すイメージ）。
   async function loadRunLogger(env: Record<string, string> = {}) {
     vi.unstubAllEnvs();
     vi.stubEnv(ENV_CLI_HOME, tempDir);
@@ -41,6 +52,8 @@ describe('RunLogger', () => {
     return moduleUnderTest.runLogger;
   }
 
+  // 【補足】以下 4 件: log / warn / error、および minLevel=DEBUG 時の debug がプロセスログへ書かれること。
+  // close() でバッファを書き出してからファイル内容を確認している。
   it('writes log messages to the process log file', async () => {
     const runLogger = await loadRunLogger();
     const logFilePath = path.join(
@@ -120,6 +133,7 @@ describe('RunLogger', () => {
       PROCESS_LOG_FILE_NAME,
     );
     // Debug messages are discarded so the log file may not even be created.
+    // （訳）debug メッセージは破棄されるので、ログファイル自体が作られない場合もある。
     if (fs.existsSync(logFilePath)) {
       expect(fs.readFileSync(logFilePath, 'utf8')).not.toContain(
         'should not appear',
@@ -132,6 +146,10 @@ describe('RunLogger', () => {
     expect(runLogger.minLevel).toBe('LOG');
   });
 
+  // 【補足】モデルリクエスト準備時間の計測イベント（model.request.preparation）が、既定のログレベル（LOG）でも
+  // プロセスログとセッションセグメント JSONL の両方に記録されることを確認する。
+  // boundary は計測の区切り: 'network_dispatch'（CLI 側でネットワーク送信直前）と
+  // 'transport_handle_return'（SDK 側の転送処理から戻った時点）の 2 回。性能劣化の調査に使われる。
   it('persists CLI and SDK preparation timings at the default level in both log files', async () => {
     const runLogger = await loadRunLogger();
     const { emitModelRequestPreparation } = await import('./diagnosticInterceptors.js');
@@ -199,6 +217,8 @@ describe('RunLogger', () => {
     );
   });
 
+  // 【補足】getDebugLogPath() は logs/runs/ 配下の実ファイルパスを返す。
+  // 【推測】logs/latest は直近の runs/<runId> を指す別名（リンク等）で、書き込み先の実体は runs 側。
   it('reports the diagnostic process log path', async () => {
     const runLogger = await loadRunLogger();
 
@@ -208,6 +228,10 @@ describe('RunLogger', () => {
     expect(runLogger.getDebugLogPath()).toContain(PROCESS_LOG_FILE_NAME);
   });
 
+  // 【補足】構造化イベント（sessionLogger.event）は、プロセスログにはテキスト 1 行として、
+  // セグメントには JSONL として書かれる。run ディレクトリに events.jsonl は作られず、セグメントに .log も作られない。
+  // セグメント JSON は容量削減のため、ディレクトリ名から分かる project_id / session_id や
+  // pid・run_id・kind・ids などの冗長なフィールドを省き、turn_id などを平坦化して持つ。
   it('writes structured session events only to session segment jsonl', async () => {
     await loadRunLogger();
     const { sessionLogger } = await import('./sessionLogger.js');
@@ -269,6 +293,9 @@ describe('RunLogger', () => {
     expect(segmentJson).not.toContain('"session_id"');
   });
 
+  // 【補足】bindSessionProject() でセッション ID とプロジェクトディレクトリを紐付けると、
+  // イベントに project_id が無くても、紐付けたディレクトリ名（sanitizePath で安全な名前に変換）配下へ振り分けられる。
+  // 複数のワークスペースを同時に扱うデーモン等で、cwd にまとめて書かれないようにするため。
   it('routes session segments by the bound project directory', async () => {
     await loadRunLogger();
     const { sessionLogger } = await import('./sessionLogger.js');
@@ -306,6 +333,9 @@ describe('RunLogger', () => {
     ).toBe(false);
   });
 
+  // 【補足】フック（PreToolUse などのユーザー定義処理）の開始・終了・ターンフック失敗の診断イベントが、
+  // セッション ID 付きでセグメント JSONL に記録され、プラグイン ID などの属性が snake_case で残ることを確認する。
+  // project_id 未指定のため、プロジェクト部分は process.cwd() から導出される。
   it('writes hook diagnostic events with session ids to session segment jsonl', async () => {
     await loadRunLogger();
     const { emitHookStarted, emitHookFinished, emitTurnHookFailed } =
@@ -405,6 +435,8 @@ describe('RunLogger', () => {
     );
   });
 
+  // 【補足】ユーザー入力の受信、セッション段階（phase）の開始／終了、添付ファイル生成器の完了といった
+  // 入力処理系の診断イベントも同様にセグメントへ記録されることを確認する。
   it('writes prompt and attachment diagnostics with session ids to session segment jsonl', async () => {
     await loadRunLogger();
     const {
@@ -506,6 +538,9 @@ describe('RunLogger', () => {
   });
 
   // skip: 现存失败
+  // （訳）スキップ: 現在失敗しているため。
+  // 【補足】本来の意図: 既定ではディスク上の診断ログでトークン使用量（input_tokens 等）を 0 に伏せる
+  // （比率や上限値などは残す）。現状の実装と合わず失敗するため it.skip で無効化されている。
   it.skip('masks token usage in diagnostic disk logs by default', async () => {
     await loadRunLogger();
     const { sessionLogger } = await import('./sessionLogger.js');
@@ -588,6 +623,9 @@ describe('RunLogger', () => {
   });
 
   // skip: 现存失败
+  // （訳）スキップ: 現在失敗しているため。
+  // 【補足】本来の意図: カスタムプロバイダーのトークン使用量は、プロセスログでは伏せ、
+  // セッション JSONL にだけ実値を残す。
   it.skip('preserves custom provider token usage only in session JSONL', async () => {
     await loadRunLogger();
     const { emitModelResponseCompleted } = await import(
@@ -655,6 +693,7 @@ describe('RunLogger', () => {
     );
   });
 
+  // 【補足】環境変数 ENV_EXPOSE_TOKEN_USAGE=1 のときは、両方のログにトークン使用量の実値が残る。
   it('preserves token usage in diagnostic disk logs when the env switch is enabled', async () => {
     await loadRunLogger({ [ENV_EXPOSE_TOKEN_USAGE]: '1' });
     const { sessionLogger } = await import('./sessionLogger.js');
@@ -716,6 +755,8 @@ describe('RunLogger', () => {
     );
   });
 
+  // 【補足】最後の 2 件: runLogger.debug は内部で diagnosticLogger.debugMessage に委譲される。
+  // minLevel による抑止が委譲より前に効くことを、spyOn（本物を残したまま呼び出しを監視）で確認する。
   it('does not write debug messages when minLevel is LOG', async () => {
     const runLogger = await loadRunLogger();
     const { diagnosticLogger } = await import('./diagnosticLogger.js');

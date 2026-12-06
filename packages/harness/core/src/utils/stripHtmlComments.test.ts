@@ -8,6 +8,13 @@
 import { describe, it, expect } from 'vitest';
 import { stripHtmlComments } from './stripHtmlComments.js';
 
+// 【補足】このファイルの役割: stripHtmlComments.ts のテスト。
+// メモリファイル（QWEN.md などのプロジェクト指示ファイル）に書かれた `<!-- ... -->` は人間向けの作者メモであり、
+// LLM のコンテキストに送る必要がない（トークンの無駄）。utils/memoryDiscovery.ts が読み込み時にこれを除去する。
+// 戻り値は { content: 除去後の文字列, stripped: 何か除去したか }。
+// ただしコードブロック（``` で囲まれた部分）やインラインコード（`...`）内のコメントは
+// 例示として意味があるので残す。閉じていないコメントは誤って本文を消さないようそのまま残す。
+
 describe('stripHtmlComments', () => {
   it('returns content unchanged when no comments exist', () => {
     const input = '# Hello\n\nSome text here.';

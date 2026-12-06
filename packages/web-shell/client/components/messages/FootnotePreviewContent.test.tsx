@@ -12,6 +12,17 @@ import { TranscriptRenderModeProvider } from '../../transcriptRenderMode';
 import { AssistantMessage } from './AssistantMessage';
 import { FootnotePreviewContent } from './FootnotePreviewContent';
 
+// 【補足】このファイルの役割: FootnotePreviewContent.tsx（脚注プレビューカードの本文部分）のうち、
+// ホストアプリが mountFootnotePreview（WebShellFootnotePreviewMount）で独自の DOM ビューを差し込む
+// カスタマイズ API のライフサイクルを検証するテスト。
+// ホストの mount は「要素と表示情報を受け取り { update, dispose } を返す」関数で、null/undefined を返すと
+// 「このページは独自描画しない（既定表示を使う）」という辞退の意味になる。
+// 主な検証点: 開いたページだけ mount する / ページ送りや内容更新は update で済ませ再 mount しない /
+// 閉じる・削除・レンダラー差し替えで dispose をちょうど 1 回呼ぶ / mount・update・dispose の例外や
+// 不正な戻り値があっても既定表示にフォールバックする / StrictMode の二重実行でも mount と dispose が釣り合う。
+
+// 【補足】テスト用レポート。[^a][^b] が 1 グループ、[^c] が別グループになる。
+// a は引用ロケーター（citation.invalid）付きで title 属性 "Knowledge" を持ち、b はリンク無し。
 const report =
   'First[^a][^b].\n\nSecond[^c].\n\n[^a]: [Alpha](https://citation.invalid/record#id=a "Knowledge") First summary.\n[^b]: Plain beta.\n[^c]: [Gamma](https://example.com/gamma) Third summary.';
 const trigger = '[data-web-shell-footnote-trigger]';
@@ -31,6 +42,7 @@ function click(element: Element | null) {
   expect(element).not.toBeNull();
   act(() => (element as HTMLElement).click());
 }
+// 【補足】Escape でカードを閉じ、閉じたことも確認するヘルパー。
 function close() {
   act(() =>
     document.dispatchEvent(
@@ -42,6 +54,11 @@ function close() {
 function preview() {
   return document.querySelector(cardSelector)!;
 }
+// 【補足】ホスト側の mount 実装を模したテスト用ハーネス。
+// - mount: 要素が表示状態（hidden=false）で渡されることを確認し、update で "Host <要約>" の段落と
+//   sourceLink（Web Shell が用意する出典リンク要素）を描画する。
+// - update/dispose は vi.fn なので、呼ばれた回数や引数を views 経由で検証できる。
+// - onUpdate を渡すと update 内で任意の処理（例外を投げる等）を差し込める。
 function harness(onUpdate?: (info: WebShellFootnotePreviewInfo) => void) {
   const views: Array<{
     element: HTMLElement;
@@ -64,6 +81,7 @@ function harness(onUpdate?: (info: WebShellFootnotePreviewInfo) => void) {
   });
   return { mount, views };
 }
+// 【補足】mountFootnotePreview を設定した Customization Provider で AssistantMessage を包んだツリーを作る。
 function tree(mount: WebShellFootnotePreviewMount, content = report) {
   return (
     <WebShellCustomizationProvider
@@ -81,6 +99,12 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+// 【補足】基本ライフサイクルの確認:
+// 1. 描画しただけでは mount しない（カードを開いたときに初めて mount する遅延マウント）。
+// 2. mount に渡る情報は、グループの脚注一覧・現在の脚注・index・title・sourceLabel・元の定義 Markdown を含み、
+//    内部用の React ノード（linkNode）は含まない。sourceLink は実 DOM 要素。
+// 3. 次ページへ移動しても再 mount せず、同じ要素に対して update が index:1 で呼ばれ、sourceLink は同じ要素を再利用する。
+// 4. 閉じると dispose が 1 回呼ばれ、別グループのトリガーでは新たに mount される。
 it('mounts only an open page, supplies isolated data and updates without replacing the host view', () => {
   const { mount, views } = harness();
   render(tree(mount));
@@ -121,6 +145,8 @@ it('mounts only an open page, supplies isolated data and updates without replaci
   close();
 });
 
+// 【補足】ホストが components.a でリンクの描画を差し替えている場合、DOM スロット内の出典リンクでも
+// その差し替え（クリック時のホスト処理）が有効なままであることを確認する。
 it('preserves components.a interception inside the DOM content slot', () => {
   const { mount } = harness();
   const open = vi.fn();
@@ -148,6 +174,8 @@ it('preserves components.a interception inside the DOM content slot', () => {
   expect(preview().textContent).toContain('1 / 2');
 });
 
+// 【補足】ストリーミング等でレポート内容が変わったり参照が増えても、同じカード・同じホストビューのまま
+// update で反映し（mount は 1 回のまま、dispose されない）、メッセージ自体が消えたら dispose することを確認する。
 it('updates a mounted view when report content grows and disposes on message removal', () => {
   const { mount, views } = harness();
   render(tree(mount));
@@ -173,6 +201,9 @@ it('updates a mounted view when report content grows and disposes on message rem
   expect(views[0].dispose).toHaveBeenCalledTimes(1);
 });
 
+// 【補足】ホストが特定ページ（a）だけ null/undefined を返して辞退した場合、そのページは既定表示になり、
+// 独自描画した別ページ（b）から戻ったときもホストのビューを dispose して既定表示に戻す
+// （独自コンテンツ用の要素は hidden になる）ことを確認する。辞退したページも移動のたびに mount を再試行する。
 it.each([null, undefined])(
   'restores a declined page with %s after visiting a custom page',
   (value) => {
@@ -211,6 +242,8 @@ it.each([null, undefined])(
   },
 );
 
+// 【補足】辞退した脚注を index ではなく ID で記憶するので、参照の並び順が変わっても正しく扱えること、
+// また辞退していた脚注で mount が成功したら辞退の記録を消し、以後は update だけで済むことを確認する。
 it('tracks declined footnotes by ID across reordering and forgets a successful retry', () => {
   const { mount: custom, views } = harness();
   let decline = true;
@@ -247,6 +280,8 @@ it('tracks declined footnotes by ID across reordering and forgets a successful r
   );
 });
 
+// 【補足】レンダラー（mount 関数）自体が別のものに差し替わったら、前のレンダラーでの辞退記録を引き継がず、
+// 新しいレンダラーで改めて mount を試みることを確認する。古いレンダラーのビューは dispose される。
 it('does not carry declined pages into a replacement renderer', () => {
   const first = harness();
   const second = harness();
@@ -273,6 +308,8 @@ it('does not carry declined pages into a replacement renderer', () => {
   expect(second.views[0].dispose).toHaveBeenCalledTimes(1);
 });
 
+// 【補足】mount が途中まで DOM を書いてから例外を投げた場合、その中途半端な内容を表示せず既定表示に戻し、
+// 別ページでは再びホストの描画を試みて成功することを確認する。console.error はモックして出力を抑えている。
 it('falls back after mount failure and recovers on a different page', () => {
   vi.spyOn(console, 'error').mockImplementation(() => {});
   const { mount: custom } = harness();
@@ -291,6 +328,8 @@ it('falls back after mount failure and recovers on a different page', () => {
   expect(preview().textContent).toContain('Host Plain beta.');
 });
 
+// 【補足】update が例外を投げたら、そのビューを 1 回だけ dispose して既定表示に切り替え、
+// ページ送り（2 / 2 の表示）は維持し、別ページに移ると再 mount して回復することを確認する。
 it('disposes a failing update once, keeps the pager and retries after changing page', () => {
   vi.spyOn(console, 'error').mockImplementation(() => {});
   const { mount, views } = harness((info) => {
@@ -311,6 +350,8 @@ it('disposes a failing update once, keeps the pager and retries after changing p
   );
 });
 
+// 【補足】StrictMode（開発時にエフェクトを 2 回実行する）でも、各 mount に対応する dispose がちょうど 1 回ずつ呼ばれ、
+// レンダラー差し替えやアンマウントで後片付けが漏れないことを確認する。
 it('cleans up on renderer replacement and balances StrictMode mounts', () => {
   const first = harness();
   const second = harness();
@@ -340,6 +381,7 @@ it('cleans up on renderer replacement and balances StrictMode mounts', () => {
   ).toBe(true);
 });
 
+// 【補足】dispose が例外を投げても、カードを閉じる処理全体は失敗せずエラーをログに出すだけにとどめることを確認する。
 it('contains disposal errors when the popup closes', () => {
   const log = vi.spyOn(console, 'error').mockImplementation(() => {});
   const dispose = vi.fn(() => {
@@ -359,6 +401,8 @@ it('contains disposal errors when the popup closes', () => {
   ).toBeNull();
 });
 
+// 【補足】静的エクスポート（document モード）や、ホストが sup の描画を上書きしている場合は
+// カード自体を使わないので、mount も呼ばれないことを確認する。
 it('does not mount for static export or custom superscript rendering', () => {
   const { mount } = harness();
   render(
@@ -384,6 +428,8 @@ it('does not mount for static export or custom superscript rendering', () => {
   expect(mount).not.toHaveBeenCalled();
 });
 
+// 【補足】update を持たない不正な戻り値（型を偽って渡した JavaScript 実装を想定）は受け付けず、
+// 返された dispose で後片付けしたうえで既定表示を出すことを確認する。
 it('rejects an invalid JavaScript mount handle while cleaning up and showing the default page', () => {
   vi.spyOn(console, 'error').mockImplementation(() => {});
   const dispose = vi.fn();
@@ -398,6 +444,7 @@ it('rejects an invalid JavaScript mount handle while cleaning up and showing the
   expect(dispose).toHaveBeenCalled();
 });
 
+// 【補足】同じ脚注 ID（[^a]）を持つ別々のメッセージでも、sourceLink の DOM 要素や脚注データが混ざらないことを確認する。
 it('keeps DOM and footnote data separate for messages sharing an ID', () => {
   const { mount } = harness();
   render(
@@ -420,6 +467,8 @@ it('keeps DOM and footnote data separate for messages sharing an ID', () => {
   expect(preview().textContent).not.toContain('First message.');
 });
 
+// 【補足】辞退したレンダラー → 別レンダラーで成功 → 元のレンダラーに戻した場合、
+// 元のレンダラーの辞退記録を持ち越さず再試行することを確認する。
 it('retries a previously declined renderer after another renderer succeeds', () => {
   const first = harness();
   const second = harness();
@@ -445,6 +494,8 @@ it('retries a previously declined renderer after another renderer succeeds', () 
   expect(second.views[0].dispose).toHaveBeenCalledTimes(1);
 });
 
+// 【補足】StrictMode でホストが辞退する場合でも、毎回の mount で要素が hidden でない（＝ホストがサイズ計測できる）
+// 状態で渡され、最終的に既定表示が出ることを確認する。
 it('keeps every StrictMode mount measurable even when the host declines', () => {
   const hidden: boolean[] = [];
   const mount: WebShellFootnotePreviewMount = (element) => {

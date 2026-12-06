@@ -20,6 +20,17 @@ import {
   wrapPosixShellCommand,
 } from './shellPrefix.js';
 
+// 【補足】このファイルの役割: shellPrefix.ts（シェルプレフィックス機能）のテスト。
+// シェルプレフィックスとは、Qwen Code が起動するコマンドを外部のラッパー（ログ記録ツール、
+// sudo、リモート実行器など）経由で実行させるための設定で、環境変数で指定する。
+//   - ブランド別の変数（例: QWEN_SHELL_PREFIX）と、互換用の固定名 CLAUDE_CODE_SHELL_PREFIX がある
+//   - wrapPosixShellCommand: Bash ツールのコマンド全体を `<prefix> '<コマンド>'` に包む
+//     （utils/shell/bashProvider.ts から使用）
+//   - applyStdioShellPrefix: MCP サーバー（stdio 接続）の起動コマンドと引数を包む
+//     （mcp/connector/stdioConnector.ts から使用）
+// どちらもコマンドを 1 つの引数として POSIX シングルクォートで安全に渡すことが重要
+// （クォート漏れはコマンドインジェクションや意図しない展開の原因になる）。
+
 describe('shell prefix environment names', () => {
   it('uses the site-specific brand prefix and the fixed compatibility name', () => {
     expect(ENV_SHELL_PREFIX).toBe(`${BRAND_ENV_PREFIX}SHELL_PREFIX`);
@@ -27,6 +38,10 @@ describe('shell prefix environment names', () => {
   });
 });
 
+// 【補足】resolveShellPrefix: 環境変数オブジェクトから有効なプレフィックスを決める。
+// 優先順位はブランド別変数 > 互換変数。ブランド別変数が「空文字で定義」されていれば
+// 互換変数へフォールバックせず無効化する（明示的にオフにできるようにするため）。
+// 空白だけの値は trim せずそのまま返す（ユーザーの指定を勝手に変えない）。
 describe('resolveShellPrefix', () => {
   it('returns undefined when neither variable is set', () => {
     expect(resolveShellPrefix({})).toBeUndefined();
@@ -75,6 +90,12 @@ describe('resolveShellPrefix', () => {
   });
 });
 
+// 【補足】wrapPosixShellCommand のプレフィックス解釈ルール:
+//   - 基本はプレフィックス全体を 1 つの実行ファイルパスとみなす（空白入りパスに対応）
+//   - ただし最後の " -" 以降はオプション部分として残す（例: '/bin/bash -c' → 実行ファイル /bin/bash + -c）
+//   - " -" が先頭（インデックス 0）にある場合は分割しない
+// ' のエスケープは `'"'"'`（クォートを閉じ → "'" → 再度開く）方式。! や ~ もクォートして
+// 履歴展開やホームディレクトリ展開が起きないようにする。
 describe('wrapPosixShellCommand', () => {
   it('passes the complete command as one quoted argument', () => {
     const command = 'printf "hello" && cat file | wc -l > result';
@@ -143,6 +164,7 @@ describe('wrapPosixShellCommand', () => {
     );
   });
 
+  // 【補足】実際の bash で実行し、`! false`（否定演算子）がクォート後も意味を保つことを確認する。
   it.skipIf(process.platform === 'win32')(
     'preserves bang operators through a real Bash wrapper',
     () => {
@@ -158,6 +180,9 @@ describe('wrapPosixShellCommand', () => {
   );
 });
 
+// 【補足】applyStdioShellPrefix: MCP サーバー起動用。プレフィックスは解析せず丸ごと実行ファイル名（command）にし、
+// 元のコマンドと引数は各要素をクォートして連結した「1 つの argv 値」として渡す。
+// spawn に渡す引数配列なので、wrapPosixShellCommand と違い " -" での分割は行わない。
 describe('applyStdioShellPrefix', () => {
   it('uses the entire prefix as the executable and emits one argv value', () => {
     const command = '/usr/local/bin/mcp server';

@@ -12,6 +12,14 @@ import {
   safeTemplateReplace,
 } from './textUtils.js';
 
+// 【補足】このファイルの役割: ./textUtils.ts の文字列ユーティリティ 3 つの単体テスト。
+//   - safeLiteralReplace: 文字列を「文字どおりに」置換する。JS の String.prototype.replace は置換文字列中の
+//     `$&`（一致部分）・`$'`（一致より後ろ）・`` $` ``（一致より前）・`$1`（キャプチャ）を特殊解釈するため、
+//     LLM が生成したコード片をファイル編集で挿入するとき `$` が勝手に化けてしまう。それを防ぐ関数
+//     （同名関数が packages/core/src/tools/edit.ts の編集ツールでも使われている）。
+//   - truncateString: 最大長で切り詰め、サロゲートペアや結合文字を途中で切らない。
+//   - safeTemplateReplace: `{{key}}` 形式のプレースホルダーを 1 回だけ置換する（二重展開を防ぐ）。
+
 describe('safeLiteralReplace', () => {
   it('returns original string when oldString empty or not found', () => {
     expect(safeLiteralReplace('abc', '', 'X')).toBe('abc');
@@ -52,6 +60,8 @@ describe('safeLiteralReplace', () => {
     expect(safeLiteralReplace('x', 'x', '$$value')).toBe('$$value');
   });
 
+  // 【補足】PR #7871 で報告された、置換パターンを悪用した入力の回帰テスト。
+  // 通常の replace なら `$&` は 'PRICE'、`$'` は '.' に展開されてしまうが、そのまま残ることを確認する。
   it('handles complex malicious patterns from PR #7871', () => {
     const original = 'The price is PRICE.';
     const result = safeLiteralReplace(
@@ -83,7 +93,10 @@ describe('safeLiteralReplace', () => {
   });
 });
 
+// 【補足】truncateString(str, maxLength, suffix?) の検証。長さは UTF-16 コード単位（JS の string.length）で数え、
+// 超過時は suffix（既定 '...[TRUNCATED]'）を付ける。suffix の長さは maxLength に含めない。
 describe('truncateString', () => {
+  // 【補足】テスト名（中国語）の訳: 複数行の内容を切り詰めるとき、改行を保持しつつ改行も長さに数える。
   it('截断多行内容时保留换行并计入长度', () => {
     expect(truncateString('ab\ncd\r\nef', 6, '...')).toBe('ab\ncd\r...');
   });
@@ -108,11 +121,14 @@ describe('truncateString', () => {
     expect(truncateString('', 5)).toBe('');
   });
 
+  // 【補足】絵文字などの BMP 外の文字は UTF-16 では 2 コード単位（サロゲートペア, surrogate pair）で表される。
+  // 途中で切ると不正な文字列（文字化け）になるため、ペアごと残すか捨てるかのどちらかにする。
   it('should not slice surrogate pairs', () => {
-    const emoji = '😭'; // \uD83D\uDE2D, length 2
-    const str = 'a' + emoji; // length 3
+    const emoji = '😭'; // \uD83D\uDE2D, length 2 （長さ 2）
+    const str = 'a' + emoji; // length 3 （長さ 3）
 
     // We expect 'a' (len 1). Adding the emoji (len 2) would make it 3, exceeding maxLength 2.
+    // 期待値は 'a'（長さ 1）。絵文字（長さ 2）を足すと 3 になり maxLength 2 を超えるため。
     expect(truncateString(str, 2, '')).toBe('a');
     expect(truncateString(str, 1, '')).toBe('a');
     expect(truncateString(emoji, 1, '')).toBe('');
@@ -121,28 +137,43 @@ describe('truncateString', () => {
 
   it('should handle pre-existing dangling high surrogates at the cut point', () => {
     // \uD83D is a high surrogate without a following low surrogate
+    // \uD83D は、後ろに下位サロゲート（low surrogate）が続かない孤立した上位サロゲート（high surrogate）
     const str = 'a\uD83Db';
     // 'a' (1) + '\uD83D' (1) = 2.
     // BUT our function should strip the dangling surrogate for safety.
+    //
+    // 日本語
+    // 'a'（1）+ '\uD83D'（1）= 2 で長さ的には収まる。
+    // しかし安全のため、切断位置にぶら下がった孤立サロゲートは取り除くべきである。
     expect(truncateString(str, 2, '')).toBe('a');
   });
 
   it('should handle multi-code-point grapheme clusters like combining marks', () => {
     // FORCE Decomposed form (NFD) to ensure 'e' + 'accent' are separate code units
     // This ensures the test behaves the same on Linux and Mac.
+    //
+    // 日本語
+    // 分解形（NFD）を強制し、'e' とアクセント記号（結合文字, combining mark）を別々のコード単位にする。
+    // これで Linux と Mac でテストの挙動が同じになる。
+    // 【補足】é のように見た目 1 文字（書記素クラスタ, grapheme cluster）でも複数コードポイントから成る場合、
+    // 途中で切ると 'e' だけが残りアクセントが失われる。書記素単位で切ることを確認している。
     const combinedChar = 'e\u0301'.normalize('NFD');
 
     // In NFD, combinedChar.length is 2.
-    const str = 'a' + combinedChar; // 'a' + 'e' + '\u0301' (length 3)
+    // NFD では combinedChar.length は 2。
+    const str = 'a' + combinedChar; // 'a' + 'e' + '\u0301' (length 3) （長さ 3）
 
     // Truncating at 2: 'a' (1) + 'e\u0301' (2) = 3. Too long, should stay at 'a'.
+    // 長さ 2 で切る: 'a'(1) + 'e\u0301'(2) = 3 で長すぎるので 'a' のままになるべき。
     expect(truncateString(str, 2, '')).toBe('a');
     expect(truncateString(str, 1, '')).toBe('a');
 
     // Truncating combinedChar (len 2) at maxLength 1: too long, should be empty.
+    // combinedChar（長さ 2）を maxLength 1 で切る: 長すぎるので空文字になるべき。
     expect(truncateString(combinedChar, 1, '')).toBe('');
 
     // Truncating combinedChar (len 2) at maxLength 2: fits perfectly.
+    // combinedChar（長さ 2）を maxLength 2 で切る: ちょうど収まる。
     expect(truncateString(combinedChar, 2, '')).toBe(combinedChar);
   });
 });
@@ -180,6 +211,8 @@ describe('safeTemplateReplace', () => {
     );
   });
 
+  // 【補足】セキュリティ上重要なテスト。ユーザー入力に `{{secret}}` が含まれていても、置換後の値を再度展開しない
+  // （1 パスで置換する）ため、他のキーの値（秘密情報など）が漏れない。
   it('prevents double interpolation (security check)', () => {
     const tmpl = 'User said: {{userInput}}';
     const replacements = {

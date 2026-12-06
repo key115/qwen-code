@@ -23,6 +23,17 @@ import {
   type TrajectoryLiveStore,
 } from '../../trajectory/trajectory-live-store';
 
+// 【補足】このファイルの役割: HookStatistics.tsx（アシスタントの 1 ターン中に実行されたフック（hooks:
+// ツール実行前後などに走るユーザー定義スクリプト）の実行統計をアイコン + ツールチップ + ダイアログで表示する部品）のテスト。
+// データ取得は HookStatisticsContext の readPage() をモック（vi.fn）に差し替えて検証する。本番では
+// daemon/session/DaemonSessionProvider.tsx がデーモンの API を呼ぶ readPage を供給する。
+// 主な検証点: ターン ID から「履歴上の promptId」への解決、要約と詳細ページの取得、ページング、
+// エラー時の再試行、セッション切り替え時の古い応答の破棄、ライブイベントによる対象ターンだけの再取得。
+
+// 【補足】テスト間で共有する描画先。render() は container が未作成のときだけ作るので、
+// 同じテスト内で render() を複数回呼ぶと同じルートへの再描画（props 更新）になる。
+// afterEach で container を undefined に戻すため、次のテストでは新しいルートが作られる
+// （一部のテストが冒頭で container = undefined! としているのは、それを明示する念押し）。
 let root: Root;
 let container: HTMLDivElement;
 let portal: HTMLDivElement;
@@ -35,6 +46,9 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+// 【補足】51 件のフック実行記録（成功・各 100ms）。51 件にしているのは、ダイアログの
+// 1 ページ（50 件）に収まらず「Load 50 more」でのページングが発生するようにするため。
+// 先頭のフック名は '<script>...' にして、HTML として解釈されず文字列として表示される（XSS 対策）ことを確認する。
 const entries: HookExecutionEntry[] = Array.from(
   { length: 51 },
   (_, index) => ({
@@ -60,6 +74,9 @@ const entries: HookExecutionEntry[] = Array.from(
     conflicted: false,
   }),
 );
+// 【補足】readPage() の応答（HookTurnPage）を作る。start/limit で entries を切り出し、
+// summary は常に 51 件全体の集計、snapshot は 'frozen'（取得開始時点で固定されたスナップショット ID）。
+// nextStart は続きがあるときだけ設定される。
 function page(start = 0, limit = 1): HookTurnPage {
   return {
     sessionId: 'session',
@@ -73,6 +90,9 @@ function page(start = 0, limit = 1): HookTurnPage {
     coverage: 'recorded',
   };
 }
+// 【補足】HookStatisticsSource（Context に渡す値）を作る。ターンナビゲーションストアの
+// スナップショットを差し替え、「recordId='record' / promptId='admission' のターンの履歴上の promptId は 'history'」
+// という索引を持たせる。これによりコンポーネントは readPage('history', ...) を呼ぶはず、という前提が作られる。
 function source(
   readPage: HookStatisticsSource['readPage'],
 ): HookStatisticsSource {
@@ -105,11 +125,14 @@ function source(
   vi.spyOn(navigation, 'getSnapshot').mockReturnValue(state);
   return { sessionId: 'session', navigation, readPage };
 }
+// 【補足】表示対象のターン。promptId は 'admission'（受付時の ID）だが、索引経由で 'history' に解決される。
 const turn: HookStatisticsTurn = {
   sessionId: 'session',
   recordId: 'record',
   promptId: 'admission',
 };
+// 【補足】I18n・ポータルルート・フック統計 Context・ライブストア Context で包んで HookStatistics を描画する。
+// selected に配列を渡すと複数ターン分を並べて描画する。readPage が非同期なので act(async) で完了を待つ。
 async function render(
   value: HookStatisticsSource,
   selected: HookStatisticsTurn | HookStatisticsTurn[] = turn,
@@ -140,6 +163,7 @@ async function render(
     ),
   );
 }
+// 【補足】aria-label か表示テキストでボタンを探す。見つからなければ例外で即失敗させる。
 function button(label: string, parent: ParentNode = document) {
   const found = [...parent.querySelectorAll('button')].find(
     (node) =>
@@ -152,6 +176,13 @@ async function click(label: string, parent?: ParentNode) {
   await act(async () => button(label, parent).click());
 }
 
+// 【補足】中心となる正常系テスト。次を確認する:
+// 1. readPage は受付 ID 'admission' ではなく索引で解決した正規の ID 'history' で、要約用に limit: 1 で呼ばれる。
+// 2. フォーカスで出るツールチップには件数・ブロック数・失敗数・合計時間の要約だけが出て、詳細（dl）は出ない。
+//    ツールチップ表示のために追加の取得はしない（呼び出しは 1 回のまま）。
+// 3. クリックで開くダイアログに総数 51 と最初の 50 件が出る。<script> を含む名前は文字列として表示され、
+//    script 要素は生成されない（エスケープされている）。
+// 4. 「Load 50 more」で、同じ snapshot（'frozen'）を指定して start: 50 から続きを取得し、51 件になる。
 it('uses canonical identity, complete totals and frozen detail pages, escaping names', async () => {
   const read = vi.fn<HookStatisticsSource['readPage']>(async (_id, options) =>
     page(options.start, options.limit),
@@ -189,6 +220,8 @@ it('uses canonical identity, complete totals and frozen detail pages, escaping n
   expect(dialog.querySelectorAll('[data-slot="collapsible"]')).toHaveLength(51);
 });
 
+// 【補足】記録が無い（unrecorded）/ 非対応（unsupported）でフック実行が 0 件のターンでは、
+// アイコン自体を表示しないことを確認する（無意味なアイコンで画面を散らかさないため）。
 it.each(['unrecorded', 'unsupported'] as const)(
   'hides an empty %s turn',
   async (coverage) => {
@@ -208,6 +241,8 @@ it.each(['unrecorded', 'unsupported'] as const)(
   },
 );
 
+// 【補足】2 ページ目の取得が 1 回失敗しても、既に表示している 1 ページ目（50 件）は消えず、
+// エラー（role="alert"）と Retry ボタンが出て、再試行で 51 件になりエラーが消えることを確認する。
 it('keeps pagination failures retryable without losing the first page', async () => {
   container = undefined!;
   let fail = true;
@@ -228,6 +263,8 @@ it('keeps pagination failures retryable without losing the first page', async ()
   expect(portal.querySelector('[role="alert"]')).toBeNull();
 });
 
+// 【補足】取得中に別セッションのターンへ切り替わった場合、遅れて届いた古い応答で
+// 何も表示しない（ボタンもダイアログも出ない）ことを確認する。古い応答を反映するとセッションが混ざってしまう。
 it('does not display a late response after switching session', async () => {
   container = undefined!;
   let resolve!: (value: HookTurnPage) => void;
@@ -242,6 +279,9 @@ it('does not display a late response after switching session', async () => {
   expect(portal.querySelector('[role="dialog"]')).toBeNull();
 });
 
+// 【補足】初回の要約取得が失敗してもアイコンは表示され、ツールチップで「読み込めなかった」旨を伝え、
+// クリックでダイアログを開くと再取得（limit: 50）が行われて結果が表示されることを確認する。
+// mockRejectedValueOnce で 1 回目だけ失敗させ、以降は mockImplementation の正常応答を返している。
 it('keeps an initial summary failure reachable and retries through the dialog', async () => {
   const read = vi
     .fn<HookStatisticsSource['readPage']>()
@@ -264,6 +304,10 @@ it('keeps an initial summary failure reachable and retries through the dialog', 
   expect(read).toHaveBeenLastCalledWith('history', { limit: 50 });
 });
 
+// 【補足】2 つのターンを並べて表示し、2 つ目のターン（history-2）宛てのライブなフックイベントだけを
+// ライブストアに流したとき、再取得されるのはそのターンだけで、1 つ目（history）は再取得されないことを確認する。
+// コンポーネントは 250ms 間隔でポーリングし、エントリに変化があったターンだけ readPage を呼ぶので、
+// fake timer で 300ms 進めて 1 回分の周期を発生させている。無関係なターンまで再取得すると無駄な API 呼び出しが増える。
 it('refreshes only the affected turn when another turn receives live hook events', async () => {
   vi.useFakeTimers();
   const read = vi.fn<HookStatisticsSource['readPage']>(async (promptId) => ({
@@ -296,6 +340,7 @@ it('refreshes only the affected turn when another turn receives live hook events
       ],
     ]),
   });
+  // 【補足】ライブストアを作り、リプレイ（過去イベントの再送）完了まで進めて「ライブ」状態にする。
   const store = createTrajectoryLiveStore();
   const owner = {};
   store.begin(owner, {
@@ -317,6 +362,8 @@ it('refreshes only the affected turn when another turn receives live hook events
     'history',
     'history-2',
   ]);
+  // 【補足】2 つ目のターンに対応するフックのライフサイクル情報（hookLifecycle）を _meta に載せた
+  // session_update イベント。デーモンからストリーミングで届くイベントを模している。
   const event: DaemonEvent = {
     v: 1,
     id: 1,

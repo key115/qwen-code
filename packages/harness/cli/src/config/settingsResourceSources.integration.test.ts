@@ -5,6 +5,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 1 つの設定サービス（createCliSettingsService() が返す SettingsService）を
+// 複数プロジェクトで共有したときの「設定ソース（ユーザー / プロジェクト / ローカル / フラグ）」の扱いを、
+// 実ファイルで検証する結合テスト。主な確認点:
+//   - ユーザー設定の生テキスト（raw）はプロジェクト間で共有・キャッシュされるが、各ロード結果（ビュー）は独立したコピー
+//   - キャッシュは明示的な無効化（clearSettingsCache / reload）までディスク変更を反映しない
+//   - ファイル監視（watchChanges）でユーザー設定の変更は全プロジェクトへ、プロジェクト / ローカル設定の変更は
+//     そのプロジェクトだけへ伝わる
+//   - 旧来の書き込み経路（mutateSettingsFile）でも読み手のキャッシュが正しく無効化される
+// 対話モードで複数プロジェクトを切り替える（daemon / Web Shell など）場合に、設定が混ざったり古いまま残ったりしないための保証。
 import { createCliSettingsService } from './createCliSettingsService.js';
 import { loadSettingsWithService } from '../test-utils/resolveSettings.js';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -12,6 +21,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, expect, it, vi } from 'vitest';
 
+// 【補足】ユーザー設定ディレクトリ（Storage.getGlobalConfigDir / getGlobalSettingsPath）を一時ディレクトリに
+// 差し替える。settings.ts の USER_SETTINGS_PATH はモジュール読み込み時に Storage から計算される定数なので、
+// 環境変数ではなく core モジュール自体をモックし、import より前（vi.mock の巻き上げ）に差し替えている。
+// paths は vi.hoisted で作った共有オブジェクトで、モックのファクトリ内で決めたパスを afterAll の後片付けから参照するためのもの。
+// ディレクトリ名に中文と空白を含め、パスのエスケープ不備も検出できるようにしている。
 const paths = vi.hoisted(() => ({ root: '' }));
 vi.mock('@qwen-code/core', async (importOriginal) => {
   const actual =
@@ -51,6 +65,9 @@ afterAll(() => {
   rmSync(paths.root, { recursive: true, force: true });
 });
 
+// 【補足】sources に ['user'] だけを指定したロードでは、プロジェクト設定のソースを取得すらしない
+// （getProjectSettingsSources が呼ばれない）ことを確認する。project は読み取り専用の空扱いになる。
+// その後、指定なしの通常ロードでは初めてプロジェクト設定が読まれる。
 it('keeps an explicit user-only load from acquiring project sources', async () => {
   const service = createCliSettingsService({ environmentPolicy: 'session' });
   const projectDir = join(paths.root, 'user-only-project');
@@ -70,6 +87,15 @@ it('keeps an explicit user-only load from acquiring project sources', async () =
   await service.dispose();
 });
 
+// 【補足】共有キャッシュと独立ビューの関係を段階的に確認する長いテスト。流れ:
+//   1. プロジェクト A / B とユーザー設定を用意し、A をロード（ui.theme は環境変数 ${SHARED_TEST_THEME} = dark で展開）。
+//   2. ディスク上のファイルをすべて書き換え、環境変数も light に変える。
+//   3. B と A（2 回目）をロード → ファイル内容は共有キャッシュのまま（A.md / 11）だが、環境変数の展開はロードごとに
+//      行われるので B の theme は light。各ロード結果は別オブジェクト。
+//   4. A のビューを未信頼にしたり、A の user 設定を書き換えたりしても、他のビューには影響しない。
+//   5. フラグ設定（プロセス全体: setFlagSettingsPath / セッション固有: 第 4 引数）の優先順位を確認。
+//   6. clearSettingsCache() 後のロードで初めてディスクの変更が反映される。
+//   7. 個別ビューの reload() でも最新のディスク内容が読み直される。
 it('shares raw user text across projects while each load produces an independent session snapshot', async () => {
   const service = createCliSettingsService({ environmentPolicy: 'session' });
   const aDir = join(paths.root, '项目 A');
@@ -123,13 +149,19 @@ it('shares raw user text across projects while each load produces an independent
   expect(b.merged.context.fileName).toBe('B.md');
   expect(sameProject.merged.context.fileName).toBe('A.md');
   expect(sameProject.merged.context.discoveryMaxDirs).toBe(11);
+  // 【補足】A のビューだけを未信頼にすると、そのビューのプロジェクト設定は空になるが、同じプロジェクトの
+  // 別ビュー（sameProject）には影響しない。
   a.setTrusted(false);
   expect(a.project.settings).toEqual({});
   expect(sameProject.merged.context.fileName).toBe('A.md');
+  // 【補足】ビューの設定オブジェクトを直接書き換えても、他プロジェクトのビューに漏れない（深いコピーである）ことを確認。
+  // `!` は非 null アサーション（non-null assertion）で、「ここでは undefined でない」とコンパイラに伝える TypeScript の記法。
   a.user.settings.ui!.theme = 'private';
   expect(b.user.settings.ui?.theme).toBe('light');
   const flag = join(paths.root, 'flag.json');
   writeFileSync(flag, JSON.stringify({ context: { fileName: 'FLAG.md' } }));
+  // 【補足】プロセス全体のフラグ設定パスを設定すると、それ以降のロードではフラグ層が最優先になる。
+  // 既にロード済みのビュー（sameProject）は変わらない。
   setFlagSettingsPath(flag);
   const flagged = loadSettingsWithService(aDir, service);
   expect(flagged.merged.context.fileName).toBe('FLAG.md');
@@ -155,6 +187,7 @@ it('shares raw user text across projects while each load produces an independent
     'FLAG.md',
   );
   setFlagSettingsPath(undefined);
+  // 【補足】共有キャッシュを破棄すると、以降のロードで手順 2 で書き換えたディスク内容が反映される。
   clearSettingsCache();
   const cleared = loadSettingsWithService(aDir, service);
   expect(cleared.user.settings.ui?.theme).toBe('physically-changed');
@@ -172,6 +205,7 @@ it('shares raw user text across projects while each load produces an independent
     join(aDir, CONFIG_DIR, 'settings.local.json'),
     JSON.stringify({ context: { discoveryMaxDirs: 33 } }),
   );
+  // 【補足】既存ビューの reload() でも最新内容が読み直される（ユーザー設定 / プロジェクト設定 / ローカル設定すべて）。
   b.reload();
   expect(b.user.settings.ui?.theme).toBe('manually-reloaded');
   sameProject.reload();
@@ -182,6 +216,14 @@ it('shares raw user text across projects while each load produces an independent
   await service.dispose();
 });
 
+// 【補足】ファイル監視（watchChanges）による変更伝播のテスト。A・A（2 つ目のビュー）・B の 3 ビューに
+// onChange（変更通知）と acceptChange（変更を受け入れるかを決めるフック。true で受け入れ）を登録して確認する:
+//   1. ユーザー設定を変更 → 3 ビューすべてに反映され、'userSettings' として 1 回ずつ通知。
+//   2. A のプロジェクト設定を変更 → A の 2 ビューだけに反映され、B は変わらない。
+//   3. B のローカル設定を変更 → B だけに反映される。
+//   4. A 経由でユーザー設定を保存（setValue）→ 他のビューには通知が届くが、書いた本人の A には
+//      自分の書き込みが「外部変更」として跳ね返ってこない（エコーしない）。
+// vi.waitFor() は条件を満たすまで繰り返し評価して待つ関数で、ファイル監視のような非同期の反映を待つのに使う。
 it('watches shared user settings across projects while isolating project and local edits', async () => {
   const service = createCliSettingsService({ environmentPolicy: 'session' });
   const aDir = join(paths.root, '监听项目 A');
@@ -222,6 +264,7 @@ it('watches shared user settings across projects while isolating project and loc
     const aHook = vi.fn(async () => true);
     const sameProjectHook = vi.fn(async () => true);
     const bHook = vi.fn(async () => true);
+    // 【補足】各ビューに監視を登録し、戻り値の停止関数を stops に集めて finally で必ず止める（監視を残すとテストが終わらない）。
     for (const [settings, onChange, acceptChange] of [
       [a, aChange, aHook],
       [sameProject, sameProjectChange, sameProjectHook],
@@ -262,6 +305,7 @@ it('watches shared user settings across projects while isolating project and loc
       { timeout: 8000 },
     );
     expect(b.merged.context.fileName).toBe('B.md');
+    // 【補足】B の acceptChange はユーザー設定の変更時の 1 回だけ呼ばれ、A のプロジェクト設定変更では呼ばれていない。
     expect(bHook).toHaveBeenCalledExactlyOnceWith(
       'user_settings',
       USER_SETTINGS_PATH,
@@ -307,6 +351,10 @@ it('watches shared user settings across projects while isolating project and loc
   }
 });
 
+// 【補足】mutateSettingsFile（旧来の書き込み口）で書き込んだとき、同じファイルを読む UserSettingsSource や
+// プロジェクト / ローカルの設定ソースのキャッシュが無効化され、次の read() で新しい内容が返ることを確認する。
+// 書き込みは comment-json 経由なのでコメント（// retained comment）が保持され、整形（"value": 2）される。
+// 変更なし（false を返す）の書き込みでも、その時点のディスク内容（"value":3）が読み手に反映される。
 it('legacy writers invalidate user and project readers without migrating the write transaction', async () => {
   const root = mkdtempSync(join(tmpdir(), 'user-settings-write-中文 空格-'));
   const service = createCliSettingsService({ environmentPolicy: 'session' });

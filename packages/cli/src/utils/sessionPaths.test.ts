@@ -16,9 +16,19 @@ import {
 } from './sessionPaths.js';
 import type { CommandContext } from '../ui/commands/types.js';
 
+// 【補足】このファイルの役割: sessionPaths.ts の collectSessionPathInfo() / formatSessionPathInfo() の単体テスト。
+// これらは現在のセッションに関係するファイルの場所（セッション ID、会話記録 transcript、
+// デバッグログ、プランファイル、OpenAI 互換 API のリクエストログ）を集めて整形する関数で、
+// packages/cli/src/ui/commands/aboutCommand.ts（/about コマンド）から使われる。
+// Config（設定オブジェクト）は vi.fn() で必要なメソッドだけを持つモックにし、
+// createMockCommandContext() でスラッシュコマンドの実行コンテキストを組み立てる。
+// `as unknown as CommandContext` は部分的なモックを型上だけ CommandContext とみなすための二段キャスト。
+
 describe('sessionPaths', () => {
   let tmpDir: string;
 
+  // 【補足】一時ディレクトリを作り、QWEN_RUNTIME_DIR をその下に向ける。
+  // デバッグログなどの実行時ファイルの場所が開発者のホームに及ばないようにするため。
   beforeEach(async () => {
     tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'session-paths-'));
     vi.stubEnv('QWEN_RUNTIME_DIR', path.join(tmpDir, 'runtime'));
@@ -30,6 +40,8 @@ describe('sessionPaths', () => {
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
+  // 【補足】すべての情報がそろった場合の正常系。OpenAI ログが複数あるとき、ファイル名の時刻が
+  // 最も新しく、かつ context.sessionId が現在のセッションと一致するものを「最新」として表示すること。
   it('collects current session paths and latest matching OpenAI log', async () => {
     const sessionId = '2a25a035-da35-4722-850e-b8aa074bd244';
     const planFilePath = path.join(tmpDir, 'plans', `${sessionId}.md`);
@@ -80,6 +92,7 @@ describe('sessionPaths', () => {
     expect(text).toContain(`Latest for session: ${latestOpenAILog}`);
   });
 
+  // 【補足】ログに sessionId が無く promptId だけがある形式でも、セッションのログとして見つけること。
   it('matches OpenAI logs by promptId when sessionId is absent', async () => {
     const sessionId = '2a25a035-da35-4722-850e-b8aa074bd244';
     const openAILogDir = path.join(tmpDir, 'openai-logs');
@@ -115,6 +128,8 @@ describe('sessionPaths', () => {
     expect(text).toContain(`Latest for session: ${latestOpenAILog}`);
   });
 
+  // 【補足】整形関数単体のテスト。セクション名の後に「: 」、各項目は 2 スペース字下げ、
+  // セクション間は空行で区切る出力形式を固定する。
   it('formats session path sections with indentation and separators', () => {
     const text = formatSessionPathInfo({
       sections: [
@@ -144,6 +159,9 @@ describe('sessionPaths', () => {
     );
   });
 
+  // 【補足】ログファイルが大量にある場合でも、新しい方から最大 100 件だけ読むこと（性能対策）。
+  // 一致するログ（i=0）は 101 件目で読まれないので「none yet」となり、readFile が 100 回に
+  // 制限されていることをスパイ（vi.spyOn）で確認する。
   it('limits OpenAI log JSON scans to recent files', async () => {
     const sessionId = '2a25a035-da35-4722-850e-b8aa074bd244';
     const openAILogDir = path.join(tmpDir, 'openai-logs');
@@ -184,6 +202,8 @@ describe('sessionPaths', () => {
     expect(readFileSpy).toHaveBeenCalledTimes(100);
   });
 
+  // 【補足】ログディレクトリが権限エラー（EACCES）で読めなくても、例外で全体を失敗させず
+  // 他のセッション情報は表示し、ログは「none yet」とすること。
   it('keeps session output when the OpenAI log directory is unreadable', async () => {
     const sessionId = '2a25a035-da35-4722-850e-b8aa074bd244';
     const openAILogDir = path.join(tmpDir, 'openai-logs');
@@ -215,6 +235,7 @@ describe('sessionPaths', () => {
     expect(text).toContain('Latest for session: none yet');
   });
 
+  // 【補足】ログディレクトリが存在しない（ENOENT）場合も同様に、ほかの情報は表示されること。
   it('keeps session output when the OpenAI log directory is missing', async () => {
     const sessionId = '2a25a035-da35-4722-850e-b8aa074bd244';
     const openAILogDir = path.join(tmpDir, 'missing-openai-logs');
@@ -248,6 +269,8 @@ describe('sessionPaths', () => {
     expect(text).toContain('Latest for session: none yet');
   });
 
+  // 【補足】セッション ID が不明（空）なら「unknown」と表示し、ID から導出するパス
+  // （デバッグログ、プランファイル、ログ探索）は調べないこと。readdir / access が呼ばれないことで確認する。
   it('handles an unknown session id without derived path lookups', async () => {
     const openAILogDir = path.join(tmpDir, 'openai-logs');
     const readdirSpy = vi.spyOn(fs, 'readdir');
@@ -286,6 +309,8 @@ describe('sessionPaths', () => {
     expect(accessSpy).not.toHaveBeenCalled();
   });
 
+  // 【補足】デバッグモード無効・OpenAI ログ無効・プランファイル未作成の場合は、
+  // それらの行やセクションを出さないこと（存在しないものを案内しない）。
   it('hides disabled or absent log sections and missing plan files', async () => {
     const sessionId = 'session-id';
     const context = createMockCommandContext({

@@ -24,10 +24,22 @@ import {
 } from './headlessSession.js';
 import { resolveHeadlessResume } from './sessionResume.js';
 
+// 【補足】このファイルの役割: ./headlessSession.ts の HeadlessSession が、--resume（過去セッションの再開）
+// と --fork-session（過去セッションを複製して新しい ID で再開）を扱う際の資源管理を検証する。
+// - 再開候補の読み込みには「同時読み込み数の枠（admission）」があり（core の
+//   services/transcript/resume-read-budget.ts の beginResumeRead）、失敗時に枠を必ず返すこと
+// - フォーク時に先行作成したトランスクリプト・状態ファイル・チェックポイントは、起動が成功するまで
+//   HeadlessSession が所有し、失敗したら削除すること（元セッションのファイルは触らない）
+// openSession / initializeSession / finish は private なので `as unknown as {...}` で型を偽って呼ぶ。
+
+// 【補足】起動準備と再開情報の解決（resolveHeadlessResume）をモックし、各テストで結果を差し替える。
 vi.mock('./startup.js', () => ({ prepareHeadlessSession: vi.fn() }));
 
 vi.mock('./sessionResume.js', () => ({ resolveHeadlessResume: vi.fn() }));
 
+// 【補足】再開候補（resumeCandidate）をスレッドマネージャーの open にそのまま渡し、--resume の
+// 前後空白は除去されること、open が失敗したら読み込み枠（attempt）が中断（aborted）されて
+// 解放されることを確認する。解放されていれば、次の beginResumeRead が短いタイムアウトでも取得できる。
 it('hands the bounded candidate to Manager and releases admission when open fails', async () => {
   const attempt = await beginResumeRead();
   const candidate = { sessionId: 'source', attempt } as ResumeTranscriptResult;
@@ -64,6 +76,13 @@ it('hands the bounded candidate to Manager and releases admission when open fail
   }
 });
 
+// 【補足】フォークで事前作成された成果物（target のトランスクリプト・状態ファイル・チェックポイント）の
+// 後始末を、失敗する段階ごとに検証するパラメータ化テスト:
+// - 'open' / 'afterResponse' で失敗 → 起動未完了なので finish() で成果物を削除
+// - 'shutdown'（初期化と終了処理が失敗）→ 【推測】初期化段階で所有権が移っているため削除しない
+// - 'success' → 正常起動したので成果物は残る
+// いずれの場合も元セッション（source）のファイルは変更されない。
+// Storage.getGlobalConfigDir を一時ディレクトリに向け、実ユーザーの ~/.qwen を汚さない。
 it.each(['open', 'afterResponse', 'shutdown', 'success'])(
   'owns precreated fork artifacts until startup succeeds (%s)',
   async (stage) => {
@@ -175,6 +194,8 @@ it.each(['open', 'afterResponse', 'shutdown', 'success'])(
   },
 );
 
+// 【補足】フォーク先が既に存在するなどで再開情報の解決自体が失敗した場合、その既存ファイルは
+// 自分が作ったものではないので finish() でも削除しない（他人のデータを消さない）ことを確認する。
 it('leaves conflicting preexisting artifacts intact when fork creation rejects', async () => {
   const projectRoot = await fs.mkdtemp(
     path.join(os.tmpdir(), 'fork-conflict-'),

@@ -18,9 +18,21 @@ import {
   buildHookDiagnostics,
   createHookDiagnosticsPublisher,
 } from './hookDiagnostics.js';
+// 【補足】このファイルの役割: hookDiagnostics.ts のユニットテスト。
+//   - buildHookDiagnostics(): フック設定の診断（検証エラー・読み込み失敗）を正しく集め、
+//     元の設定行への参照（hook_ref）を付け、パスやプラグイン名など内部情報を漏らさないこと。
+//   - createHookDiagnosticsPublisher(): start() 後にだけ配信し、セッションごとに分離し、
+//     連続通知をまとめ、失敗しても例外を外に漏らさず次回に再試行し、dispose() で止まること。
+// 本番では thread-manager/thread-session/turn/sessionBroadcast.ts が publisher を使う。
+
+// 【補足】setImmediate のコールバックが走るまで待つヘルパー。publisher は setImmediate で
+// 収集を遅延実行するため、これを await すると「バックグラウンド処理が 1 回分終わった」状態にできる。
 const flushBackground = () => new Promise<void>((resolve) => setImmediate(resolve));
 const disposers: Array<() => void> = [];
 afterEach(() => disposers.splice(0).forEach((dispose) => dispose()));
+// 【補足】テスト用の共通セットアップ。user 設定に command 欠落の不正フックを 1 件持つ Config スタブと、
+// 空の LoadedSettings、初期化済みの HookRegistry を返す。fix() を呼ぶとフック定義が空になり、
+// 次の registry.initialize() で「設定が修復された」状態を再現できる。
 async function fixture() {
   let hooks: unknown = { PreToolUse: [{ hooks: [{ type: 'command' }] }] };
   const settings = {
@@ -61,6 +73,8 @@ async function fixture() {
   };
 }
 describe('static Hook diagnostics', () => {
+  // 【補足】不正なフックは登録されず、HookRegistry 自身の検証結果がそのまま診断として出ること。
+  // また診断の JSON にHookRegistry が内部で使う出所ラベル（filePath の 'user config' など）が含まれないことを確認する。
   it('reuses registry validation without registering invalid hooks', async () => {
     const { config, settings, registry } = await fixture();
     expect(registry.getHooksForEvent('PreToolUse' as never)).toEqual([]);
@@ -78,6 +92,8 @@ describe('static Hook diagnostics', () => {
       JSON.stringify(buildHookDiagnostics(config, settings)),
     ).not.toContain('user config');
   });
+  // 【補足】実行時の検証エラーと、設定読み込み時の回復可能なフィールドエラー（timeout が文字列）の 2 件が、
+  // どちらも同じ元の設定行を指す hook_ref を持つこと。内部の groupIndex などは出力に含めない。
   it('associates registry and recoverable field errors with the original settings row', async () => {
     const { config, settings } = await fixture();
     const original = { type: 'command', timeout: '${INVALID_TIMEOUT}' };
@@ -106,6 +122,7 @@ describe('static Hook diagnostics', () => {
     ).toBe(true);
     expect(JSON.stringify(snapshot)).not.toContain('groupIndex');
   });
+  // 【補足】診断機能の追加で検証規則を厳しくしていないこと（空白だけの command も従来どおり登録できる）の確認。
   it('does not expand validation rules', async () => {
     const { registry } = await fixture();
     expect(() =>
@@ -115,6 +132,9 @@ describe('static Hook diagnostics', () => {
       ),
     ).not.toThrow();
   });
+  // 【補足】user 設定の読み込み拒否・project のフィールドエラー・プラグインのフック読み込み失敗が揃った場合、
+  // readStatus は 'partial' で診断は 4 件（実行時検証 1 + 3）。ただし /private のパスや
+  // プラグイン名 secret-plugin、理由文字列などの機密になり得る情報は一切出力しないこと。
   it('includes field errors and incomplete loads without source details', async () => {
     const { config, settings } = await fixture();
     settings.user.loadRejected = true;
@@ -143,6 +163,12 @@ describe('static Hook diagnostics', () => {
       /private|secret-plugin|secret\/path/,
     );
   });
+  // 【補足】publisher のライフサイクル全体を順に確認する:
+  //   1. start() 前の通知は無視、start() を 2 回呼んでも配信は 1 回（同期ではなく次の setImmediate で）
+  //   2. 別セッション（session-b）の通知では配信しない
+  //   3. 修復後の通知で diagnostics が空・complete になる
+  //   4. failed: true の通知で readStatus が 'failed' になる
+  //   5. dispose() 後は通知が来ても配信しない（合計 3 回のまま）
   it('starts after init, clears fixed issues, isolates sessions, reports failure and unsubscribes', async () => {
     const { config, settings, registry, fix } = await fixture();
     const publish = vi.fn();
@@ -189,6 +215,8 @@ describe('static Hook diagnostics', () => {
     await flushBackground();
     expect(publish).toHaveBeenCalledTimes(3);
   });
+  // 【補足】通知を受けても同期的には設定を読まず、連続した通知（failed → 修復済み）は 1 回の収集にまとめられ、
+  // 最後の状態（complete）だけが配信されること。初期化・再読み込みの呼び出し元を遅らせないための設計の検証。
   it('defers collection and coalesces refreshes to the latest repaired state', async () => {
     const { config, settings, registry, fix } = await fixture();
     const getSettings = vi.fn(() => settings);
@@ -212,6 +240,7 @@ describe('static Hook diagnostics', () => {
     await flushBackground();
     expect(publish).toHaveBeenLastCalledWith(expect.objectContaining({ readStatus: 'failed' }));
   });
+  // 【補足】start() で予約された setImmediate が、実行前の dispose() で取り消されること。
   it('cancels queued work on disposal', async () => {
     const { config, settings } = await fixture();
     const getSettings = vi.fn(() => settings);
@@ -223,6 +252,8 @@ describe('static Hook diagnostics', () => {
     expect(getSettings).not.toHaveBeenCalled();
     expect(publish).not.toHaveBeenCalled();
   });
+  // 【補足】収集（getSettings）または配信（publish）が 1 回だけ例外を投げても start() から例外が漏れず、
+  // 次の通知で再び正常に配信されること。mockImplementationOnce で最初の 1 回だけ失敗させている。
   it.each(['collection', 'publication'])('isolates %s failures and retries on the next refresh', async (stage) => {
     const { config, settings } = await fixture();
     const getSettings = vi.fn(() => settings);

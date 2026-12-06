@@ -177,7 +177,7 @@ describe('layoutRowForEvent', () => {
     // フレーム 12 行・端末 8 行 → アンカーは -4（上 4 行が画面外）→ 4 行分を補正する。
     const node = rootNode(12);
     // terminalRow 7 → 7 - 1 - (-4) = 10.
-    // 端末行 7 → 7 - 1 - (-4) = 10。
+    // 端末行 7 のときは 7 - 1 - (-4) = 10 となる。
     expect(layoutRowForEvent(node, 7, 8)).toBe(10);
   });
 });

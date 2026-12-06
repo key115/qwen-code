@@ -7,6 +7,15 @@
 import { describe, expect, it } from 'vitest';
 import { classifyApiError } from './classify-api-error.js';
 
+// 【補足】このファイルの役割: classify-api-error.ts の単体テスト。
+// classifyApiError() は LLM API のエラーを、フックの StopFailure イベントに渡すエラー種別
+// （'rate_limit' / 'authentication_failed' / 'billing_error' / 'invalid_request' / 'server_error' /
+// 'max_output_tokens' / 'unknown'）に分類する。呼び出し元は ui/hooks/use-llm-stream.ts、
+// acp-integration/session/Session.ts など。ユーザー定義フックはこの種別を見て通知や再試行を判断するため、
+// 分類がずれるとフック側の挙動が変わる。
+// 各種別について「HTTP ステータスコードで判定できるか」と「ステータスが無いときメッセージ文言で判定できるか」の
+// 両方を確認し、最後に未知のエラーと大文字小文字を区別しない照合を確認する。
+
 describe('classifyApiError', () => {
   it('should classify rate limit errors by status code 429', () => {
     expect(classifyApiError({ message: 'error', status: 429 })).toBe(
@@ -38,6 +47,7 @@ describe('classifyApiError', () => {
     );
   });
 
+  // 【補足】403 は一般には「権限なし」だが、この分類では課金/クォータ系（billing_error）として扱う仕様。
   it('should classify billing errors by status code 403', () => {
     expect(classifyApiError({ message: 'error', status: 403 })).toBe(
       'billing_error',
@@ -86,6 +96,7 @@ describe('classifyApiError', () => {
     );
   });
 
+  // 【補足】出力トークン上限（max_tokens）系はステータスコードでは区別できないため、文言だけで判定する。
   it('should classify max output tokens errors by message', () => {
     expect(classifyApiError({ message: 'max_tokens limit reached' })).toBe(
       'max_output_tokens',

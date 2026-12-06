@@ -19,9 +19,22 @@ import {
 } from './diskOutput.js';
 import { runLogger } from '../runLogger.js';
 
+// 【補足】このファイルの役割: シェルコマンド出力の唯一の保持先である TaskOutput（./TaskOutput.ts）の単体テスト。
+// TaskOutput には 2 つのモードがある:
+//   - パイプモード（pipe mode, stdoutToFile=false）: hooks 等の出力を writeStdout()/writeStderr() で
+//     受け取りメモリに溜め、上限を超えたらディスクへ退避（spill）する。
+//   - ファイルモード（file mode, stdoutToFile=true）: bash コマンドの stdout をファイル記述子（fd）経由で
+//     直接ファイルに書かせ、JS 側はファイル末尾（tail）を 1 秒間隔でポーリングして進捗を通知する。
+// 実ファイルを使うため、各テストで一時ディレクトリを作って setTaskOutputDir() で出力先を差し替えている。
+// 関連: ./diskOutput.ts（出力ファイルのパス管理・書き込み）、../fsOperations.ts（tailFile/readFileRange）。
+
 describe('TaskOutput', () => {
   let tmpDir: string;
 
+  // 【補足】各テストごとに独立した一時ディレクトリを出力先にし、テスト間でファイルが混ざらないようにする。
+  // afterEach ではモック・静的レジストリ（ポーリング対象の登録簿）・偽タイマー・出力先設定をすべて元に戻す。
+  // TaskOutput はクラスの static フィールドで状態を共有するため、_resetForTest() を呼ばないと
+  // 前のテストのインスタンスが次のテストのポーリングに残ってしまう。
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-output-test-'));
     setTaskOutputDir(tmpDir);
@@ -36,6 +49,8 @@ describe('TaskOutput', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
+  // 【補足】パイプモード: 出力がメモリに蓄積され、上限超過でディスクへ退避する挙動を確認する。
+  // コンストラクタ引数は (taskId, onProgress, stdoutToFile, maxMemory, onStdout, persistToDisk) の順。
   describe('pipe mode (stdoutToFile=false)', () => {
     it('accumulates stdout in memory', async () => {
       const to = new TaskOutput('pipe-1', null, false);
@@ -58,6 +73,8 @@ describe('TaskOutput', () => {
       expect(to.totalLines).toBe(3);
     });
 
+    // 【補足】onProgress の引数は (lastLines, allLines, totalLines, totalBytes, isIncomplete, exactTotalLines?)。
+    // 分割代入の `[lastLines, , totalLines, totalBytes]` は 2 番目（allLines）を読み飛ばす書き方。
     it('calls onProgress in pipe mode', () => {
       const progressFn = vi.fn();
       const to = new TaskOutput('pipe-4', progressFn, false);
@@ -71,23 +88,28 @@ describe('TaskOutput', () => {
 
     it('spills to disk when exceeding memory limit', async () => {
       // Use a small memory limit for testing
+      // テスト用にメモリ上限を小さく（100 バイト）する（既定は 8MB）
       const to = new TaskOutput('pipe-5', null, false, 100);
       to.writeStdout('a'.repeat(50));
       expect(to.isOverflowed).toBe(false);
-      to.writeStdout('b'.repeat(60)); // Total 110 > 100
+      to.writeStdout('b'.repeat(60)); // Total 110 > 100 （合計 110 バイトで上限 100 を超える）
       expect(to.isOverflowed).toBe(true);
 
       const stdout = await to.getStdout();
       // After overflow, getStdout returns recent lines + truncation notice
+      // 上限超過後の getStdout() は、直近の行と「出力を切り詰めた」旨の通知を返す
       expect(stdout).toContain('Output truncated');
     });
 
+    // 【補足】退避（spill）後は stderr もディスク側にまとめられるため、メモリ上の stderr は空になる。
     it('returns empty stderr after spill', () => {
       const to = new TaskOutput('pipe-6', null, false, 50);
-      to.writeStdout('a'.repeat(60)); // Triggers spill
+      to.writeStdout('a'.repeat(60)); // Triggers spill （ここでディスク退避が発生する）
       expect(to.getStderr()).toBe('');
     });
 
+    // 【補足】persistToDisk=true（第 6 引数）の場合、上限に関係なく最初のチャンクからファイルに書き出す。
+    // stderr は `[stderr] ` 接頭辞付きで同じファイルに混ぜて記録され、onStdout コールバックにも stdout が渡る。
     it('persists pipe-mode stdout and stderr from the first chunk', async () => {
       const onStdout = vi.fn();
       const to = new TaskOutput(
@@ -110,10 +132,14 @@ describe('TaskOutput', () => {
     });
   });
 
+  // 【補足】ファイルモード: 実際の bash では子プロセスが fd 経由でファイルに書くが、
+  // テストでは getTaskOutputPath() が返すパスに手でファイルを書いて、その読み出しを確認する。
   describe('file mode (stdoutToFile=true)', () => {
     it('reads stdout from file', async () => {
       const to = new TaskOutput('file-1', null, true);
       // Manually write to the output file
+      // 出力ファイルに手動で書き込む（子プロセスの書き込みを模擬）
+      // 【補足】ファイル全体を読めた場合 outputFileRedundant=true になる（呼び出し側がファイルを別途参照する必要がない印）。
       const outputPath = getTaskOutputPath('file-1');
       fs.mkdirSync(path.dirname(outputPath), { recursive: true });
       fs.writeFileSync(outputPath, 'file content here');
@@ -123,6 +149,8 @@ describe('TaskOutput', () => {
       expect(to.outputFileRedundant).toBe(true);
     });
 
+    // 【補足】ファイルが無い（ENOENT）場合は例外を投げず「bash output unavailable」を返し、
+    // runLogger.warn に taskId・パス・エラーコードを記録することを確認する。warn はスパイで出力を抑止している。
     it('returns error message when file is missing', async () => {
       const warnSpy = vi
         .spyOn(runLogger, 'warn')
@@ -149,6 +177,7 @@ describe('TaskOutput', () => {
     });
   });
 
+  // 【補足】spillToDisk() はメモリ上限に達していなくても強制的にディスクへ退避させる公開メソッド。
   describe('spillToDisk', () => {
     it('forces spill even when under limit', () => {
       const to = new TaskOutput('spill-1', null, false);
@@ -168,6 +197,9 @@ describe('TaskOutput', () => {
     });
   });
 
+  // 【補足】ファイルモードの進捗ポーリング。TaskOutput は static な共有タイマー 1 本で、
+  // startPolling() された全タスクの出力ファイル末尾（最大 4096 バイト）を 1 秒ごとに読み、onProgress を呼ぶ。
+  // vi.useFakeTimers() で時間を進め（advanceTimersByTimeAsync）、非同期のファイル読み込み完了は vi.waitFor() で待つ。
   describe('polling', () => {
     it('startPolling and stopPolling do not throw', () => {
       const to = new TaskOutput('poll-1', vi.fn(), true);
@@ -178,6 +210,7 @@ describe('TaskOutput', () => {
 
     it('startPolling with no progress callback is a no-op', () => {
       // Create instance to register in registry, but no progress callback
+      // インスタンスは作るが進捗コールバックは渡さない（onProgress が無いのでレジストリにも登録されない）
       new TaskOutput('poll-2', null, true);
       expect(() => TaskOutput.startPolling('poll-2')).not.toThrow();
     });
@@ -186,6 +219,7 @@ describe('TaskOutput', () => {
       expect(() => TaskOutput.startPolling('unknown')).not.toThrow();
     });
 
+    // 【補足】末尾の改行は最終行の終端であって空行ではない。5 行 + 末尾改行のファイルが 6 行と数えられないことを確認する。
     it('does not count a trailing newline as an extra progress line', async () => {
       vi.useFakeTimers();
       const progressFn = vi.fn();
@@ -206,6 +240,11 @@ describe('TaskOutput', () => {
       to.clear();
     });
 
+    // 【補足】setExactLineCounting(true) で厳密な行数カウントを有効にした場合の検証。
+    // tail（4096 バイト）だけでは総行数を推定しかできないため、ファイル全体を差分読みして改行を数える。
+    // 手順: (1) 長い 1 行 + マルチバイト文字の 10 万行 + 改行なしの途中行 'partial' を書く → 100002 行
+    //       (2) 'partial' に続きを追記して行を完結させ、さらに 1 行足す → 100003 行（途中行が二重カウントされない）
+    //       (3) 進捗通知の allLines（引数[1]）は tail の範囲内（4096 バイト以下）に収まる
     it('counts variable-length large output exactly across appended partial lines', async () => {
       vi.useFakeTimers();
       const progress = vi.fn();
@@ -224,6 +263,8 @@ describe('TaskOutput', () => {
       output.clear();
     });
 
+    // 【補足】厳密カウントは既定で無効。無効時は大きなファイルでも readFileRange（全体走査用の範囲読み）を
+    // 一切呼ばないこと（＝ポーリングのコストが tail 読みだけで済むこと）をスパイで確認する。
     it('does not scan file contents for exact counts unless enabled', async () => {
       vi.useFakeTimers();
       const reads = vi.spyOn(fsOperations, 'readFileRange');
@@ -238,6 +279,10 @@ describe('TaskOutput', () => {
       output.clear();
     });
 
+    // 【補足】厳密カウントの 1 回のポーリングあたりの読み込み量に上限（1MiB）があることの検証。
+    // 2MiB のファイルでは 1 回目のポーリングで数え終わらないため、exactTotalLines（引数[5]）は undefined のまま
+    // tail だけ通知し、2 回目で確定値 1024*1024 行を通知する。途中の不完全な合計値を出さないのがポイント。
+    // 最後に厳密カウントを無効へ戻すと、以降は readFileRange が呼ばれず exactTotalLines も undefined になる。
     it('bounds counting per poll and omits partial totals while publishing the tail', async () => {
       vi.useFakeTimers();
       const reads = vi.spyOn(fsOperations, 'readFileRange');
@@ -264,6 +309,8 @@ describe('TaskOutput', () => {
       output.clear();
     });
 
+    // 【補足】先頭の空行は 1 行として数える（合計 6 行）一方、lastLines は末尾 5 行だけを返すことを確認する。
+    // 逆方向スキャンの実装で先頭改行の扱いが漏れやすいための回帰テスト。
     it('counts a leading blank line and still returns only the last five lines', async () => {
       vi.useFakeTimers();
       const progressFn = vi.fn();
@@ -288,6 +335,7 @@ describe('TaskOutput', () => {
     });
   });
 
+  // 【補足】出力ファイルの削除。存在しないファイルの削除でも例外にならない（冪等）ことを確認する。
   describe('deleteOutputFile', () => {
     it('deletes the output file', async () => {
       const to = new TaskOutput('del-1', null, true);

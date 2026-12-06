@@ -22,10 +22,26 @@ import {
 } from './statsDataService.js';
 import { buildCurrentSessionRecord } from '../components/StatsDialog.js';
 
+// 【補足】このファイルの役割: `/stats` 用の loadStatsData()（./statsDataService.ts）が、
+// 「永続化されていないセッション」の利用量をトランスクリプト（セッションの JSONL 記録）から再構築し、
+// 既存の利用履歴（usage_record.jsonl）やトークン台帳（usage/token-usage-YYYY-MM.jsonl）と
+// 二重計上せずに合算できるかを、実ファイルを使って検証する結合テスト。
+// 仕組み:
+//   - 一時ディレクトリを作り、環境変数 QWEN_HOME / QWEN_RUNTIME_DIR をそこへ向けて本物の保存先を汚さない。
+//   - セッション A は persistSessionUsage() で永続化（100 トークン）、セッション B はトランスクリプトだけ
+//     （ui_telemetry に api_response 1 件・1000 トークン）を置く。
+//   - core 側のキャッシュ（再生キャッシュ・台帳キャッシュ）はテスト間で毎回リセットする。
+// 主な関連実装: packages/core/src/services/usageHistoryService.ts（loadUsageHistory / persistSessionUsage）、
+// packages/cli/src/ui/components/StatsDialog.tsx（buildCurrentSessionRecord: 実行中セッションのサマリ生成）。
+
+// 【補足】A: 永続化済みのセッション ID、B: トランスクリプトだけが残る（未永続化の）セッション ID。
+// previous は書き換える前の環境変数を退避して afterEach で戻すための変数。
 const A = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
 const B = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
 let previous: { qwenHome?: string; runtimeDir?: string };
 
+// 【補足】指定トークン数・リクエスト 1 件・ツール呼び出し 2 件を持つ最小のセッションメトリクスを作るヘルパー。
+// 必要なフィールドだけ埋めて `as unknown as SessionMetrics` で型を合わせている（テスト用の簡略化）。
 const metrics = (tokens: number): SessionMetrics =>
   ({
     models: {
@@ -51,6 +67,10 @@ const metrics = (tokens: number): SessionMetrics =>
     files: { totalLinesAdded: 0, totalLinesRemoved: 0 },
   }) as unknown as SessionMetrics;
 
+// 【補足】セッションのトランスクリプト JSONL を作る。中身は 2 時間前に開始した
+// ユーザー発話 → ui_telemetry（API 応答 1 件・入力 1000 トークン） → アシスタント応答 の 3 レコード。
+// loadUsageHistory はこの ui_telemetry を再生（replay）して利用量を復元する。
+// chatsDir を省略すると QWEN_HOME/projects/main/chats に置く。
 function seedTranscript(
   home: string,
   chatsDir?: string,
@@ -142,6 +162,7 @@ describe('stats cross-session transcript reconstruction', () => {
     fs.rmSync(home, { recursive: true, force: true });
   });
 
+  // 【補足】永続化済み A（100）と、トランスクリプトから復元した B（1000）が合算されること（計 1100 トークン・2 セッション）。
   it('restores a non-persisted session alongside existing usage', () => {
     const pending = async () => {
       const data = await loadStatsData('all', undefined, B);
@@ -160,6 +181,7 @@ describe('stats cross-session transcript reconstruction', () => {
     });
   });
 
+  // 【補足】履歴レコードから runScoped を消して「古い形式の累積レコード」にしても、B の復元結果と正しく合算されることを確認。
   it('preserves a non-persisted session beside cumulative history', async () => {
     const history = path.join(home, 'usage_record.jsonl');
     const record = JSON.parse(fs.readFileSync(history, 'utf8'));
@@ -173,6 +195,9 @@ describe('stats cross-session transcript reconstruction', () => {
     expect(data.report.totalRequests).toBe(2);
   });
 
+  // 【補足】同じセッション ID のトランスクリプトが 2 つのプロジェクト（/project/a, /project/b）にある場合でも
+  // 別々に復元（1000 + 1000）し、さらにトランスクリプトと結び付かない台帳行（100）も加えて計 2100 になることを確認。
+  // vi.useFakeTimers({ toFake: ['Date'] }) は Date だけを偽装し、setTimeout 等は本物のままにする。
   it('keeps same-root project transcripts distinct from an unjoined ledger', async () => {
     const isolatedHome = path.join(home, 'same-root-projects');
     vi.useFakeTimers({ toFake: ['Date'] });
@@ -234,6 +259,8 @@ describe('stats cross-session transcript reconstruction', () => {
     }
   });
 
+  // 【補足】永続化済みレコード（transcriptRebuild として記録済み）がある「高速経路」でも、
+  // 各プロジェクトのレコードの所有関係が保たれ、未結合の台帳行も加えて計 350（100 + 200 + 50）になることを確認。
   it('keeps transcript ownership on the persisted fast path', async () => {
     const isolatedHome = path.join(home, 'persisted-transcript-scope');
     const originalHome = process.env['HOME'];
@@ -321,6 +348,9 @@ describe('stats cross-session transcript reconstruction', () => {
     }
   });
 
+  // 【補足】実行中のセッション（currentSession）にトランスクリプトがまだ無くても、requestExecutionIds で
+  // 台帳行と結び付けて二重計上しない（100 トークン・1 リクエスト）ことを確認。
+  // buildCurrentSessionRecord(...)! の `!` は「null でない」とコンパイラに伝える非 null アサーション。
   it('keeps the active session joined to its ledger without a transcript', async () => {
     const isolatedHome = path.join(home, 'active-missing-transcript');
     const originalHome = process.env['HOME'];
@@ -391,6 +421,8 @@ describe('stats cross-session transcript reconstruction', () => {
     }
   });
 
+  // 【補足】同じセッション ID でもプロジェクト A の履歴（1000）とプロジェクト B で実行中の分（100）は別物として
+  // 合算されること、loadUsageHistory を B のルートで呼んでも A の履歴が返ることを確認。
   it('keeps another project history beside the active session ledger', async () => {
     const isolatedHome = path.join(home, 'active-project-isolation');
     const previousHome = process.env['HOME'];
@@ -487,6 +519,8 @@ describe('stats cross-session transcript reconstruction', () => {
     }
   });
 
+  // 【補足】実行中の run（5 トークン）だけを足し、過去のトークン数を書き換えない（1105）こと。
+  // また /stats を開いただけでは usage_record.jsonl に新しいレコードが書き込まれない（A のみ）ことも確認。
   it('adds only the current run without rewriting historical tokens', async () => {
     const live = buildCurrentSessionRecord(
       B,
@@ -509,6 +543,8 @@ describe('stats cross-session transcript reconstruction', () => {
     expect(records.map((record) => record.sessionId)).toEqual([A]);
   });
 
+  // 【補足】前期間比（delta）の計算でも実行中セッションの ID を使って台帳行を正しく振り分けることを確認。
+  // 2026-06-16 を「今日」とし、'week' 範囲で直前の同じ長さの期間と比べる。期待値 -50 はトークン数の変化率（%）。
   it('uses the active session identity in the completed-window delta', async () => {
     const isolatedHome = path.join(home, 'active-delta-proof');
     const previousHome = process.env['HOME'];
@@ -604,6 +640,8 @@ describe('stats cross-session transcript reconstruction', () => {
     }
   });
 
+  // 【補足】既知のプロジェクトのトランスクリプトは直接パスで開き、projects ディレクトリ全体を列挙（readdirSync）しないこと、
+  // 2 回目の呼び出しではキャッシュにより再オープンしない（open は合計 2 回）ことを spy で確認する性能テスト。
   it('keeps multiple verified project directories out of the discovery path', async () => {
     const otherSession = 'cccccccc-cccc-cccc-cccc-cccccccccccc';
     const otherRoot = path.join(home, 'second-project');
@@ -646,6 +684,8 @@ describe('stats cross-session transcript reconstruction', () => {
     }
   });
 
+  // 【補足】projectRoot（ワークスペースのルート）が渡されれば、ディレクトリ列挙を一切せずに結果を出せること、
+  // 2 回呼んでも結果が同じで、履歴ファイルに書き込みが発生しないことを確認。
   it('uses a supplied workspace root without enumerating projects', async () => {
     const live = buildCurrentSessionRecord(
       B,

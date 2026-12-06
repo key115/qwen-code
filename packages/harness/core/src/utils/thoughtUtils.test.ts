@@ -8,7 +8,16 @@
 import { describe, it, expect } from 'vitest';
 import { parseThought } from './thoughtUtils.js';
 
+// 【補足】このファイルの役割: ./thoughtUtils.ts の parseThought() の単体テスト。
+// LLM の思考（thought / reasoning）テキストは `**件名** 本文` のような Markdown 形式で届くことが多い。
+// parseThought() は最初の `**...**` を件名（subject）として取り出し、残りを説明（description）として返す。
+// UI 側（packages/harness/cli/src/ui/utils/assistantStreamProjection.ts など）で思考の見出し表示に使われる。
+
 describe('parseThought', () => {
+  // 【補足】it.each はテーブル駆動テスト（JUnit の @ParameterizedTest に相当）。配列の各要素で 1 ケースずつ実行し、
+  // テスト名の `$name` は各要素の name プロパティで置き換えられる。
+  // 押さえている仕様: 前後の空白は除去 / 件名だけ・説明だけの入力 / 複数の `**` は最初の 1 組だけ件名扱い /
+  // 件名の前後の文章は連結して説明にする / 閉じていない `**` や空の `****` は件名なしとして扱う。
   it.each([
     {
       name: 'a standard thought with subject and description',

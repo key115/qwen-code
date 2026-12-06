@@ -12,6 +12,12 @@ import {
   resolveNpmRipgrepBinary,
 } from './ripgrep.js';
 
+// 【補足】このファイルの役割: ripgrep.ts のうち、npm パッケージ経由で配布される rg バイナリを探す
+// getNpmRipgrepPackageName() / resolveNpmRipgrepBinary() のテスト。
+// rg は OS・CPU ごとに別の npm パッケージ（例: <ブランド名>-ripgrep-linux-x64）として
+// optionalDependencies で配布される想定で、実行中のプラットフォームに合うパッケージを解決する。
+// ripgrep.ts 内で rg コマンドの場所を決める処理から呼ばれる。
+// 依存注入（resolvePackage / fileExists を引数で受け取る）により、実ファイルなしでテストできる。
 describe('npm ripgrep package resolution', () => {
   it.each([
     ['darwin', 'arm64'],
@@ -26,6 +32,7 @@ describe('npm ripgrep package resolution', () => {
     );
   });
 
+  // 【補足】未対応の組み合わせ（FreeBSD、32bit Linux など）では存在しないパッケージ名を作らず null。
   it('does not invent packages for unsupported targets', () => {
     expect(getNpmRipgrepPackageName('freebsd', 'x64')).toBeNull();
     expect(getNpmRipgrepPackageName('linux', 'ia32')).toBeNull();
@@ -61,6 +68,8 @@ describe('npm ripgrep package resolution', () => {
     );
   });
 
+  // 【補足】optionalDependencies はインストールされないことがあるため、解決失敗（MODULE_NOT_FOUND）時は
+  // 例外を投げずに null を返し、呼び出し側が別の rg（システムの rg など）を探せるようにする。
   it('returns null when the optional dependency is absent', () => {
     expect(
       resolveNpmRipgrepBinary(
