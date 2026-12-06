@@ -50,9 +50,22 @@ import {
 } from '../codemode/types.js';
 import { textContract } from '../codemode/contracts.js';
 
+// 【補足】このファイルの役割: エージェントが呼び出す「ツール（Tool Calling の実体）」の共通基盤。
+// - ToolInvocation / BaseToolInvocation: 検証済み引数で 1 回分の実行を表すオブジェクト
+// - ToolBuilder / DeclarativeTool / BaseDeclarativeTool: ツール定義（名前・説明・JSON Schema）と
+//   「モデルからの生の引数を検証して ToolInvocation を作る」build() を提供する抽象基底クラス
+// - ToolResult: ツール実行結果（LLM に返す llmContent と UI 表示用 returnDisplay など）
+// - 各ツール固有の表示用結果型（GrepResult, FileWriteResult など）と型ガード関数、Kind 列挙
+// read-file.ts / shell.ts / write-file.ts / web-fetch.ts など全ツールがここを継承・参照し、
+// tool-executor/ 配下の実行系（hooks・権限確認・結果の切り詰め）がこの型を前提に動く。
+// Java で言えば「Tool インターフェース + テンプレートメソッドの抽象クラス + DTO 群」の集合。
+
+// 【補足】既定の「露出ヒント」なし。Object.freeze で不変にし、全インスタンスで共有する。
 const NO_EXPOSURE_HINTS: ToolExposureHints = Object.freeze({});
 
 // Re-export enhanced types for convenient access
+// 便利に参照できるよう、拡張された型をここから再エクスポートする
+// （利用側は tool-types.ts ではなく tools.ts から import できる）。
 export type {
   PermissionDecision,
   InterruptBehavior,
@@ -63,12 +76,24 @@ export type {
 /**
 /**
  * Supported decisions for forcing tool execution behavior.
+ *
+ * 日本語
+ * ツール実行の振る舞いを強制するときに指定できる判定値。
+ * 'allow'＝許可、'deny'＝拒否、'ask_user'＝ユーザーに確認する。
+ * 【補足】TypeScript の文字列リテラルのユニオン型で、Java の enum に近い役割を持つ。
+ * （1 行目の重複した `/**` は元ソースのまま。JSDoc 内の単なるテキストとして扱われる）
  */
 export type ForcedToolDecision = 'allow' | 'deny' | 'ask_user';
 
 /**
  * Options bag for tool execution, replacing positional parameters that are
  * only relevant to specific tool types.
+ *
+ * 日本語
+ * ツール実行時のオプションをまとめたオブジェクト。特定のツール種別にしか関係しない
+ * 引数を位置引数で並べる代わりに、ここに詰めて渡す。
+ * 【補足】shellExecutionConfig はシェル系ツール用の実行設定、setExecutionIdCallback は
+ * バックグラウンド実行の ID（pid 等）を呼び出し側へ通知するためのコールバック。
  */
 export interface ExecuteOptions {
   shellExecutionConfig?: ShellExecutionConfig;
@@ -78,6 +103,14 @@ export interface ExecuteOptions {
 /**
  * Represents a validated and ready-to-execute tool call.
  * An instance of this is created by a `ToolBuilder`.
+ *
+ * 日本語
+ * 検証済みで、すぐ実行できる状態のツール呼び出しを表す。
+ * このインスタンスは `ToolBuilder`（の build()）によって生成される。
+ * 【補足】「ツール定義（DeclarativeTool）」と「1 回分の呼び出し（ToolInvocation）」を分ける設計。
+ * モデルが同じツールを何度呼んでも、呼び出しごとに別の Invocation が作られ、
+ * 権限確認 → hooks → execute() の流れで tool-executor 側から使われる。
+ * ジェネリクス TParams はツール引数の型、TResult は実行結果の型（Java の <P, R> と同様）。
  */
 export interface ToolInvocation<
   TParams extends object,
@@ -85,53 +118,86 @@ export interface ToolInvocation<
 > {
   /**
    * The validated parameters for this specific invocation.
+   *
+   * 日本語
+   * この呼び出しに対する検証済みの引数。
    */
   params: TParams;
 
   /** 注册或构建时固定的所属插件名，不从工具名称或执行中的插件列表推断。 */
+  // （上の中国語コメントの訳）登録時またはビルド時に確定した所属プラグイン名。
+  // ツール名や実行中のプラグイン一覧から推測した値ではない。
   readonly pluginName?: string;
   readonly pluginMarketplace?: Readonly<PluginMarketplaceMetadata>;
 
   /**
    * Reads attribution captured from the actual subagent target at build time.
    *
+   * 日本語
+   * build 時に実際のサブエージェント（subagent）呼び出し先から取得した帰属情報を読み出す。
+   * 【補足】hooks（SubagentStart など）に「どのサブエージェント／どのプラグイン由来か」を
+   * 渡すために使う。Agent ツール系だけが実装するオプショナルメソッド（`?()`）。
+   *
    * @returns An independent copy of the canonical target and plugin attribution,
    * or undefined when no subagent attribution is available.
+   * （正規化された呼び出し先とプラグイン帰属情報の独立したコピー。帰属情報が無ければ undefined）
    */
   getSubagentHookContext?(): SubagentHookContext | undefined;
 
   /**
    * Gets a pre-execution description of the tool operation.
    *
-   * @returns A markdown string describing what the tool will do.
+   * 日本語
+   * 実行前に「このツールが何をするか」の説明を返す（権限確認ダイアログ等に表示）。
+   *
+   * @returns A markdown string describing what the tool will do.（ツールの動作を説明する Markdown 文字列）
    */
   getDescription(): string;
 
   /**
    * Gets a clean title for display in the UI (e.g. the raw command without metadata).
    * If not implemented, the UI may fall back to getDescription().
-   * @returns A string representing the tool call title.
+   *
+   * 日本語
+   * UI 表示用の簡潔なタイトルを返す（例: メタ情報を除いたコマンド文字列そのもの）。
+   * 未実装なら UI は getDescription() にフォールバックすることがある。
+   * @returns A string representing the tool call title.（ツール呼び出しのタイトル文字列）
    */
   getDisplayTitle?(): string;
 
   /**
    * Gets conversational explanation or secondary metadata.
-   * @returns A string representing the explanation, or undefined.
+   *
+   * 日本語
+   * 会話的な説明文、または補助的なメタ情報を返す。
+   * @returns A string representing the explanation, or undefined.（説明文字列、または undefined）
    */
   getExplanation?(): string;
 
   /**
    * Determines what file system paths the tool will affect.
-   * @returns A list of such paths.
+   *
+   * 日本語
+   * このツールが影響を与えるファイルシステム上のパスを返す。
+   * 【補足】IDE 連携や UI でのファイル表示、権限判定の対象パスとして使われる。
+   * @returns A list of such paths.（該当パスの一覧）
    */
   toolLocations(): ToolLocation[];
 
   /**
    * Executes the tool with the validated parameters.
-   * @param signal AbortSignal for tool cancellation.
-   * @param updateOutput Optional callback to stream output.
+   *
+   * 日本語
+   * 検証済み引数でツールを実行する。
+   * 【補足】signal（AbortSignal）はユーザーの Esc 等によるキャンセル通知。長い処理は
+   * signal.aborted を確認して早期終了する必要がある。updateOutput は実行中の途中経過
+   * （シェル出力など）を UI にストリーミングするためのコールバック。
+   * @param signal AbortSignal for tool cancellation.（ツールキャンセル用の中断シグナル）
+   * @param updateOutput Optional callback to stream output.（出力をストリーミングする任意のコールバック）
    * @param setExecutionIdCallback Optional callback for tools that expose a background execution handle.
-   * @returns Result of the tool execution.
+   * （バックグラウンド実行ハンドルを公開するツール向けの任意コールバック。
+   * 【注意: 実装との差異】実際のシグネチャでは options.setExecutionIdCallback として渡される）
+   * @returns Result of the tool execution.（ツール実行結果）
    */
   execute(
     signal: AbortSignal,
@@ -146,8 +212,15 @@ export interface ToolInvocation<
    * The default implementation in BaseToolInvocation delegates to
    * execute(signal, updateOutput, options) for backward compatibility.
    *
-   * @param ctx Unified execution context.
-   * @returns Result of the tool execution.
+   * 日本語
+   * 統一された実行コンテキスト（ToolUseContext）を使ってツールを実行する。
+   * executeToolWithHooks から呼ばれる推奨エントリポイント。BaseToolInvocation の
+   * 既定実装は後方互換のため execute(signal, updateOutput, options) に委譲する。
+   * 【補足】ToolUseContext には signal / updateOutput / options に加え、セッション状態など
+   * 追加情報が入っているため、新しいツールはこちらをオーバーライドすると便利。
+   *
+   * @param ctx Unified execution context.（統一実行コンテキスト）
+   * @returns Result of the tool execution.（ツール実行結果）
    */
   executeWithContext?(ctx: ToolUseContext): Promise<TResult>;
 
@@ -158,6 +231,14 @@ export interface ToolInvocation<
    * Return an error ToolResult to stop the invocation, or undefined to
    * continue. Execution must still re-check mutable preconditions after
    * permission is granted.
+   *
+   * 日本語
+   * hooks・ポリシー判定・ユーザー確認より前に、実行時の前提条件を任意で検証する。
+   * エラーの ToolResult を返すと呼び出しを中止、undefined を返すと続行する。
+   * ただし権限が付与された後も、変化しうる前提条件は実行時に再チェックしなければならない。
+   * 【補足】例: 「ファイルが存在しない」なら確認ダイアログを出す前に失敗させ、無駄な確認を防ぐ。
+   * 確認待ちの間にファイルが変わることもあるので、execute() 側での再確認も必要
+   * （TOCTOU: 検査時と使用時の食い違い対策）。
    */
   validateBeforePermission?(ctx: ToolUseContext): Promise<TResult | undefined>;
 }
@@ -170,6 +251,14 @@ export interface ToolInvocation<
  * with existing types (ExecutingToolCall.pid, ExecutionHandle.pid, etc.).
  * A future rename to `executionId` is planned once the codebase is fully
  * migrated — not done in this PR to keep the diff focused on the abstraction.
+ *
+ * 日本語
+ * ツールがバックグラウンド実行のメタ情報を CLI の UI に伝えるための構造化ペイロード。
+ * 注意: 既存の型（ExecutingToolCall.pid, ExecutionHandle.pid など）との一貫性のため、
+ * 当面は `pid` を正式な識別子として使う。コードベースの移行が完了したら `executionId` への
+ * リネームを予定しているが、抽象化に差分を集中させるためこの PR では行っていない。
+ * 【補足】`extends Record<string, unknown>` により、ToolResult.data（任意のキー/値）に
+ * そのまま格納できる。
  */
 export interface BackgroundExecutionData extends Record<string, unknown> {
   pid?: number;
@@ -179,6 +268,9 @@ export interface BackgroundExecutionData extends Record<string, unknown> {
   totalBytes?: number;
 }
 
+// 【補足】型ガード（type guard）関数。戻り値型 `data is X` は「true を返したら呼び出し側で
+// data を X 型として扱ってよい」とコンパイラに伝える TypeScript 固有の構文
+// （Java の instanceof + キャストを 1 つにまとめたもの）。各フィールドは「無いか、正しい型か」を確認する。
 export function isBackgroundExecutionData(
   data: unknown,
 ): data is BackgroundExecutionData {
@@ -204,6 +296,13 @@ export function isBackgroundExecutionData(
 
 /**
  * A convenience base class for ToolInvocation.
+ *
+ * 日本語
+ * ToolInvocation を実装するための便利な基底クラス。
+ * 【補足】getDisplayTitle / getExplanation / toolLocations / executeWithContext の既定実装を持ち、
+ * サブクラスは getDescription() と execute() だけ実装すればよい。コンストラクタ引数の
+ * `readonly params` のように引数に修飾子を付けると、同名のフィールド宣言と代入を
+ * 同時に行う（TypeScript の parameter properties。Java ではフィールド宣言＋代入が別途必要）。
  */
 export abstract class BaseToolInvocation<
   TParams extends object,
@@ -238,11 +337,13 @@ export abstract class BaseToolInvocation<
     options?: ExecuteOptions,
   ): Promise<TResult>;
 
-  /** Execute with unified context; delegates to execute() by default. */
+  /** Execute with unified context; delegates to execute() by default. （統一コンテキストで実行する。既定では execute() に委譲） */
   executeWithContext(ctx: ToolUseContext): Promise<TResult> {
     return this.execute(ctx.signal, ctx.updateOutput, ctx.options);
   }
 
+  // 【補足】JSON.stringify() 時に呼ばれる。ログ・テレメトリに引数だけを出し、
+  // 内部参照（設定オブジェクト等）を直列化しないようにする。
   toJSON() {
     return {
       params: this.params,
@@ -252,11 +353,19 @@ export abstract class BaseToolInvocation<
 
 /**
  * A type alias for a tool invocation where the specific parameter and result types are not known.
+ *
+ * 日本語
+ * 引数型・結果型を特定しないツール呼び出しの型エイリアス（Java の `ToolInvocation<?, ?>` 相当）。
  */
 export type AnyToolInvocation = ToolInvocation<object, ToolResult>;
 
 /**
  * Interface for a tool builder that validates parameters and creates invocations.
+ *
+ * 日本語
+ * 引数を検証し、ToolInvocation（呼び出しオブジェクト）を生成する「ツールビルダー」のインターフェース。
+ * 【補足】ツールレジストリに登録されるのはこの形のオブジェクト。モデルに見せる schema と、
+ * モデル応答の functionCall 引数から実行オブジェクトを作る build() を持つ。
  */
 export interface ToolBuilder<
   TParams extends object,
@@ -264,55 +373,86 @@ export interface ToolBuilder<
 > {
   /**
    * The internal name of the tool (used for API calls).
+   *
+   * 日本語
+   * ツールの内部名（API 呼び出し＝モデルの function calling で使う名前）。
    */
   name: string;
 
   /**
    * The user-friendly display name of the tool.
+   *
+   * 日本語
+   * ユーザー向けの表示名。
    */
   displayName: string;
 
   /**
    * Description of what the tool does.
+   *
+   * 日本語
+   * ツールが何をするかの説明（モデルに提示され、ツール選択の判断材料になる）。
    */
   description: string;
 
   /**
    * The kind of tool for categorization and permissions
+   *
+   * 日本語
+   * 分類と権限判定に使うツール種別（Kind）。
    */
   kind: Kind;
 
   /**
    * Function declaration schema from @google/genai.
-   * @param modelId Optional model identifier to get a model-specific schema.
+   *
+   * 日本語
+   * @google/genai の FunctionDeclaration 形式のスキーマ（名前・説明・引数の JSON Schema）。
+   * @param modelId Optional model identifier to get a model-specific schema.（モデル固有のスキーマを得るための任意のモデル ID）
    */
   getSchema(modelId?: string): FunctionDeclaration;
 
   /**
    * Function declaration schema for the default model.
-   * @deprecated Use getSchema(modelId) for model-specific schemas.
+   *
+   * 日本語
+   * 既定モデル向けの FunctionDeclaration スキーマ。
+   * @deprecated Use getSchema(modelId) for model-specific schemas.（非推奨。モデル固有スキーマには getSchema(modelId) を使う）
    */
   readonly schema: FunctionDeclaration;
 
   /**
    * Whether the tool's output should be rendered as markdown.
+   *
+   * 日本語
+   * ツール出力を Markdown として描画するかどうか。
    */
   isOutputMarkdown: boolean;
 
   /**
    * Whether the tool supports live (streaming) output.
+   *
+   * 日本語
+   * 実行中のライブ（ストリーミング）出力に対応しているかどうか。
    */
   canUpdateOutput: boolean;
 
   /**
    * Whether the tool is read-only (has no side effects).
+   *
+   * 日本語
+   * 読み取り専用（副作用なし）かどうか。
    */
   isReadOnly: boolean;
 
   /**
    * Validates raw parameters and builds a ready-to-execute invocation.
-   * @param params The raw, untrusted parameters from the model.
+   *
+   * 日本語
+   * 生の引数を検証し、すぐ実行できる呼び出しオブジェクトを組み立てる。
+   * @param params The raw, untrusted parameters from the model.（モデルから来た、信頼できない生の引数）
    * @returns A valid `ToolInvocation` if successful. Throws an error if validation fails.
+   * （成功時は有効な `ToolInvocation`。検証に失敗したら例外を投げる）
    */
   build(params: TParams): ToolInvocation<TParams, TResult>;
 }
@@ -320,6 +460,12 @@ export interface ToolBuilder<
 /**
  * New base class for tools that separates validation from execution.
  * New tools should extend this class.
+ *
+ * 日本語
+ * 検証と実行を分離したツールの（新方式の）基底クラス。新しいツールはこのクラスを継承すること。
+ * 【補足】実際にはさらに下の BaseDeclarativeTool（JSON Schema 検証付き build() を持つ）を
+ * 継承するツールが大半。ここでは並行実行可否・破壊的操作か・中断時挙動・自動モード分類器への
+ * 入力など、tool-executor や権限システムが参照する「ツールの性質」の既定値を定義する。
  */
 export abstract class DeclarativeTool<
   TParams extends object,
@@ -330,9 +476,13 @@ export abstract class DeclarativeTool<
   declare readonly mcpMarketplace?: Readonly<McpMarketplaceMetadata>;
 
   /** How a script receives this tool's result; scripts get the model's text unless a tool projects structure. */
+  // スクリプトがこのツールの結果をどう受け取るか。ツールが構造化データを提供しない限り、
+  // スクリプトはモデル向けのテキストを受け取る。
+  // 【補足】CodeMode（モデルが書いたスクリプトからツールを呼ぶ仕組み、codemode/ 配下）向けの契約。
   get programmatic(): ProgrammaticContract {
     return textContract;
   }
+  // 【補足】CodeMode でツールをどう見せるかのヒント。既定は空（特別扱いなし）。
   get exposureHints(): ToolExposureHints {
     return NO_EXPOSURE_HINTS;
   }

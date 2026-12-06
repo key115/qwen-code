@@ -817,6 +817,10 @@ describe('memoryDiscovery', () => {
       expect(result.files[0].content).toBe('Subdir content');
     });
 
+    // 【補足】gemini.md と GEMINI.md がハードリンク（同じ inode＝同一の実体ファイル）の場合、
+    // ファイル名が違っても 1 回だけ読み込むことを確認する。大文字小文字を区別しない
+    // ファイルシステム（macOS/Windows）で同じ内容がプロンプトに二重に入るのを防ぐため。
+    // ハードリンクが作れない環境（別デバイス EXDEV、既に同一ファイル扱いの EEXIST）ではテストを打ち切る。
     it('should deduplicate files in JIT memory loading (same inode)', async () => {
       const rootDir = await createEmptyDir(path.join(testRootDir, 'jit_root'));
       await createEmptyDir(path.join(rootDir, '.git'));
@@ -865,9 +869,12 @@ describe('memoryDiscovery', () => {
         await fsPromises.unlink(geminiFileLink);
       } catch {
         // ignore cleanup errors
+        // 後片付け時のエラーは無視する
       }
     });
 
+    // 【補足】信頼済みルートが入れ子（outer と inner）の場合、ターゲットを含む最も深いルート（inner）を
+    // 起点に選び、そこから Git ルート（outer）まで遡るので両方の AGENTS.md が見つかる。
     it('should use the deepest trusted root when multiple nested roots exist', async () => {
       const outerRoot = await createEmptyDir(path.join(testRootDir, 'outer'));
       await createEmptyDir(path.join(outerRoot, '.git'));
@@ -891,11 +898,16 @@ describe('memoryDiscovery', () => {
 
       // Traversal goes from innerRoot (deepest trusted root) up to outerRoot
       // (git root), so both files are found.
+      //
+      // 日本語
+      // 探索は innerRoot（最も深い信頼済みルート）から outerRoot（Git ルート）まで遡るため、
+      // 両方のファイルが見つかる。
       expect(result.files).toHaveLength(2);
       expect(result.files.find((f) => f.path === innerMemory)).toBeDefined();
       expect(result.files.find((f) => f.path === outerMemory)).toBeDefined();
     });
 
+    // 【補足】targetPath がファイルなら、その親ディレクトリを探索の起点にする（fs.stat で判定）。
     it('should resolve file target to its parent directory for traversal', async () => {
       const rootDir = await createEmptyDir(
         path.join(testRootDir, 'jit_file_resolve'),
@@ -904,6 +916,7 @@ describe('memoryDiscovery', () => {
       const subDir = await createEmptyDir(path.join(rootDir, 'src'));
 
       // Create the target file so fs.stat can identify it as a file
+      // fs.stat がファイルと判定できるよう、対象ファイルを実際に作成しておく
       const targetFile = await createTestFile(
         path.join(subDir, 'app.ts'),
         'const x = 1;',
@@ -921,11 +934,14 @@ describe('memoryDiscovery', () => {
       );
 
       // Should find the GEMINI.md in the same directory as the file
+      // ファイルと同じディレクトリにある GEMINI.md（ここでは DEFAULT_CONTEXT_FILENAME）が見つかるはず
       expect(result.files).toHaveLength(1);
       expect(result.files[0].path).toBe(subDirMemory);
       expect(result.files[0].content).toBe('Src context rules');
     });
 
+    // 【補足】まだ存在しないファイル（write_file で新規作成する直前など）でも、
+    // 親ディレクトリを起点に JIT メモリを読み込めること。stat が失敗しても例外にしない。
     it('should handle non-existent file target by using parent directory', async () => {
       const rootDir = await createEmptyDir(
         path.join(testRootDir, 'jit_nonexistent'),
@@ -934,6 +950,7 @@ describe('memoryDiscovery', () => {
       const subDir = await createEmptyDir(path.join(rootDir, 'src'));
 
       // Target file does NOT exist (e.g. write_file creating a new file)
+      // 対象ファイルは存在しない（例: write_file ツールが新規ファイルを作成する場合）
       const targetFile = path.join(subDir, 'new-file.ts');
 
       const subDirMemory = await createTestFile(
@@ -952,6 +969,9 @@ describe('memoryDiscovery', () => {
       expect(result.files[0].content).toBe('Rules for new files');
     });
 
+    // 【補足】プロジェクトの <CONFIG_DIR>/rules にある旧形式 'paths:' の条件付きルールは、
+    // アクセスしたファイル（src/app.ts）が 'src/**/*.ts' に一致すれば読み込まれ、
+    // 一致しない 'docs/**' のルールは読み込まれない。
     it('should load conditional project rules when paths frontmatter matches accessed file', async () => {
       const rootDir = await createEmptyDir(
         path.join(testRootDir, 'jit_conditional_rules'),
@@ -991,6 +1011,8 @@ describe('memoryDiscovery', () => {
       expect(result.files.find((f) => f.path === nonMatchingRule)).toBeUndefined();
     });
 
+    // 【補足】新形式 'trigger: glob' のプロジェクトルールも JIT で読み込まれる。
+    // 一方 model_decision ルールは索引経由で LLM が判断して読むものなので、JIT では読み込まれない。
     it('should load desktop glob project rules when glob frontmatter matches accessed file', async () => {
       const rootDir = await createEmptyDir(
         path.join(testRootDir, 'jit_desktop_project_rules'),
@@ -1034,11 +1056,13 @@ describe('memoryDiscovery', () => {
       expect(paths).not.toContain(modelDecisionRule);
     });
 
+    // 【補足】Git ルートが無い場合、探索の上限（ceiling）は信頼済みルートになる（JIT 版）。
     it('should fall back to trusted root as ceiling when no git root exists', async () => {
       const rootDir = await createEmptyDir(
         path.join(testRootDir, 'jit_no_git'),
       );
       // No .git directory created — ceiling falls back to trusted root
+      // .git ディレクトリは作らない — 上限は信頼済みルートにフォールバックする
       const subDir = await createEmptyDir(path.join(rootDir, 'subdir'));
       const targetFile = path.join(subDir, 'target.txt');
 
@@ -1054,16 +1078,21 @@ describe('memoryDiscovery', () => {
       );
 
       // subDir is within the trusted root, so its GEMINI.md is found
+      // subDir は信頼済みルートの内側なので、その GEMINI.md（コンテキストファイル）が見つかる
       expect(result.files).toHaveLength(1);
       expect(result.files[0].path).toBe(subDirMemory);
       expect(result.files[0].content).toBe('Content without git');
     });
 
+    // 【補足】第 6 引数 boundaryMarkers（既定は ['.git']）で「プロジェクトルートの目印」を変更できる。
+    // モノレポなど .git 以外の目印でルートを決めたい場合の設定を想定している。
+    // 第 4・5 引数の undefined は既定値（コンテキストファイル名・読み込み済み inode 集合）を使う指定。
     it('should stop at a custom boundary marker instead of .git', async () => {
       const rootDir = await createEmptyDir(
         path.join(testRootDir, 'custom_marker'),
       );
       // Use a custom marker file instead of .git
+      // .git の代わりに独自の目印ファイルを使う
       await createTestFile(path.join(rootDir, '.monorepo-root'), '');
       const subDir = await createEmptyDir(path.join(rootDir, 'packages/app'));
       const targetFile = path.join(subDir, 'file.ts');
@@ -1091,11 +1120,13 @@ describe('memoryDiscovery', () => {
       expect(result.files.find((f) => f.path === subDirMemory)).toBeDefined();
     });
 
+    // 【補足】目印を複数指定した場合、どれか 1 つが存在すればそのディレクトリをルートとみなす。
     it('should support multiple boundary markers', async () => {
       const rootDir = await createEmptyDir(
         path.join(testRootDir, 'multi_marker'),
       );
       // Use a non-.git marker
+      // .git 以外の目印を使う
       await createTestFile(path.join(rootDir, 'package.json'), '{}');
       const subDir = await createEmptyDir(path.join(rootDir, 'src'));
       const targetFile = path.join(subDir, 'index.ts');
@@ -1115,10 +1146,13 @@ describe('memoryDiscovery', () => {
       );
 
       // Should find the root because package.json is a marker
+      // package.json が目印なので、ルートのファイルが見つかるはず
       expect(result.files).toHaveLength(1);
       expect(result.files[0].path).toBe(rootMemory);
     });
 
+    // 【補足】目印を空配列にするとプロジェクトルート判定が無効になり、上限は信頼済みルートになる。
+    // （テスト名は「親方向の探索を無効化」だが、実際には信頼済みルートまでは遡る点に注意）
     it('should disable parent traversal when boundary markers array is empty', async () => {
       const rootDir = await createEmptyDir(
         path.join(testRootDir, 'empty_markers'),
@@ -1148,6 +1182,10 @@ describe('memoryDiscovery', () => {
       // With empty markers, no project root is found so the trusted root
       // is used as the ceiling. Traversal still finds files between the
       // target path and the trusted root.
+      //
+      // 日本語
+      // 目印が空なのでプロジェクトルートは見つからず、信頼済みルートが上限として使われる。
+      // それでも対象パスから信頼済みルートまでの間にあるファイルは見つかる。
       expect(result.files).toHaveLength(2);
       expect(result.files.find((f) => f.path === subDirMemory)).toBeDefined();
     });

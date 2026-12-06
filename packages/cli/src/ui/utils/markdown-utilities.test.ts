@@ -13,11 +13,25 @@ import {
   getEnclosingFenceInfo,
 } from './markdown-utilities.js';
 
+// 【補足】このファイルの役割: markdown-utilities.ts のコードフェンス（``` / ~~~）解析関数群の単体テスト。
+// これらは packages/cli/src/ui/hooks/use-llm-stream.ts で、ストリーミング中の長い LLM 応答を
+// 「確定済み（Static に描画済み）部分」と「描画中部分」に分割するときに使われる。
+// 分割位置を誤るとコードブロックの途中で切れて、後半が普通の文章として描画されたり
+// 行番号（gutter）がずれたりするため、境界ケースを細かく検証している。
+// 主な検証対象:
+//   - findLastSafeSplitPoint: 安全に切れる最後の位置（コードブロック外の空行など）を探す
+//   - splitFencedMarkdown: フェンス内で切る場合に前半を閉じ、後半を開き直す
+//   - parseCodeFenceInfo / getEnclosingFenceInfo: 情報文字列（info string）や開始行の解析
+// CODE_FENCE_RE（正規表現）の exec を spy して、性能（スキャン回数）も確認している。
+
 describe('markdown-utilities', () => {
+  // 【補足】findLastSafeSplitPoint(content, maxLength?) は分割位置（文字インデックス）を返す。
+  // 基本は「コードブロック外の最後の \n\n の直後」。見つからなければ content.length（＝分割しない）。
+  // maxLength を渡すと、その長さを超えないよう改行やハード分割（文字数での強制分割）にフォールバックする。
   describe('findLastSafeSplitPoint', () => {
     it('should split at the last double newline if not in a code block', () => {
       const content = 'paragraph1\n\nparagraph2\n\nparagraph3';
-      expect(findLastSafeSplitPoint(content)).toBe(24); // After the second \n\n
+      expect(findLastSafeSplitPoint(content)).toBe(24); // After the second \n\n （2 つ目の \n\n の直後）
     });
 
     it('should return content.length if no safe split point is found', () => {
@@ -27,7 +41,7 @@ describe('markdown-utilities', () => {
 
     it('should prioritize splitting at \n\n over being at the very end of the string if the end is not in a code block', () => {
       const content = 'Some text here.\n\nAnd more text here.';
-      expect(findLastSafeSplitPoint(content)).toBe(17); // after the \n\n
+      expect(findLastSafeSplitPoint(content)).toBe(17); // after the \n\n （\n\n の直後）
     });
 
     it('should return content.length if the only \n\n is inside a code block and the end of content is not', () => {
@@ -38,6 +52,8 @@ describe('markdown-utilities', () => {
     it('should not split at a \n\n inside a tilde (~~~) fenced code block', () => {
       // Same as the backtick case but with ~~~ fences: the internal blank line
       // must not be chosen as a split point.
+      // バッククォートの場合と同じだが ~~~ フェンスを使う。ブロック内部の空行を
+      // 分割位置として選んではいけない。
       const content = '~~~\nignore this\n\nnewline\n~~~\nKeepThis';
       expect(findLastSafeSplitPoint(content)).toBe(content.length);
     });
@@ -46,6 +62,9 @@ describe('markdown-utilities', () => {
       // A 6-backtick fence must count as ONE delimiter. Matching only the first
       // three characters would produce a phantom close-then-reopen, mark the
       // internal blank line as outside the block, and split there.
+      // 6 個のバッククォートのフェンスは「1 つの区切り記号」として数える必要がある。
+      // 先頭 3 文字だけを照合すると、存在しない「閉じて開き直す」（phantom fence）が生じ、
+      // 内部の空行をブロック外と誤判定してそこで分割してしまう。
       const content = '``````\nignore this\n\nnewline\n``````\nKeepThis';
       expect(findLastSafeSplitPoint(content)).toBe(content.length);
     });
@@ -55,6 +74,8 @@ describe('markdown-utilities', () => {
         'First part.\n\nSecond part.\n\nThird part, then some more text.';
       // Split should be after "Second part.\n\n"
       // "First part.\n\n" is 13 chars. "Second part.\n\n" is 14 chars. Total 27.
+      // 分割位置は "Second part.\n\n" の直後。"First part.\n\n" が 13 文字、
+      // "Second part.\n\n" が 14 文字なので合計 27。
       expect(findLastSafeSplitPoint(content)).toBe(27);
     });
 
@@ -68,6 +89,8 @@ describe('markdown-utilities', () => {
       expect(findLastSafeSplitPoint(content)).toBe(content.length);
     });
 
+    // 【補足】以下は maxLength 指定時の挙動。use-llm-stream.ts は 1 回の確定サイズに上限
+    // （テストでは 16384 文字）を設けており、空行が見つからない巨大な出力でも必ず分割できる必要がある。
     it('should hard split a long single line when a max length is provided', () => {
       const content = 'a'.repeat(100);
       expect(findLastSafeSplitPoint(content, 40)).toBe(40);
@@ -98,6 +121,9 @@ describe('markdown-utilities', () => {
       expect(findLastSafeSplitPoint(content, 22)).toBe(14);
     });
 
+    // 【補足】ここから 3 つは性能（計算量）の回帰テスト。vi.spyOn で CODE_FENCE_RE.exec の
+    // 呼び出し回数を数え、巨大な入力で正規表現スキャンが二乗的に増えないことを確認する。
+    // spy は finally の mockRestore() で必ず元に戻し、他テストへ影響させない。
     it.each(['```', '``````', '~~~'])(
       'skips the fence regex for a backtick after the full %s delimiter',
       (delimiter) => {
@@ -145,10 +171,14 @@ describe('markdown-utilities', () => {
     });
   });
 
+  // 【補足】splitFencedMarkdown(content, splitPoint) は { before, after } を返す。
+  // 分割位置がフェンス内なら、before の末尾に閉じフェンスを足し、after の先頭に
+  // 「同じ区切り記号 + 元の info string + qwen-code:start-line=N」を付けて開き直す。
+  // start-line ディレクティブは後半の表示で行番号を正しく続けるための独自拡張。
   describe('splitFencedMarkdown', () => {
     it('splits plainly when the point is not inside a code block', () => {
       const content = 'Intro paragraph.\n\nSecond paragraph.';
-      const splitPoint = 18; // start of "Second paragraph."
+      const splitPoint = 18; // start of "Second paragraph." （"Second paragraph." の先頭）
       const { before, after } = splitFencedMarkdown(content, splitPoint);
       expect(before).toBe(content.slice(0, splitPoint));
       expect(after).toBe(content.slice(splitPoint));
@@ -156,15 +186,18 @@ describe('markdown-utilities', () => {
 
     it('closes the head fence and re-opens it on the tail when split inside a fence', () => {
       const content = '```python\nline1\nline2\n\nline3\nline4\n';
-      const splitPoint = content.indexOf('line3'); // inside the still-open fence
+      const splitPoint = content.indexOf('line3'); // inside the still-open fence （まだ閉じていないフェンスの内部）
       const { before, after } = splitFencedMarkdown(content, splitPoint);
       // Head shows line1,line2,blank (3 lines), so the tail continues at line 4.
+      // 前半は line1, line2, 空行の 3 行を表示するので、後半は 4 行目から続く。
       expect(before).toBe('```python\nline1\nline2\n\n```\n');
       expect(after).toBe('```python qwen-code:start-line=4\nline3\nline4\n');
       // Each half is now a self-contained, valid fenced block.
+      // 前半・後半とも、それ単体で完結した正しいフェンス付きブロックになっている。
       expect(before.match(/```/g)).toHaveLength(2);
       expect(after.startsWith('```python ')).toBe(true);
       // The directive parses back to the right language and start line.
+      // ディレクティブを解析すると、正しい言語と開始行が取り出せる。
       expect(parseCodeFenceInfo('python qwen-code:start-line=4')).toEqual({
         lang: 'python',
         startLine: 4,
@@ -175,8 +208,9 @@ describe('markdown-utilities', () => {
       const content = '~~~~ts extra\naaaa\nbbbb\n';
       const splitPoint = content.indexOf('bbbb');
       const { before, after } = splitFencedMarkdown(content, splitPoint);
-      expect(before.endsWith('~~~~\n')).toBe(true); // closing carries no info string
+      expect(before.endsWith('~~~~\n')).toBe(true); // closing carries no info string （閉じフェンスには info string を付けない）
       // Re-open keeps the delimiter run and full info string, plus the directive.
+      // 開き直すフェンスは、区切り記号の連続（~~~~）と info string 全体をそのまま保ち、ディレクティブを追加する。
       expect(after.startsWith('~~~~ts extra qwen-code:start-line=2\n')).toBe(
         true,
       );
@@ -184,19 +218,23 @@ describe('markdown-utilities', () => {
 
     it('inserts a newline before the closing fence when the head does not end with one', () => {
       const content = '```ts\n' + 'a'.repeat(100);
-      const splitPoint = 40; // mid-line hard split inside the fence
+      const splitPoint = 40; // mid-line hard split inside the fence （フェンス内で行の途中をハード分割）
       const { before, after } = splitFencedMarkdown(content, splitPoint);
       expect(before).toBe(content.slice(0, 40) + '\n```\n');
       // The block holds a single content line and the split lands inside it,
       // so the tail is the remainder of line 1 and its gutter must still say
       // 1. This previously read `start-line=2`, counting the unfinished line
       // as though it had been completed in the head.
+      // ブロックの中身は 1 行だけで、その行の途中で分割される。したがって後半は 1 行目の残りであり、
+      // 行番号表示（gutter）は 1 のままでなければならない。以前は、前半で途中までしか出ていない行を
+      // 完結した行として数えてしまい `start-line=2` になっていた（その回帰テスト）。
       expect(after).toBe('```ts qwen-code:start-line=1\n' + content.slice(40));
     });
 
     it('keeps the tail on the same source line when split mid-line', () => {
       const content = '```js\naaa\nbbb\nccc\n```';
       // Lands inside `bbb`: the head ends `bb`, the tail begins `b`.
+      // `bbb` の途中で切れる。前半は `bb` で終わり、後半は `b` から始まる（どちらも 2 行目）。
       const { before, after } = splitFencedMarkdown(content, 12);
 
       expect(before).toBe('```js\naaa\nbb\n```\n');
@@ -205,6 +243,8 @@ describe('markdown-utilities', () => {
 
     // Guards against over-correcting. Splits that land on a line boundary were
     // already right and must stay put; these pass before and after.
+    // 修正のやり過ぎ（over-correcting）を防ぐテスト。行の境界ちょうどで切れる場合は
+    // もともと正しかったので変えてはならない。修正の前後どちらでも通るケース。
     it.each([
       [6, 1],
       [10, 2],
@@ -225,13 +265,17 @@ describe('markdown-utilities', () => {
 
     it('accumulates the start line when a re-opened tail is split again', () => {
       // Simulate the tail produced by a prior split (already carries a directive).
+      // 前回の分割で作られた後半（すでにディレクティブ付き）を模擬する。
+      // 【補足】ストリーミングでは同じブロックが何度も分割されるため、開始行が累積される必要がある。
       const tail =
         '```python qwen-code:start-line=4\nline4\nline5\n\nline6\nline7\n';
       const splitPoint = tail.indexOf('line6');
       const { after } = splitFencedMarkdown(tail, splitPoint);
       // Head of this tail shows line4,line5,blank (3 lines) from start 4 → next 7.
+      // この後半の前側は 4 行目から line4, line5, 空行の 3 行を表示 → 次は 7 行目。
       expect(after.startsWith('```python qwen-code:start-line=7\n')).toBe(true);
       // No duplicated directive on the re-opened fence.
+      // 開き直したフェンスにディレクティブが重複して付かないこと。
       expect(after.match(/qwen-code:start-line=/g)).toHaveLength(1);
     });
 
@@ -241,10 +285,12 @@ describe('markdown-utilities', () => {
       const { before, after } = splitFencedMarkdown(content, splitPoint);
       // Head closes with a bare fence; tail re-opens with the directive only,
       // no language and no leading space.
+      // 前半は素のフェンスで閉じ、後半は言語なし・先頭スペースなしでディレクティブだけを付けて開き直す。
       expect(before).toBe('```\nline1\nline2\n```\n');
       expect(after).toBe('```qwen-code:start-line=3\nline3\n');
       expect(after).toMatch(/^```qwen-code:start-line=\d+\n/);
       // The directive still parses back to no language and the right start line.
+      // この場合もディレクティブは「言語なし・正しい開始行」として解析される。
       expect(parseCodeFenceInfo('qwen-code:start-line=3')).toEqual({
         lang: null,
         startLine: 3,
@@ -253,6 +299,7 @@ describe('markdown-utilities', () => {
 
     it('does not touch a split that closes exactly at the fence boundary', () => {
       // Point sits right after a fully closed block → not inside a fence.
+      // 分割位置は完全に閉じたブロックの直後 → フェンス内ではないので何も加工しない。
       const content = '```ts\ncode\n```\n\nprose after';
       const splitPoint = content.indexOf('prose after');
       const { before, after } = splitFencedMarkdown(content, splitPoint);
@@ -273,6 +320,9 @@ describe('markdown-utilities', () => {
     });
   });
 
+  // 【補足】parseCodeFenceInfo は info string（```python の "python" 部分）から
+  // { lang, startLine } を取り出す。qwen-code:start-line=N は言語名から取り除かれる。
+  // 描画側（コードブロックの行番号表示）がこの値を使う。
   describe('parseCodeFenceInfo', () => {
     it('parses a plain language with no directive as start line 1', () => {
       expect(parseCodeFenceInfo('python')).toEqual({
@@ -304,15 +354,20 @@ describe('markdown-utilities', () => {
     });
   });
 
+  // 【補足】getEnclosingFenceInfo(content, index) は、index が開いたコードブロックの内側なら
+  // その { lang, startLine } を、外側なら null を返す。呼び出し側は例えば mermaid ブロックを
+  // 分割せず丸ごと保つ判断に使う。
   describe('getEnclosingFenceInfo', () => {
+    // 【補足】ストリーミング中は \r\n の \r だけが届いた状態で判定されることがある。
+    // その場合も閉じフェンスとして認識できることを確認する。
     it('closes a fence when the buffer ends between CR and LF', () => {
       expect(getEnclosingFenceInfo('```ts\r\ncode\r\n```\r', 17)).toBeNull();
     });
 
     it('returns null when the index is not inside a fence', () => {
       const content = 'plain intro\n\n```ts\ncode\n```\n\nafter';
-      expect(getEnclosingFenceInfo(content, 3)).toBeNull(); // in the intro
-      expect(getEnclosingFenceInfo(content, content.length - 2)).toBeNull(); // after the closed block
+      expect(getEnclosingFenceInfo(content, 3)).toBeNull(); // in the intro （導入文の中）
+      expect(getEnclosingFenceInfo(content, content.length - 2)).toBeNull(); // after the closed block （閉じたブロックの後）
     });
 
     it('reports the language and start line of the enclosing code block', () => {
@@ -340,7 +395,12 @@ describe('markdown-utilities', () => {
     });
   });
 
+  // 【補足】フェンス認識の細かい規則（CommonMark に準拠した挙動）を 3 関数横断で検証する。
+  // 例: 閉じフェンスの後ろに文字がある行は閉じフェンスではない／開きと別種の記号（``` と ~~~）では
+  // 閉じない／インデントされたフェンス／文中のインライン ``` はフェンスではない、など。
+  // 3 関数の判定が食い違うと分割結果が壊れるため、同じ入力に対して全関数をまとめて確認している。
   describe('fence recognition', () => {
+    // 【補足】flatMap で「フェンス種別 × 後続文字 × 改行コード（\n / \r\n）」の組み合わせを生成している。
     it.each(
       [
         ['```', 'not-a-close'],
@@ -378,6 +438,8 @@ describe('markdown-utilities', () => {
       },
     );
 
+    // 【補足】上限 16384 文字付近で、末尾が \r で終わるバッファを分割しても、閉じたはずのフェンスを
+    // 後半で開き直さない（後続の文章がコード扱いにならない）ことを確認する回帰テスト。
     it.each([16385, 16386, 16387])(
       'does not reopen a closed fence when a %s-character buffer ends at CR',
       (length) => {

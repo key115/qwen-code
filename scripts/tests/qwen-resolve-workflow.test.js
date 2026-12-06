@@ -1072,6 +1072,16 @@ describe('qwen resolve workflow', () => {
   // strings in and mask a guard removed from resolve-pr itself. Match a line
   // indented exactly two spaces; `indexOf('\n  ')` would wrongly stop at the
   // first 4-space-indented line inside the job.
+  //
+  // 日本語
+  // ファイル全体に対する `toContain` では、ガードがどのジョブにあるかを区別できない。resolve-pr ジョブだけを
+  // 切り出すことで、将来の編集が認証情報付き（credentialed）の競合解決経路からガードを落とした場合に
+  // これらの検証が失敗するようにする。切り出しは次のトップレベルジョブで止め、resolve-pr の後に追加された
+  // ジョブの文字列が混入して、resolve-pr 自体から消えたガードを覆い隠すことがないようにする。
+  // インデントがちょうど 2 スペースの行にマッチさせること。`indexOf('\n  ')` だとジョブ内で最初に現れる
+  // 4 スペース字下げ行で誤って止まってしまう。
+  // 【補足】ここは describe 本体の途中で const を定義しているため、上方の it でもこれらを参照できる
+  // （it のコールバックは describe 本体の評価がすべて終わってから実行される）。
   const resolveJobStart = workflow.indexOf('\n  resolve-pr:');
   const nextJob = workflow.slice(resolveJobStart + 1).search(/\n {2}\S/);
   const resolveJob =
@@ -1080,6 +1090,9 @@ describe('qwen resolve workflow', () => {
       : workflow.slice(resolveJobStart, resolveJobStart + 1 + nextJob);
   // The credentialed half of /resolve — verification, push, result comment —
   // lives in its own job on a runner that never executed the agent.
+  // 日本語: /resolve のうち認証情報を使う後半（検証・push・結果コメント）は、エージェントを一度も実行していない
+  // ランナー上の独立したジョブ（publish-resolution）にある。
+  // 【補足】エージェントは --yolo（全ツール自動承認）で動くため、そのランナーは汚染されている前提で扱う設計。
   const publishJob = job(workflow, 'publish-resolution');
   const reviewJob = job(workflow, 'review-pr');
   const delayAutomaticReviewJob = job(workflow, 'delay-automatic-review');
@@ -1087,11 +1100,15 @@ describe('qwen resolve workflow', () => {
   const precheckJob = job(workflow, 'precheck-pr');
 
   it('keeps closed PR events from running precheck or authorize jobs', () => {
+    // 【補足】PR が close されたイベントで事前チェック/認可ジョブが走らない（無駄な実行やレビュー開始を防ぐ）ことを検証。
     expect(precheckJob).toContain("github.event.action != 'closed'");
     expect(authorizeJob).toContain("github.event.action != 'closed'");
   });
 
   it('keeps automatic review jobs cancellable by concurrency', () => {
+    // 【補足】GitHub Actions の if: で `always()` を使うとジョブはキャンセルされても実行され続ける。
+    // 新しい push で古い自動レビューを concurrency によって取り消せるよう、`!cancelled()` を使い
+    // `always()` を使っていないことを各ジョブで確認する。
     for (const lifecycleJob of [
       authorizeJob,
       delayAutomaticReviewJob,
@@ -1107,6 +1124,13 @@ describe('qwen resolve workflow', () => {
       authorizeJob,
       'Check principal write permission',
     );
+    // 【補足】フォーク PR の作者は通常リポジトリへの write 権限を持たない。自動レビューで PR 作者の権限を要求すると
+    // 外部コントリビューターの PR がレビューされなくなるため、検証内容は:
+    //   1. precheck-pr が allow_triage を出したときに authorize が動く
+    //   2. review_requested（レビュー依頼）ではレビューを依頼した人（SENDER）を権限確認の主体にし、
+    //      その分岐内で即 should_review=true にしたり exit 0 したりしない
+    //   3. pull_request_target（自動レビュー）は同一リポジトリ/precheck ゲートを通過したら許可する
+    //   4. PR_AUTHOR を権限確認の主体にしない
 
     expect(authorizeJob).toContain(
       "needs.precheck-pr.outputs.decision == 'allow_triage'",
@@ -1140,28 +1164,37 @@ describe('qwen resolve workflow', () => {
   it('keeps the authorization and scope guards on the /resolve lane', () => {
     // /resolve must require write+ permission before any credentialed push;
     // the publish job inherits that gate through `needs`.
+    // 日本語: /resolve は認証情報付きの push より前に write 以上の権限を要求しなければならない。
+    // publish ジョブは `needs` を通じてそのゲートを引き継ぐ。
     expect(resolveJob).toContain(
       "needs.authorize.outputs.should_review == 'true'",
     );
     expect(publishJob).toContain("needs: ['resolve-pr']");
     // Fork PRs are supported: the head is fetched through refs/pull/N/head and
     // the resolved branch is pushed back to the PR's head repository.
+    // 日本語: フォーク PR にも対応する: head は refs/pull/N/head 経由で取得し、解決済みブランチは PR の head リポジトリに push し返す。
     expect(resolveJob).toContain('refs/pull/${PR_NUMBER}/head');
     expect(publishJob).toContain('refs/pull/${PR_NUMBER}/head');
     expect(publishJob).toContain('github.com/${HEAD_REPO}.git');
     // Out-of-scope edits (prompt-injection symptom) fail closed.
+    // 日本語: 範囲外のファイル編集（プロンプトインジェクションの兆候）は安全側に失敗（fail closed）させる。
     expect(publishJob).toContain(
       'Agent modified files outside the conflict set',
     );
     // The push only happens through the credentialed publish job, SHA-pinned:
     // the bare flag would allow any force-push regardless of the remote's current
     // state, defeating the concurrent-update guard.
+    // 日本語: push は認証情報付きの publish ジョブからだけ、SHA を固定して行う: 素の --force-with-lease フラグだと
+    // リモートの現状に関係なく強制 push を許してしまい、同時更新ガードが無意味になる。
+    // 【補足】`--force-with-lease=<ref>:<期待SHA>` はリモートの ref が期待 SHA のときだけ上書きする（楽観ロックに近い）。
     expect(publishJob).toContain('--force-with-lease="refs/heads/');
     expect(publishJob).toContain(':${HEAD_SHA}"');
     expect(resolveJob).not.toContain('--force-with-lease');
   });
 
   it('fetches the PR head into a collision-free local ref', () => {
+    // 【補足】PR の head を refs/remotes/origin/<head_ref> に取得すると、ベースと同名のブランチ（例: フォークの main）
+    // で既存の追跡 ref と衝突しうる。PR 番号入りの専用 ref（qwen-resolve/pr-N/head）に取得していることを確認する。
     expect(resolveJob).toContain(
       'head_fetch_ref="refs/remotes/origin/qwen-resolve/pr-${PR_NUMBER}/head"',
     );
@@ -1174,6 +1207,8 @@ describe('qwen resolve workflow', () => {
     // The publish job fetches the same ref from GitHub for itself and then
     // points it at the head the agent resolved FROM, so the guards compare
     // against that commit rather than a head that moved meanwhile.
+    // 日本語: publish ジョブは同じ ref を自分で GitHub から取得し、それをエージェントが解決の起点にした head に
+    // 向け直す。こうしてガードは、その間に動いたかもしれない head ではなく起点のコミットと比較する。
     expect(publishJob).toContain('HEAD_FETCH_REF:');
     expect(publishJob).toContain(
       'git fetch origin "+refs/pull/${PR_NUMBER}/head:${HEAD_FETCH_REF}"',
@@ -1189,6 +1224,10 @@ describe('qwen resolve workflow', () => {
   it('keeps the verification-gate failure checks on the publish job', () => {
     // These guard against prompt-injection symptoms; a future edit that drops
     // any of them from the credentialed conflict-resolution path must fail here.
+    // 日本語: これらはプロンプトインジェクションの兆候に対するガード。認証情報付きの競合解決経路から
+    // どれかを落とす将来の編集は、ここで失敗しなければならない。
+    // 【補足】各文字列は publish ジョブの検証ステップが出すエラーメッセージ（競合マーカー残存、未解決の競合、
+    // 既定のマージコミットのまま、変更なしで no-action.md もない、エージェント失敗、要約ファイル欠落 など）。
     expect(publishJob).toContain(
       'Leftover conflict markers found after resolution',
     );
@@ -1206,10 +1245,12 @@ describe('qwen resolve workflow', () => {
 
   it('pins the core security controls on the /resolve lane', () => {
     // Checkout must not persist GITHUB_TOKEN into .git/config, in either job.
+    // 日本語: どちらのジョブでも、checkout は GITHUB_TOKEN を .git/config に残してはならない。
     expect(resolveJob).toContain('persist-credentials: false');
     expect(publishJob).toContain('persist-credentials: false');
     expect(publishJob).not.toContain('persist-credentials: true');
     // The resolution check carries no writable GitHub token (defense in depth).
+    // 日本語: 解決結果の検証ステップは書き込み可能な GitHub トークンを持たない（多層防御 defense in depth）。
     expect(publishJob).toContain("GITHUB_TOKEN: ''");
     // The agent runs WITHOUT the container sandbox — measured, not assumed:
     // the first day `sandbox: true` took effect (#9252, 2026-08-16) /resolve
@@ -1217,9 +1258,15 @@ describe('qwen resolve workflow', () => {
     // hanging to the job timeout. Containment is the no-token agent, the scope
     // guard and the ephemeral runner. Flipping this back needs a dry-run that
     // shows the agent finishing inside the container.
+    // 日本語: エージェントはコンテナサンドボックス「なし」で動く — 推測ではなく実測に基づく判断:
+    // `sandbox: true` が有効になった初日（#9252, 2026-08-16）、/resolve の push 成功率は 84% から 81 件中 0 件に落ちた。
+    // バージョン付きイメージが見つからず死ぬか、ジョブのタイムアウトまでハングしていた。封じ込めは
+    // トークンを持たないエージェント・範囲ガード・使い捨てランナーで担保する。これを戻すには、エージェントが
+    // コンテナ内で完走することを示すドライランが必要。
     expect(resolveJob).toContain('"sandbox": false');
     expect(resolveJob).not.toContain('"sandbox": true');
     // Concurrent /resolve runs must not interleave on the credentialed push.
+    // 日本語: 同時に走る /resolve が、認証情報付きの push で入り混じってはならない（実行中のものを取り消さない）。
     expect(resolveJob).toContain('cancel-in-progress: false');
     expect(publishJob).toContain('cancel-in-progress: false');
   });
@@ -1231,15 +1278,22 @@ describe('qwen resolve workflow', () => {
     // would sit pending after resolve-pr finished, where a second /resolve or
     // an autofix writer could silently cancel it — dropping a resolution that
     // already succeeded, before it is pushed or reported. So:
+    // 日本語: GitHub は concurrency グループごとに PENDING（待機中）のジョブを 1 つしか保持せず、同じグループの
+    // 別ジョブがキューに入るとそれと置き換える。cancel-in-progress:false が守るのは RUNNING（実行中）のジョブだけ。
+    // もし publisher が head 書き込み用のグループを共有していたら、resolve-pr 完了後に待機状態となり、
+    // 2 回目の /resolve や autofix の書き込みジョブによって黙って取り消されうる — すでに成功した解決が、
+    // push も報告もされないまま捨てられてしまう。そこで:
     const groupOf = (jobText) =>
       jobText.match(/\n {4}concurrency:\n {6}group: '([^']*)'/)?.[1];
     const resolveGroup = groupOf(resolveJob);
     const publishGroup = groupOf(publishJob);
     // The agent phase keeps the shared head-write group (serialised with
     // autofix — the expensive work that must not race).
+    // 日本語: エージェント実行フェーズは共有の head 書き込みグループを維持する（autofix と直列化 — 競合させてはならない高コストな処理）。
     expect(resolveGroup).toMatch(/^qwen-pr-head-write-/);
     // The publisher uses a PER-RUN group: one member for its whole life, so
     // it can never be the replaced pending job.
+    // 日本語: publisher は実行ごと（PER-RUN）のグループを使う: 生涯ずっとメンバーが 1 つだけなので、置き換えられる待機ジョブには決してならない。
     expect(publishGroup).toContain('${{ github.run_id }}');
     expect(publishGroup).not.toContain('qwen-pr-head-write-');
     expect(publishGroup).not.toBe(resolveGroup);
@@ -1247,11 +1301,15 @@ describe('qwen resolve workflow', () => {
     // not the group: force-with-lease pinned to the head the agent resolved
     // from means exactly one wins and the other reports "moved" — never a
     // clobber, never a silent drop.
+    // 日本語: 実際に同時に動く 2 つの publisher の正しさは、グループではなく push で担保する: エージェントが起点とした
+    // head に固定した force-with-lease により、ちょうど 1 つだけが勝ち、もう片方は「moved（head が動いた）」と報告する —
+    // 上書き破壊も黙った取りこぼしも起きない。
     const reportStep = step(publishJob, 'Report result');
     expect(reportStep).toContain(
       '--force-with-lease="refs/heads/${HEAD_REF}:${HEAD_SHA}"',
     );
     // And the publisher is not itself cancel-on-supersede.
+    // 日本語: また、publisher 自身も後続によって取り消される設定（cancel-in-progress）にはしない。
     expect(publishJob).toContain('cancel-in-progress: false');
   });
 
@@ -1271,6 +1329,12 @@ describe('qwen resolve workflow', () => {
     // $GITHUB_ENV, live processes), and an in-job scrub cannot enumerate
     // every entrance. 'Report skipped request' is the one exception, and it
     // runs only when the agent did not (decision != run).
+    // 日本語: エージェントが一度動いたら、そのジョブの以降のステップはシークレットを持ってはならない: ランナーは
+    // エージェントに書き換えられうる（git 設定、フック、ref、PATH、本物の $GITHUB_ENV、常駐プロセス）うえ、
+    // ジョブ内の掃除ではすべての侵入口を列挙しきれない。唯一の例外は 'Report skipped request' で、これは
+    // エージェントが動かなかったとき（decision != run）にだけ実行される。
+    // 【補足】前半はエージェント実行ステップ（'Resolve conflicts'〜'Package resolution' の手前）にトークン類の
+    // 名前が一切出てこないこと、後半は 'Package resolution' 以降に `secrets.` 参照がないことを確認している。
     const afterAgent = resolveJob.slice(
       resolveJob.indexOf("- name: 'Package resolution'"),
     );
@@ -1290,6 +1354,12 @@ describe('qwen resolve workflow', () => {
     // 2–5 on #10428 each demonstrated the next entrance), so the credentialed
     // half runs on a fresh runner and takes from the agent job only a verified
     // git bundle and the report files.
+    // 日本語: 構造的な封じ込め: エージェントはサンドボックスなしの --yolo で動き、ランナーに何でも残しうる —
+    // 設定スコープ、フック、動かした ref、PATH 上の偽コマンド（shim）、本物の $GITHUB_ENV への追記、/proc を読む
+    // 切り離されたプロセスなど。ジョブ内の拒否リストでは塞ぎきれなかった（#10428 のレビュー 2〜5 回目で毎回
+    // 次の侵入口が示された）ため、認証情報を使う後半は新しいランナーで動かし、エージェントジョブからは
+    // 検証済みの git bundle とレポートファイルだけを受け取る。
+    // 【補足】git bundle は複数のコミット/ref を 1 ファイルにまとめたもの。ジョブ間はアーティファクトとして受け渡す。
     expect(publishJob.length).toBeGreaterThan(0);
     expect(publishJob).toContain("needs: ['resolve-pr']");
     expect(publishJob).toContain(
@@ -1297,6 +1367,8 @@ describe('qwen resolve workflow', () => {
     );
     // The token-bearing step lives in the publish job, and that job runs no
     // agent: no `id: 'resolve_conflicts'`, no qwen invocation.
+    // 日本語: トークンを持つステップは publish ジョブにあり、そのジョブはエージェントを動かさない:
+    // `id: 'resolve_conflicts'` も qwen の呼び出しもない。
     expect(publishJob).toContain('x-access-token:${PUSH_TOKEN}');
     expect(resolveJob).not.toContain('x-access-token:');
     expect(resolveJob).not.toContain('PUSH_TOKEN');
@@ -1306,6 +1378,8 @@ describe('qwen resolve workflow', () => {
     // Its checkout is fresh and its refs come from GitHub, not from the
     // agent's checkout: base and head are fetched again, and the guards
     // compare against the head the agent resolved from.
+    // 日本語: checkout は新規で、ref はエージェントの checkout ではなく GitHub から取得する: base と head を取り直し、
+    // ガードはエージェントが起点とした head と比較する。
     expect(step(publishJob, 'Checkout base branch')).toContain(
       'persist-credentials: false',
     );
@@ -1322,6 +1396,9 @@ describe('qwen resolve workflow', () => {
     // The resolution is admitted as objects only: a bundle that must verify
     // against the head fetched from GitHub and descend from the head the
     // agent resolved from; absence means the agent changed nothing.
+    // 日本語: 解決結果は「オブジェクトとしてのみ」受け入れる: bundle は GitHub から取得した head に対して verify が通り、
+    // かつエージェントが起点とした head の子孫でなければならない。bundle が無いのはエージェントが何も変更しなかったことを意味する。
+    // 【補足】後半の indexOf 比較は「verify してから fetch」「祖先チェックしてから未解決競合の確認」という順序を固定する。
     expect(verifyStep).toContain('git bundle verify "$bundle"');
     expect(verifyStep).toContain(
       'git fetch "$bundle" "+${resolution_ref}:${resolution_ref}"',
@@ -1339,6 +1416,9 @@ describe('qwen resolve workflow', () => {
     // reachable with a SUCCESSFUL agent step (any other outcome exits in the
     // never-ran block), so it classifies the LOST ARTIFACT — upload failed
     // or expired — never the agent run itself.
+    // 日本語: アーティファクトの欠落は必ず分類し、黙って流さない。この分岐に到達するのはエージェントのステップが
+    // 「成功」した場合だけ（それ以外の結果は never-ran ブロックで終了する）なので、分類対象は失われたアーティファクト
+    // （アップロード失敗や期限切れ）であって、エージェントの実行そのものではない。
     expect(verifyStep).toContain('its run artifact is missing');
     expect(verifyStep).toContain('failure_kind=artifact_missing');
     expect(step(publishJob, 'Download run artifacts')).toContain(
@@ -1353,12 +1433,21 @@ describe('qwen resolve workflow', () => {
     // re-runs only the publish job, whose attempt number has no artifact —
     // the upload's does. The attempt crosses the job boundary as an output
     // the agent never writes (the runner provides GITHUB_RUN_ATTEMPT).
+    // 日本語: 2 つのジョブはアーティファクト名と bundle の形について一致していなければならない。名前には「両側で」
+    // run_attempt を含める: 再実行（re-run）でも run_id は変わらないので、接尾辞がないと 2 回目の試行が 1 回目の
+    // アップロードと衝突して 409 になり、一方で名前によるダウンロードは古い 1 回目の bundle を再公開してしまう。
+    // ダウンロード側が使うのは publish ジョブ自身の github.run_attempt ではなく「エージェントを実行した」試行番号:
+    // 部分的な「Re-run failed jobs」は publish ジョブだけを再実行し、その試行番号のアーティファクトは存在しない —
+    // 存在するのはアップロードした側の番号。試行番号はエージェントが書き込まないジョブ出力としてジョブ境界を越える
+    // （GITHUB_RUN_ATTEMPT はランナーが提供する）。
     const packageStep = step(resolveJob, 'Package resolution');
     expect(packageStep).toContain(
       'git bundle create "${WORKDIR}/resolution.bundle" "${HEAD_SHA}..refs/heads/qwen-resolve/pr-${PR_NUMBER}"',
     );
     // A gitfile-replaced .git packages nothing: the guard fails closed
     // before any bundle exists for the publish job to verify.
+    // 日本語: .git が gitfile（別ディレクトリを指すファイル）に置き換えられていたら何もパッケージしない:
+    // publish ジョブが検証する bundle ができる前に、ガードが安全側に失敗する。
     expect(packageStep).toContain('if [ ! -d .git ]; then');
     expect(step(resolveJob, 'Resolve pull request')).toContain(
       'echo "run_attempt=${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"',
@@ -1377,6 +1466,7 @@ describe('qwen resolve workflow', () => {
     );
     expect(publishJob).toContain("WORKDIR: '/tmp/qwen-resolve'");
     // The verdict on the agent step crosses the job boundary as a job output.
+    // 日本語: エージェントのステップの結果（outcome）はジョブ出力としてジョブ境界を越える。
     expect(resolveJob).toContain(
       "agent_outcome: '${{ steps.resolve_conflicts.outcome }}'",
     );
@@ -1387,6 +1477,9 @@ describe('qwen resolve workflow', () => {
     // autofix); the publisher does NOT — it uses a per-run group so a
     // completed resolution waiting to publish can never be replaced. See
     // 'cannot drop a completed resolution while it waits to publish'.
+    // 日本語: エージェントフェーズは共有の head 書き込みロックを持つ（autofix と直列化）。publisher は持たない —
+    // 実行ごとのグループを使うので、公開待ちの完了済み解決が置き換えられることはない。
+    // 'cannot drop a completed resolution while it waits to publish' のテストを参照。
     expect(resolveJob).toContain(
       "group: 'qwen-pr-head-write-${{ github.event.issue.number || github.event.inputs.pr_number }}'",
     );
@@ -1397,6 +1490,8 @@ describe('qwen resolve workflow', () => {
     expect(publishGroupLine).not.toContain('qwen-pr-head-write-');
     // The push itself is verify-less, so a hook could never receive the URL,
     // and it never answers a credential prompt against a rewritten one.
+    // 日本語: push 自体は verify なし（--no-verify）なので、フックが URL（トークン入り）を受け取ることはなく、
+    // 書き換えられた URL に対する認証プロンプトに答えることもない（GIT_TERMINAL_PROMPT=0）。
     const reportStep = step(publishJob, 'Report result');
     expect(reportStep).toContain('git push --no-verify');
     expect(reportStep).toContain('export GIT_TERMINAL_PROMPT=0');
@@ -1405,6 +1500,7 @@ describe('qwen resolve workflow', () => {
     );
     // The push-failure comments cite the artifact that actually exists —
     // the agent's attempt, not this job's.
+    // 日本語: push 失敗時のコメントは実在するアーティファクト — このジョブではなくエージェントの試行番号のもの — を示す。
     expect(reportStep).toContain('attempt-${AGENT_RUN_ATTEMPT}');
     expect(reportStep).not.toContain('attempt-${{ github.run_attempt }}');
   });
@@ -1417,6 +1513,8 @@ describe('qwen resolve workflow', () => {
     // `latest` ties every run to the npm release pipeline of the moment: the
     // 2026-08-15 dist-tag pointed at an unresolvable 0.21.12 and 14 runs died
     // on `npm error notarget` before the agent started.
+    // 日本語: `latest` を使うと、毎回の実行がその時点の npm リリースパイプラインに左右される: 2026-08-15 には
+    // dist-tag が解決不能な 0.21.12 を指し、14 回の実行がエージェント開始前に `npm error notarget` で死んだ。
     const installStep = step(resolveJob, 'Install Qwen CLI');
     expect(installStep).toMatch(/QWEN_CLI_VERSION: '\d+\.\d+\.\d+'/);
     expect(installStep).not.toContain("QWEN_CLI_VERSION: 'latest'");
@@ -1426,6 +1524,13 @@ describe('qwen resolve workflow', () => {
     // per invocation instead. Containment of everything else the agent
     // plants lives in the publish split — see 'publishes from a job whose
     // runner never executed the agent'.
+    // 日本語: action（qwen-code-action）ではなく直接呼び出す: action はランナーの本物の $GITHUB_ENV/$GITHUB_PATH を
+    // 渡して CLI を動かすが、直接呼び出しなら呼び出しごとにおとり（decoy）のファイルに差し替えられる。
+    // エージェントが仕込むそれ以外のものの封じ込めは publish 分離側が担う — 'publishes from a job whose
+    // runner never executed the agent' を参照。
+    // 【補足】$GITHUB_ENV に書き込むと後続ステップの環境変数を変えられるため、エージェントに本物を触らせない。
+    // `::stop-commands::<token>` はワークフローコマンド（::set-output:: 等）の解釈を一時停止する GitHub の仕組みで、
+    // エージェントの出力に紛れた偽コマンドを無効化する。
     expect(agentStep).not.toContain('qwen-code-action');
     expect(agentStep).toContain('GITHUB_ENV="$decoy_dir/github-env"');
     expect(agentStep).toContain('GITHUB_PATH="$decoy_dir/github-path"');
@@ -1433,12 +1538,18 @@ describe('qwen resolve workflow', () => {
     // The invocation wiring itself: dropping --prompt would start a yolo
     // agent with no task, and the auth type selects the OpenAI-compatible
     // endpoint the secrets are for.
+    // 日本語: 呼び出しの配線そのもの: --prompt を落とすとタスクのない yolo エージェントが起動してしまい、
+    // auth type はシークレットが対象とする OpenAI 互換エンドポイントを選ぶ。
     expect(agentStep).toContain('--prompt "$PROMPT" \\');
     expect(agentStep).toContain('--auth-type openai \\');
     // errexit is off around the invocation only: the parsing-off window
     // must be closed and the command files truncated on every exit path,
     // so `set +e` sits between the stop token and the invocation and
     // `set -e` resumes after the truncation block.
+    // 日本語: errexit（set -e）を切るのは呼び出しの前後だけ: コマンド解釈停止の時間窓はどの終了経路でも閉じ、
+    // コマンドファイルも切り詰めなければならないので、`set +e` は停止トークンと呼び出しの間に置き、
+    // `set -e` は切り詰めブロックの後で再開する。
+    // 【補足】以下の indexOf の大小比較で、この並び順（stop → set +e → status=$? → 切り詰め → set -e）を固定している。
     const stopIdx = agentStep.indexOf('::stop-commands::');
     const offIdx = agentStep.indexOf('\n          set +e\n');
     const statusIdx = agentStep.indexOf('status=$?');
@@ -1454,14 +1565,22 @@ describe('qwen resolve workflow', () => {
     // script-internal timeout reaches the ::stop-commands:: resume and the
     // command-file truncation (mirrors 'Run review'). The budget stays under
     // the step timeout, which remains the outer backstop.
+    // 日本語: ハングしたエージェントは、ランナーの timeout-minutes がプロセスツリーごと kill するのではなく、
+    // スクリプト内（GNU timeout）で終わらせなければならない — ::stop-commands:: の再開とコマンドファイルの
+    // 切り詰めに到達できるのはスクリプト内タイムアウトだけ（'Run review' と同じ方針）。予算はステップの
+    // タイムアウトより短くし、ステップのタイムアウトは外側の最終防衛線として残す。
     const timeoutCmd = agentStep.match(/timeout --kill-after=10s (\d+)s qwen/);
     expect(timeoutCmd).not.toBeNull();
     // The failure_kind contract depends on the exit code surviving:
     // swallowing it (`exit 0`, a trailing `|| true`) would let a crashed or
     // turn-capped agent report success and misroute the comment.
+    // 日本語: failure_kind の取り決めは終了コードが保たれることに依存する: それを握りつぶす（`exit 0` や末尾の `|| true`）と、
+    // クラッシュしたりターン上限に達したりしたエージェントが成功を報告し、コメントの振り分けを誤らせる。
     expect(agentStep).toContain('status=$?');
     // `exit "$status"` must be the last command of the run block: only
     // comments and blank lines may follow it (the next step's YAML comment).
+    // 日本語: `exit "$status"` は run ブロックの最後のコマンドでなければならない: その後に続いてよいのは
+    // コメントと空行だけ（次のステップの YAML コメント）。
     const exitAt = agentStep.lastIndexOf('exit "$status"');
     expect(exitAt).toBeGreaterThan(-1);
     const tail = agentStep.slice(exitAt + 'exit "$status"'.length).split('\n');
@@ -1470,6 +1589,8 @@ describe('qwen resolve workflow', () => {
     );
     // The decoys only mask the invocation's env; the real runner command
     // files stay agent-discoverable and are truncated on every exit path.
+    // 日本語: おとりは呼び出しの環境変数を隠すだけで、ランナーの本物のコマンドファイルはエージェントから
+    // 見つけられうるので、どの終了経路でも切り詰める（`: > file` は中身を空にするシェルの慣用句）。
     for (const file of [
       'GITHUB_ENV',
       'GITHUB_PATH',
@@ -1483,6 +1604,8 @@ describe('qwen resolve workflow', () => {
     );
     // A hung agent must not bill the whole 120-minute job; the step timeout
     // and the number quoted in the failure comment must agree.
+    // 日本語: ハングしたエージェントにジョブの 120 分を丸ごと消費させてはならない。ステップのタイムアウトと、
+    // 失敗コメントに記載する分数は一致していなければならない。
     const stepTimeout = agentStep.match(/^\s+timeout-minutes: (\d+)$/m);
     expect(stepTimeout).not.toBeNull();
     const reportStep = step(publishJob, 'Report result');
@@ -1493,6 +1616,9 @@ describe('qwen resolve workflow', () => {
     // cancels the whole job on a hung agent — the always()-gated 'Resolution
     // check' and 'Report result' never start, so the failure posts neither
     // failure_kind=infra nor a "not a verdict" comment.
+    // 日本語: 上限値はリテラルで重複させず YAML から読む: ジョブの timeout-minutes がステップ以下になると、
+    // エージェントがハングしたときジョブレベルのタイムアウトがジョブ全体を取り消す — always() 付きの
+    // 'Resolution check' と 'Report result' が始まらず、failure_kind=infra も「判定ではない」コメントも投稿されない。
     const jobTimeout = resolveJob.match(/^ {4}timeout-minutes: (\d+)$/m);
     expect(jobTimeout).not.toBeNull();
     expect(Number(stepTimeout[1])).toBeLessThan(Number(jobTimeout[1]));
@@ -1502,6 +1628,9 @@ describe('qwen resolve workflow', () => {
     // outcome != success on the agent step means no resolution was attempted
     // (install/model/infra error, step timeout, cancellation). The comment
     // must say so and must not invite a re-run, which repeats the failure.
+    // 日本語: エージェントのステップが success でない場合は、解決が試みられていない（インストール/モデル/インフラの
+    // エラー、ステップのタイムアウト、キャンセル）ことを意味する。コメントはそう伝え、同じ失敗を繰り返すだけの
+    // 再実行を促してはならない。
     const verifyStep = step(publishJob, 'Resolution check');
     const reportStep = step(publishJob, 'Report result');
     expect(reportStep).toContain(
@@ -1515,6 +1644,9 @@ describe('qwen resolve workflow', () => {
     // 'Resolution check' — moving it into the failure.md branch is the exact
     // regression this branch exists to stop (an infrastructure failure would
     // then post the generic verdict wording and invite re-runs).
+    // 日本語: failure_kind=infra の書き込みは 'Resolution check' の never-ran（未実行）ブロックに固定する —
+    // それを failure.md の分岐に移すことこそ、この分岐が防ぐべき退行（インフラ障害なのに汎用の判定文言が
+    // 投稿され、再実行を促してしまう）。
     const neverRanStart = verifyStep.indexOf(
       'if [ "$RESOLVE_OUTCOME" != "success" ]; then',
     );
@@ -1543,6 +1675,11 @@ describe('qwen resolve workflow', () => {
     // the infra wording (it blames a run that did not fail, and forbids the
     // one re-run shape that re-produces the artifact) nor the verdict
     // wording may post for it.
+    // 日本語: 分岐の「条件」リテラルを固定し、`*)` ケースの 2 つの分岐を切り出して本体の入れ替えを検出する —
+    // 順序を見ない toContain ではどちらの分岐にも両方の文言が残っていれば通ってしまう。
+    // アーティファクト欠落の分岐が「最初」に来る: エージェントは成功しているので、インフラ文言（失敗していない実行を
+    // 責め、アーティファクトを作り直せる唯一の再実行方法を禁じてしまう）も判定文言も投稿してはならない。
+    // 【補足】分岐は artifact_missing → infra → else（汎用）の 3 つ。それぞれの文言が自分の分岐にだけあることを確認する。
     const missingCond = 'if [ "$FAILURE_KIND" = "artifact_missing" ]; then';
     const missingStart = reportStep.indexOf(missingCond);
     expect(missingStart).toBeGreaterThan(-1);
@@ -1570,6 +1707,7 @@ describe('qwen resolve workflow', () => {
     expect(infraArm).toContain('This is not a verdict on the conflict');
     // The timeout rides as the env interpolation: hardcoding the number in
     // the message lets the pair drift when the step timeout changes.
+    // 日本語: タイムアウト値は環境変数の展開で埋め込む: メッセージに数値を直書きすると、ステップのタイムアウト変更時に食い違う。
     expect(infraArm).toContain('${AGENT_TIMEOUT_MINUTES}-minute timeout');
     expect(infraArm).not.toContain('Re-run /resolve');
     expect(infraArm).not.toContain(
@@ -1579,10 +1717,13 @@ describe('qwen resolve workflow', () => {
     expect(elseStart).toBeGreaterThan(-1);
     // Line-anchored end on the `*)` case terminator: the else arm nests its
     // own if/fi (the file-append loop), so a bare fi search truncates early.
+    // 日本語: 終端は `*)` ケースの終端子 `;;` の行に合わせる: else 分岐は自前の if/fi（ファイル追記ループ）を
+    // 入れ子に持つので、単純に fi を探すと早く切れてしまう。
     const elseEnd = reportStep.slice(elseStart).search(/\n\s*;;/);
     expect(elseEnd).toBeGreaterThan(-1);
     const elseArm = reportStep.slice(elseStart, elseStart + elseEnd);
     // Symmetric pin: the generic wording lives in the else arm only.
+    // 日本語: 対称の固定: 汎用の文言は else 分岐にだけある。
     expect(elseArm).toContain(
       'Qwen Code attempted to resolve merge conflicts but the run did not complete successfully.',
     );
@@ -1596,6 +1737,11 @@ describe('qwen resolve workflow', () => {
     // 'Resolution check' from publish-resolution — against a bare origin, an
     // agent-side clone and a fresh publish-side clone, the way the two
     // runners see them. The publish side never reads the agent's checkout.
+    // 日本語: 本物の run ブロック — resolve-pr の 'Package resolution' と publish-resolution の 'Resolution check' — を、
+    // bare の origin・エージェント側のクローン・新規の publish 側クローンに対して、2 台のランナーから見える形で動かす。
+    // publish 側はエージェントの checkout を決して読まない。
+    // 【補足】runBlock は `run: |-` 以降のシェル本文を字下げ除去して返す。`${{` が残っていない（＝式展開に
+    // 依存せず env 経由で値を受け取る）ことも確認し、そのまま bash で実行できるようにしている。
     const runBlock = (section, name) => {
       const text = step(section, name);
       const start =

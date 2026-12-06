@@ -189,7 +189,7 @@ describe('skills list command', () => {
       mockLoadCliConfig.mockResolvedValue(mockConfig as unknown as Config);
 
       // Default
-      // 既定値
+      // 既定の場合（all: false）
       await handleList({ all: false });
       expect(stdoutWriteSpy).toHaveBeenCalledWith(
         expect.stringContaining('regular'),

@@ -1,3 +1,15 @@
+// 【補足】このファイルの役割: Web Shell のチャット履歴表示（MessageList.tsx）が持つ
+// 「純粋関数」群の単体テスト。React コンポーネントは描画せず、Message[] を表示用の
+// DisplayItem[] に変換するロジックだけを検証する（描画を伴うテストは
+// MessageList.streaming.test.tsx や TranscriptViewport.*.test.tsx 側）。
+// 主な検証対象:
+// - groupParallelAgents: 連続するサブエージェント呼び出しを 1 行（parallel_agents）にまとめる
+// - attachTurnOutputs / pinActiveParallelAgentsToTurnEnd: ターン内の行の並び替え
+// - getSessionTimeline*: 画面横のタイムライン（ターン一覧）の生成
+// - applyTurnCollapse: 完了したターンを「プロンプト + 最終回答」に折りたたむ処理
+//   （バックグラウンドエージェント/シェルの完了待ち、承認待ち、エラー時などの例外を多数含む）
+// - 仮想スクロール（virtual scroll）の判定や行キーの生成
+// 本体は ChatPane.tsx / TranscriptViewport.tsx / DaemonTranscriptViewport.tsx から使われる。
 import { describe, expect, it, vi } from 'vitest';
 import type { Message, TurnCollapseHead } from '../adapters/types';
 import {
@@ -20,6 +32,10 @@ import {
 } from './MessageList';
 import type { TurnOutputFileChange } from './artifacts/TurnOutputs';
 
+// 【補足】以下はテスト用ヘルパー。
+// messageRow: DisplayItem が 'message' 型であることを実行時に確認し、型を絞り込んで返す。
+// `Extract<Union, {...}>` は TypeScript のユーティリティ型で、ユニオン型から条件に合う
+// メンバーだけを取り出す（Java の sealed interface の特定サブクラスへのキャストに近い）。
 function messageRow(
   item: DisplayItem,
 ): Extract<DisplayItem, { type: 'message' }> {
@@ -29,6 +45,10 @@ function messageRow(
   return item;
 }
 
+// 【補足】collapseOf: 指定したユーザー行（インデックス or ユーザーメッセージ ID）の
+// 直後にある 'turn_collapse' 行（折りたたみ用の区切り行）の情報を取り出す。
+// applyTurnCollapse はユーザー行の直後にこの行を挿入するため、「次の行」を見れば良い。
+// 区切り行が無い（折りたたみ対象外のターン）なら undefined。
 function collapseOf(
   items: DisplayItem[],
   idxOrTurnId: number | string,
@@ -60,6 +80,9 @@ function messageById(
   return messageRow(item);
 }
 
+// 【補足】make* 系は各種メッセージ（ユーザー発言、思考 thinking、ツール呼び出しグループ、
+// バックグラウンド完了通知など）の最小限のテストデータを作るファクトリー関数。
+// `...(cond ? { key } : {})` は「条件を満たすときだけプロパティを足す」スプレッド構文の定番。
 function makeThinkingMessage(id: string, content = 'pondering'): Message {
   return {
     id,
@@ -72,6 +95,10 @@ function makeSystemMessage(id: string): Message {
   return { id, role: 'system', content: 'heads up', variant: 'error' };
 }
 
+// 【補足】バックグラウンドで動いていたエージェントの完了通知（system 行）を作る。
+// toolUseId は「どのツール呼び出しで起動したエージェントか」を結び付けるための ID。
+// 省略すると「対応先不明（unmatched）の完了通知」になり、applyTurnCollapse の
+// 猶予（grace）ロジックのテストに使われる。
 function makeBackgroundNotification(
   id: string,
   toolUseId?: string,
@@ -147,6 +174,9 @@ function makeAgentToolGroup(
   };
 }
 
+// 【補足】run_in_background: true で起動したエージェント呼び出し。rawOutput の
+// status: 'background' は「起動に成功し、裏で実行中」を表す。完了通知が届くまで
+// 該当ターンは折りたたまれずに開いたままになる（applyTurnCollapse のテスト参照）。
 function makeBackgroundAgentToolGroup(
   id: string,
   status: 'pending' | 'in_progress' | 'completed' | 'failed' = 'pending',
@@ -173,6 +203,8 @@ function makeBackgroundAgentToolGroup(
   };
 }
 
+// 【補足】Read と Write の 2 ツールを含むグループ。エージェント以外のツールかつ
+// 複数ツールなので groupParallelAgents ではまとめられず、「通常の中間ステップ」として扱われる。
 function makeMultiToolGroup(
   id: string,
 ): Extract<Message, { role: 'tool_group' }> {
@@ -210,6 +242,10 @@ function makeThoughtMessage(id: string): Message {
   };
 }
 
+// 【補足】groupParallelAgents: 連続した「エージェント（Agent/Task）だけ」のツールグループを
+// 1 つの parallel_agents 行にまとめる処理の検証。並列に起動したサブエージェントを
+// 画面上で 1 ブロックに表示するために必要。どこで区切るか（他メッセージ・複数ツール・
+// 非エージェントツール）や、終了済み通知の正規化が正しいかを確認する。
 describe('groupParallelAgents', () => {
   it('returns empty array for empty input', () => {
     expect(groupParallelAgents([])).toEqual([]);
@@ -457,6 +493,9 @@ function labelsOf(items: DisplayItem[]): string[] {
   );
 }
 
+// 【補足】attachTurnOutputs: ターン中に変更されたファイル一覧（turn outputs 行）を
+// 各ターンの適切な位置に差し込む処理の検証。特に「要約（recap）メッセージより上」に
+// 置くこと、最初のユーザー発言より前から始まる履歴でも出力を失わないことを確認する。
 describe('attachTurnOutputs', () => {
   it('keeps outputs for a transcript that starts before a user turn', () => {
     const message = makeMultiToolGroup('tg1');
@@ -658,6 +697,9 @@ describe('attachTurnOutputs', () => {
   });
 });
 
+// 【補足】pinActiveParallelAgentsToTurnEnd: 実行中（または自動展開中）の並列エージェント行を
+// ターン末尾に移動する処理の検証。実行中のエージェント群を常に最新位置に見せる一方、
+// 完了済みのグループは時系列順のまま・同一参照のまま残す（不要な再描画を避ける）ことを確認する。
 describe('pinActiveParallelAgentsToTurnEnd', () => {
   const keys = (items: DisplayItem[]) =>
     items.map((item) => (item.type === 'message' ? item.message.id : item.key));
@@ -833,6 +875,8 @@ describe('pinActiveParallelAgentsToTurnEnd', () => {
   });
 });
 
+// 【補足】getTurnTimelineNode: 各表示行がタイムライン上でどの種類のノード
+// （thought / commentary / tool / plan / agents / status / none）になるかの分類を検証する。
 describe('getTurnTimelineNode', () => {
   const item = (
     message: Message,
@@ -914,6 +958,9 @@ describe('getTurnTimelineNode', () => {
   });
 });
 
+// 【補足】getSessionTimelineSignature: タイムラインのキャッシュキー（署名）の検証。
+// ストリーミングで本文が 1 文字ずつ伸びるたびにタイムラインを作り直すと重いため、
+// 構造が変わらない限り署名が変わらないことを確認する。
 describe('getSessionTimelineSignature', () => {
   it('keeps streaming text updates from invalidating the timeline cache', () => {
     const before = getSessionTimelineSignature([
@@ -949,6 +996,9 @@ describe('getSessionTimelineSignature', () => {
   });
 });
 
+// 【補足】getSessionTimelineEntries: ユーザーのターンごとに 1 件のタイムライン項目
+// （ラベル + 詳細テキスト）を作る処理の検証。詳細には最終回答を優先し、思考内容は
+// 露出させない、Markdown 記号を除去する、絵文字を途中で切らない、などを確認する。
 describe('getSessionTimelineEntries', () => {
   it('returns no entries for an empty transcript', () => {
     expect(getSessionTimelineEntries([])).toEqual([]);
@@ -1166,6 +1216,8 @@ describe('getSessionTimelineEntries', () => {
   });
 });
 
+// 【補足】画面に見えている行のインデックス範囲から、タイムライン上の範囲と
+// 「現在のターン」を求める処理の検証（スクロール位置に合わせたタイムラインのハイライト用）。
 describe('getSessionTimelineRangeForIndexes', () => {
   it('maps visible rows to a timeline range and current turn', () => {
     const messages = [
@@ -1230,6 +1282,8 @@ describe('getSessionTimelineRangeForIndexes', () => {
   });
 });
 
+// 【補足】仮想スクロールの行キー生成の検証。キーが衝突したり不安定だと、
+// 行の高さキャッシュが誤って使い回されスクロール位置がずれるため重要。
 describe('getDisplayItemVirtualKey', () => {
   it('keeps message and grouped rows in separate key namespaces', () => {
     expect(
@@ -1276,6 +1330,8 @@ describe('getDisplayItemVirtualKey', () => {
   });
 });
 
+// 【補足】行数がしきい値（VIRTUAL_SCROLL_THRESHOLD）を超えたときだけ仮想スクロール
+// （見えている行だけを描画する手法）を有効にする判定の検証。
 describe('shouldUseVirtualScroll', () => {
   it('enables virtual scrolling only above the default threshold', () => {
     expect(shouldUseVirtualScroll(VIRTUAL_SCROLL_THRESHOLD - 1)).toBe(false);
@@ -1289,6 +1345,8 @@ describe('shouldUseVirtualScroll', () => {
   });
 });
 
+// 【補足】行の高さが変わったとき、スクロール位置を補正すべきかの判定。ビューポートより
+// 完全に上にある行の高さ変化だけを補正し、見ている内容が跳ねないようにする。
 describe('shouldAdjustVirtualScrollPosition', () => {
   it('adjusts only for rows fully above the viewport', () => {
     expect(shouldAdjustVirtualScrollPosition(900, 1_000)).toBe(true);
@@ -1296,6 +1354,8 @@ describe('shouldAdjustVirtualScrollPosition', () => {
   });
 });
 
+// 【補足】メッセージ ID（またはツールの callId）から表示行のインデックスを探す処理の検証。
+// 検索結果やリンクから特定メッセージへスクロールする際に使われる。
 describe('findDisplayItemIndex', () => {
   it('finds a row by message id', () => {
     const items = groupParallelAgents([
@@ -1310,6 +1370,10 @@ describe('findDisplayItemIndex', () => {
   it('falls back to the call id when the message id was merged away', () => {
     // Simulates compact mode, where consecutive tool groups collapse into
     // the first group's message id.
+    //
+    // 日本語
+    // コンパクトモード（compact mode）を模擬する。このモードでは連続するツールグループが
+    // 先頭グループのメッセージ ID に統合されるため、後続グループの ID では見つからない。
     const merged: Message = {
       id: 'g1',
       role: 'tool_group',
@@ -1353,6 +1417,14 @@ describe('findDisplayItemIndex', () => {
   });
 });
 
+// 【補足】applyTurnCollapse のテスト用ラッパー。オプションをすべて既定値で埋めて呼ぶので、
+// 各テストは関心のあるオプションだけ指定すればよい。`Partial<T>` は T の全プロパティを
+// 省略可能にする型。既定値の意味:
+// - overrides: 空 = ユーザーによる手動の開閉操作なし
+// - isResponding: false = エージェントは応答完了済み
+// - backgroundSummaryGraceActive / waitForUnmatchedAgentCompletions: true = 猶予期間中
+//   （完了通知や要約がまだ来る可能性があるので待つ）
+// - enabled: true = 折りたたみ機能が有効
 function collapseItems(
   items: DisplayItem[],
   opts: Partial<{
@@ -1381,12 +1453,25 @@ function collapseItems(
   });
 }
 
+// 【補足】表示行を ID の配列に変換する。メッセージ行はメッセージ ID、それ以外
+// （turn_collapse 行の 'tc-<ユーザーID>' など）は key を使う。どの行が残り、
+// どの行が隠されたかを配列比較で簡潔に検証するため。
 function rowIds(items: DisplayItem[]): string[] {
   return items.map((item) =>
     item.type === 'message' ? item.message.id : item.key,
   );
 }
 
+// 【補足】applyTurnCollapse: このファイルの中心。完了したターンを
+// 「ユーザーのプロンプト + 区切り行（seam、展開用シェブロンと指標付き）+ 最終回答」に
+// 折りたたみ、中間ステップ（ツール呼び出し・思考・途中の説明文）を隠す。
+// 例外的に「開いたまま」にすべきケースが多く、それぞれを検証している:
+// 1. 応答中（isResponding）の最終ターン
+// 2. バックグラウンドエージェント/シェルが未完了、または完了後の要約待ち（猶予期間あり）
+// 3. 承認待ち（pending approval）のツール呼び出しを含むターン
+// 4. エラーで終わったターン、最終回答が無いターン（ただし次のターンが始まれば折りたたむ）
+// 5. MCP App を含むターン、ページング読み込みで既に展開表示されていたターン
+// さらに、区切り行に載せる経過時間（elapsed）・トークン数・ツール呼び出し数の集計も検証する。
 describe('applyTurnCollapse', () => {
   it('returns the same array reference when disabled', () => {
     const items = groupParallelAgents([
@@ -1493,6 +1578,11 @@ describe('applyTurnCollapse', () => {
     });
     // The pagination-completed turn stays open (its steps are visible); the
     // following complete turn still collapses as usual.
+    //
+    // 日本語
+    // ページング（pagination）で先頭まで読み込みが完了したターンは開いたまま
+    // （ステップが見える状態）にする。後続の完了済みターンは通常どおり折りたたむ。
+    // 【補足】ユーザーが既に見ていた行が読み込み完了の瞬間に突然隠れるのを防ぐため。
     expect(rowIds(out)).toEqual([
       'u1',
       'tc-u1',
@@ -1601,6 +1691,11 @@ describe('applyTurnCollapse', () => {
     // Every row stays visible; the head carries the seam but is not collapsed.
     // The streamed answer is provisional (not a step), so only the tool group
     // counts — a step-less reply stays step-less rather than flashing "1 step".
+    //
+    // 日本語
+    // すべての行が表示されたまま。先頭（ユーザー行）には区切り行（seam）が付くが折りたたまれない。
+    // ストリーミング中の回答は暫定的なもの（ステップではない）なので、数えるのはツールグループだけ。
+    // ステップの無い返信が一瞬「1 step」と表示されてしまうことはない。
     expect(rowIds(out)).toEqual(['u1', 'tc-u1', 'g1', 'a1']);
     expect(collapseOf(out, 0)?.collapsed).toBe(false);
     expect(collapseOf(out, 0)?.hiddenCount).toBe(1);
@@ -1627,6 +1722,7 @@ describe('applyTurnCollapse', () => {
       makeUserMessage('u1'),
       makeMultiToolGroup('g1'),
       // An intermediate status line, not a final answer — the turn is still live.
+      // 途中経過の状況説明であり最終回答ではない（ターンはまだ実行中）。
       { id: 'a1', role: 'assistant', content: 'Deterministic analysis clean…' },
     ]);
     const out = collapseItems(items, {
@@ -1635,6 +1731,10 @@ describe('applyTurnCollapse', () => {
     });
     // No final answer yet, so the fold drops the intermediate text too — only
     // the prompt row plus its standalone seam survive.
+    //
+    // 日本語
+    // まだ最終回答が無いので、折りたたむと途中のテキストも隠れる。残るのは
+    // プロンプト行と、単独の区切り行だけ（区切り線が宙に浮いた状態にならない）。
     expect(rowIds(out)).toEqual(['u1', 'tc-u1']);
     expect(collapseOf(out, 0)?.collapsed).toBe(true);
   });
@@ -1667,6 +1767,10 @@ describe('applyTurnCollapse', () => {
     const head = collapseOf(collapseItems(items, { isResponding: true }), 0);
     // The streamed answer is provisional, not a step → nothing to fold, so no
     // chevron flashes in then out when the turn completes.
+    //
+    // 日本語
+    // ストリーミング中の回答は暫定でありステップではない → 折りたたむものが無い。
+    // そのため、ターン完了時に開閉用のシェブロン（chevron）が一瞬現れて消えることはない。
     expect(head?.hiddenCount).toBe(0);
   });
 
@@ -1761,6 +1865,7 @@ describe('applyTurnCollapse', () => {
     ]);
     const out = collapseItems(items, { isResponding: true });
     // Active turn stays fully expanded, yet the seam carries live metrics.
+    // 実行中のターンは完全に展開されたままだが、区切り行には実行中の指標（経過時間・トークン数）が載る。
     expect(rowIds(out)).toEqual(['u1', 'tc-u1', 'g1', 'a1']);
     const head = collapseOf(out, 0);
     expect(head?.collapsed).toBe(false);
@@ -1857,6 +1962,10 @@ describe('applyTurnCollapse', () => {
     }
     // A rejected launch has no runtime output and never registered a
     // background task, so no completion notification can ever match it.
+    //
+    // 日本語
+    // 起動を拒否されたエージェントには実行時出力（rawOutput）が無く、バックグラウンドタスクとして
+    // 登録されてもいない。よって対応する完了通知は決して届かない（待つとターンが永遠に開いたままになる）。
     delete rejected.tools[0].rawOutput;
     const notified = [
       user,
@@ -2099,6 +2208,10 @@ describe('applyTurnCollapse', () => {
 
     // a2's notification never arrives, but the non-agent notification in the
     // answered final turn must not sweep in the older turn's launches.
+    //
+    // 日本語
+    // a2 の完了通知は届かないが、回答済みの最終ターンにあるエージェント以外の通知が、
+    // 古いターンで起動したエージェントを巻き込んで（待ち対象に加えて）はならない。
     expect(collapseOf(collapseItems(items), 'u2')?.collapsed).toBe(true);
     expect(collapseOf(collapseItems(items), 'u1')?.collapsed).toBe(true);
   });
@@ -2185,12 +2298,17 @@ describe('applyTurnCollapse', () => {
 
     // While the grace window is active the unmatched sibling keeps the turn
     // open.
+    // 猶予期間（grace window）中は、完了通知と対応の取れない兄弟エージェントがターンを開いたままにする。
     const held = collapseOf(collapseItems(items), 'u1');
     expect(held?.collapsed).toBe(false);
     expect(held?.liveStartedAt).toBe(1_000);
 
     // Once the grace expires the turn collapses even though the final
     // narration precedes the notification.
+    //
+    // 日本語
+    // 猶予が切れたら、最後の説明文が通知より前にあってもターンを折りたたむ。
+    // 【補足】呼び出し側は猶予切れを waitForUnmatchedAgentCompletions: false で伝える。
     const released = collapseOf(
       collapseItems(items, { waitForUnmatchedAgentCompletions: false }),
       'u1',
@@ -2598,6 +2716,7 @@ describe('applyTurnCollapse', () => {
       makeAssistantMessage('a1'),
     ]);
     // x1/x2 collapse into a single parallel_agents row upstream.
+    // x1/x2 は前段（groupParallelAgents）で 1 つの parallel_agents 行にまとめられる（なので隠れるステップは 1）。
     const out = collapseItems(items);
     expect(rowIds(out)).toEqual(['u1', 'tc-u1', 'a1']);
     expect(collapseOf(out, 0)?.hiddenCount).toBe(1);
@@ -2608,10 +2727,13 @@ describe('applyTurnCollapse', () => {
       makeUserMessage('u1'),
       makeMultiToolGroup('g1'),
       // Daemon SSE can leave content undefined despite the `string` type.
+      // 型は `string` だが、デーモンの SSE（Server-Sent Events）経由では content が undefined のことがある。
+      // 【補足】`as unknown as string` は型チェックを意図的にすり抜けて、その異常値を再現するための二段キャスト。
       { id: 'x', role: 'assistant', content: undefined as unknown as string },
     ]);
     const out = collapseItems(items);
     // No assistant-with-content → no final answer → stays expanded.
+    // 中身のある assistant 行が無い → 最終回答が無い → 展開されたまま。
     expect(rowIds(out)).toEqual(['u1', 'tc-u1', 'g1', 'x']);
     expect(collapseOf(out, 0)?.hiddenCount).toBe(2);
   });

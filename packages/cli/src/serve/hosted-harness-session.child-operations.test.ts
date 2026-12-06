@@ -4,6 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: hosted-harness セッション（hosted-harness-session.ts）の
+// 「子実行（child run）」まわりのテスト。親 Session が起動した子エージェント（child_agent）や
+// ワークフロー（workflow）の結果受理（acceptance）・通知（notification）、子からのメッセージ受信、
+// 停止（stop）、チーム（team）の再読み込み、子操作ルート（attach / fail / blocked 等）の拒否条件、
+// ライフサイクル claim（閉じかけの親が子を片付けるための特別な認可）を検証する。
+// 主な観点:
+//   1. 子の結果通知は「ウェイクポンプ（wake pump）」の仕事で、load を拒否する未決 Turn 扱いにしない
+//   2. ジャーナル（journal: Session の永続イベント列）に子実行ドメインの記録があっても再オープンできる
+//   3. 停止された子実行のメッセージ Turn は中断・キャンセルされ、何も「借り」（owed）が残らない
+//   4. ルートの拒否コード（400/404/409/503）と、claim スタンプが早期リターンで漏れないこと
+// 共通フィクスチャは hosted-harness-session.test-helper.ts、ウェイク系の補助は
+// hosted-harness-session-wake.test-helper.ts にある。
+
 import {
   BOOT_ID,
   PROMPT_ID,
@@ -57,12 +70,18 @@ import { HostedTeamSession } from './hosted-team-session.js';
 import { teamMemberPreamble } from './hosted-member-chain.js';
 import { hostedWakeContinuationId } from './hosted-wake-continuation.js';
 
+// 【補足】useHostedTextSession() が beforeEach/afterEach で一時ディレクトリ（state.root）・
+// モデルモック（state.model）・Broker モックなどの共通状態を毎テスト用意し、後片付けする。
 describe('Hosted Harness no-tool session', () => {
   useHostedTextSession();
 
   // The journal shape a child run's acceptance leaves behind when its
   // notification input is still owed: accepted, never settled, and the
   // Session holds no prompt of its own.
+  //
+  // 日本語
+  // 子実行の結果受理が残すジャーナルの形を事前に書き込む。通知入力はまだ「借り」（owed）のまま、
+  // つまり受理（accepted）済みだが決着（settled）しておらず、Session 自身のプロンプトは無い状態。
   async function prewriteChildNotificationSession(): Promise<string> {
     return prewriteChildNotificationOfSource('child_agent');
   }
@@ -70,10 +89,20 @@ describe('Hosted Harness no-tool session', () => {
   // The same planted acceptance notification with a workflow source:
   // its kind never changes the journal shape, only the `source` the wake
   // and close paths predicate on (#13803 K2).
+  //
+  // 日本語
+  // 同じ受理通知を workflow ソースで仕込む版。種類が変わってもジャーナルの形は同じで、
+  // 変わるのはウェイク経路とクローズ経路が判定に使う `source` だけ（#13803 K2）。
   async function prewriteWorkflowNotificationSession(): Promise<string> {
     return prewriteChildNotificationOfSource('workflow');
   }
 
+  // 【補足】HTTP ルートを通さず、core の openManagedSession で直接ジャーナルを作る。
+  //   1. ローカル JSONL のジャーナルストアとリソースストアを state.root 配下に作る
+  //   2. 定義（toolProfile / hookCatalog）とルートスナップショットを publish して Session を新規作成
+  //   3. submitInput で通知入力（'<task-notification />'）を受理させるが、Turn は実行しない
+  //   4. close して後続テストの load（POST /session/:id/load）が同じファイルを読み込めるようにする
+  // 戻り値は通知 Turn の ID（'run-1:accept:notify'）で、テストはこの ID の turn.settled を探す。
   async function prewriteChildNotificationOfSource(
     source: 'child_agent' | 'workflow',
   ): Promise<string> {
@@ -154,6 +183,10 @@ describe('Hosted Harness no-tool session', () => {
 
   // A Session that has accepted a child result: the restore verifier must
   // admit the child_acceptance domain its journal now carries.
+  //
+  // 日本語
+  // 子の結果を受理済みの Session を作る。復元時の検証器（restore verifier）は、ジャーナルが
+  // 持つようになった child_acceptance ドメインを受け入れなければならない。
   async function prewriteAcceptedChildSession(): Promise<string> {
     return prewriteAcceptedChildOfKind('child_agent');
   }
@@ -161,10 +194,20 @@ describe('Hosted Harness no-tool session', () => {
   // The same Session with its child result carried by a workflow record:
   // its notification input rides the workflow source through the wake and
   // close paths the monitor witness exercises for `monitor` (#13803 K2).
+  //
+  // 日本語
+  // 同じ Session で、子の結果を workflow 記録が運ぶ版。通知入力は workflow ソースのまま、
+  // monitor 用の検証（witness）が `monitor` で通しているのと同じウェイク経路・クローズ経路を通る（#13803 K2）。
   async function prewriteAcceptedWorkflowChildSession(): Promise<string> {
     return prewriteAcceptedChildOfKind('workflow');
   }
 
+  // 【補足】HostedChildAgentSession の本物の記録関数で、子実行のライフサイクルを順に進める:
+  //   admit（または admitWorkflow）→ dispatchStarted → attach → settleCompleted → accept
+  // accept で親への通知入力（'run-1:accept:notify'）が owed になる。
+  // interrupted=true のときは、その通知 Turn が途中まで走ってユーザーメッセージを書いた所で
+  // プロセスが落ちた状況を、sink に user 記録を直接書いて再現する（中断ウェイクの継続テスト用）。
+  // approvalSelections を yolo にするのは、承認待ちで Turn が止まらないようにするため【推測】。
   async function prewriteAcceptedChildOfKind(
     kind: 'child_agent' | 'workflow',
     interrupted = false,
@@ -295,6 +338,13 @@ describe('Hosted Harness no-tool session', () => {
   // the same wake-owned drain — its source names the record's own kind. The
   // kick is parked so the close, never the live pump, owns this settle: the
   // load witness below exercises the pump; this one exercises the drain.
+  //
+  // 日本語
+  // workflow 子の受理通知も、ウェイクが所有する同じ排出処理（drain）を通って閉じられる。その source は
+  // 記録自身の種類を示す。kick（ウェイクの起動）は止めてあるので、この決着を担うのは生きたポンプではなく
+  // クローズ処理になる。ポンプ側は後述の load のテストが、こちらは drain 側を検証する。
+  // 【補足】期待: DELETE /session/:id（204）後のジャーナルに、通知 Turn の turn.settled が
+  // outcome=cancelled / stopReason=session_closing で 1 件だけあり、以降 status は 404。
   it('settles a pending workflow child notification as session_closing when the Session closes', async () => {
     domainEnablement.childRun = true;
     const notificationTurnId = await prewriteAcceptedWorkflowChildSession();
@@ -339,6 +389,9 @@ describe('Hosted Harness no-tool session', () => {
     ).toBe(404);
   });
 
+  // 【補足】load 時に作られるウェイクポンプの依存（wakeDeps.last）に、共有の復旧判定関数
+  // monitorWakeNeedsRecovery（hosted-monitor-wake-turn.ts）がそのまま渡されていることを確認する。
+  // 別実装の判定が紛れ込むと、復旧が必要な Turn の扱いがポンプとクローズ経路でずれるため。
   it('wires the wake pump with the shared recovery predicate (M3b)', async () => {
     domainEnablement.monitorRun = true;
     await prewriteMonitorSession();
@@ -358,6 +411,15 @@ describe('Hosted Harness no-tool session', () => {
     ).toBe(204);
   });
 
+  // 【補足】中断された通知ウェイクの継続（continuation）を検証する。手順と期待:
+  //   1. interrupted=true で、通知 Turn がユーザーメッセージだけ書いて落ちたジャーナルを作る
+  //   2. load すると、継続 Turn（hostedWakeContinuationId で決まる ID）が completed で決着し、
+  //      child_run の配送状態が consumed になる
+  //   3. モデルは 1 回だけ、継続 ID と子の結果（'审阅通过'）を含むプロンプトで呼ばれる
+  //   4. user 記録は 1 件のまま（重複して書かない）、継続の turn_attempt も 1 件
+  //   5. 継続の input.accepted は元の通知 Turn の turn.settled より前に記録される
+  //   6. detach → 再 load してもモデルは再び呼ばれない（二重実行しない）
+  // detach は Turn の後片付けが終わるまで 409 になりうるので vi.waitFor で再試行する。
   it.each(['child_agent', 'workflow'] as const)(
     'continues an interrupted %s wake with no recovered call answer',
     async (kind) => {
@@ -451,6 +513,13 @@ describe('Hosted Harness no-tool session', () => {
   // R1-5: a pending child-acceptance notification is wake-pump work, not
   // a parked Turn — counted as unsettled, it would refuse every load and
   // wedge exactly the pump that was supposed to deliver it.
+  //
+  // 日本語
+  // R1-5: 未処理の子受理通知はウェイクポンプの仕事であって、止まっている（parked）Turn ではない。
+  // これを未決（unsettled）と数えると、すべての load が拒否され、まさにそれを配送するはずの
+  // ポンプが動けなくなる（wedge）。
+  // 【補足】stderr ログ（writeStderrLineSafe）をスパイし、'unsettled_input' による拒否が
+  // 出ていないことも確認する。
   it('loads a Session whose only owed input is a child acceptance notification', async () => {
     domainEnablement.childRun = true;
     const notificationTurnId = await prewriteChildNotificationSession();
@@ -468,6 +537,11 @@ describe('Hosted Harness no-tool session', () => {
     // before the close route executes, or DELETE races an active wake turn
     // (409 hosted_turn_active) and the fixture teardown races its journal
     // writes.
+    //
+    // 日本語
+    // load によってキュー上の通知が実行可能になった。クローズのルートを実行する前に、そのウェイクの
+    // 決着を待つ。待たないと DELETE が実行中のウェイク Turn と競合し（409 hosted_turn_active）、
+    // フィクスチャの後片付けもジャーナルへの書き込みと競合してしまう。
     await vi.waitFor(
       async () => {
         const journal = await LocalJsonlManagedSessionJournalStore.read({
@@ -492,6 +566,11 @@ describe('Hosted Harness no-tool session', () => {
     // The settled record lands while the pump's busy epoch is still
     // closing out, so the close can answer 409 for one more tick — a
     // refused close is a no-op, and the retry converges (F10's gate).
+    //
+    // 日本語
+    // 決着記録が書かれた時点では、ポンプの busy 期間（busy epoch）がまだ終わりきっていないので、
+    // クローズがもう 1 tick だけ 409 を返すことがある。拒否されたクローズは何もしない（no-op）ので、
+    // 再試行すれば収束する（F10 のゲート）。
     await vi.waitFor(
       async () => {
         expect(
@@ -505,6 +584,9 @@ describe('Hosted Harness no-tool session', () => {
 
   // #13803 (K2): the wake pump classifies a workflow child's acceptance
   // notification the same way — its source never wedges the load.
+  //
+  // 日本語
+  // ウェイクポンプは workflow 子の受理通知も同じように分類する。source が違っても load は詰まらない。
   it('loads a Session whose only owed input is a workflow acceptance notification', async () => {
     domainEnablement.childRun = true;
     const notificationTurnId = await prewriteWorkflowNotificationSession();
@@ -538,6 +620,8 @@ describe('Hosted Harness no-tool session', () => {
         ).toBe(true);
         // The settle lands while the pump's busy epoch is still closing
         // out; the close answers 409 until the prompt is released.
+        // （決着はポンプの busy 期間が終わりきる前に書かれる。プロンプトが解放されるまでクローズは
+        // 409 を返すので、hasActivePrompt=false になるまで待つ。）
         const status = await headers(
           supertest(server).get(`/session/${SESSION_ID}/status`),
         ).set('X-Qwen-Client-Id', loaded.body.clientId as string);
@@ -554,6 +638,10 @@ describe('Hosted Harness no-tool session', () => {
   // R1-32: the reopen verifier must admit the child_acceptance domain —
   // a Session that has accepted a child result must reopen, never refuse
   // its own committed history as an unsupported domain.
+  //
+  // 日本語
+  // R1-32: 再オープン時の検証器は child_acceptance ドメインを受け入れなければならない。子の結果を
+  // 受理済みの Session は再オープンできるべきで、自分がコミットした履歴を「未対応ドメイン」として拒否してはならない。
   it('reopens a Session whose journal carries a child_acceptance commit', async () => {
     domainEnablement.childRun = true;
     const notificationTurnId = await prewriteAcceptedChildSession();
@@ -581,6 +669,7 @@ describe('Hosted Harness no-tool session', () => {
     ).toBe(true);
     // The acceptance left its notification owed: let the wake settle it
     // before the close route executes, exactly like the R1-5 lifecycle.
+    // （受理によって通知が owed のまま残っている。R1-5 と同じ流れで、クローズ前にウェイクの決着を待つ。）
     await vi.waitFor(
       async () => {
         const settled = await LocalJsonlManagedSessionJournalStore.read({
@@ -609,6 +698,7 @@ describe('Hosted Harness no-tool session', () => {
     // The settled record lands while the pump's busy epoch is still
     // closing out, so the close can answer 409 for one more tick — a
     // refused close is a no-op, and the retry converges (F10's gate).
+    // （上の R1-5 のテストと同じ: busy 期間の終わり際は 1 tick だけ 409 になりうるので再試行で収束させる。）
     await vi.waitFor(
       async () => {
         expect(
@@ -622,6 +712,12 @@ describe('Hosted Harness no-tool session', () => {
 
   // H4d-b: a parent with one attached child run, built through the real
   // funnels; `build` then commits the message state under test.
+  //
+  // 日本語
+  // H4d-b: 本物の記録経路（funnel）を通して、attach 済みの子実行を 1 つ持つ親 Session を作る。
+  // その後 `build` コールバックが、テスト対象のメッセージ状態をコミットする。
+  // 【補足】build には children（HostedChildAgentSession）・messages（HostedSessionMessageSession）・
+  // managed を渡すので、テストごとに「子からの受信」「子への送信」などを自由に仕込める。
   async function prewriteMessageSession(
     build: (sides: {
       children: HostedChildAgentSession;
@@ -735,6 +831,11 @@ describe('Hosted Harness no-tool session', () => {
   // H4d-b: a Session whose journal carries a child's message must reopen
   // (the restore verifier admits the domain), run the message's wake turn,
   // and commit the receipt's consumption once that turn settles.
+  //
+  // 日本語
+  // H4d-b: 子からのメッセージを持つジャーナルの Session は再オープンでき（復元検証器がそのドメインを
+  // 受け入れる）、そのメッセージのウェイク Turn を実行し、Turn の決着後に受領（receipt）の消費をコミットする。
+  // 【補足】session_message ドメインの domain.committed が 2 件（受信時と消費時）になることで確認する。
   it('reopens a Session holding a child message and consumes it after its wake turn', async () => {
     const content = Buffer.from('which branch should I use?');
     await prewriteMessageSession(async ({ messages }) => {
@@ -779,6 +880,15 @@ describe('Hosted Harness no-tool session', () => {
     ).toBe(204);
   });
 
+  // 【補足】メッセージ操作ルート（/messages/operations）と子操作ルート（/children/operations）の
+  // 拒否コードの対応を確認する。親→子へ送信済み（msg_down）のメッセージがある状態で:
+  //   1. 未知の kind → 400 invalid_message_operation
+  //   2. 存在しない messageId の handover → 409 session_message_record
+  //   3. メッセージ未処理のまま子の結果をコミット（commit_result）→ 409 child_messages_pending
+  //   4. handover 後に別ターゲットで handover → 409 session_message_conflict
+  //   5. accepted 後でも、見たメッセージ数（messageCount）を名乗らない決着は 409、名乗れば 202
+  //   6. ストア障害（503 / 結果不明 / ジャーナル fence）は再試行可能な 503 系として返す
+  //   7. 存在しない子実行宛ては、何も公開する前に恒久的に拒否する
   it('maps the message route refusals and holds a child settlement for its message', async () => {
     await prewriteMessageSession(async ({ children }) => {
       await children.sendToChild({
@@ -844,6 +954,7 @@ describe('Hosted Harness no-tool session', () => {
       inputId: 'msg_down:message',
     }).expect(202);
     // The settlement must name the message it saw.
+    // （決着は、自分が見たメッセージを名乗らなければならない。messageCount が無いと 409。）
     const unseen = await child({
       kind: 'commit_result',
       result: 'done',
@@ -858,6 +969,7 @@ describe('Hosted Harness no-tool session', () => {
       messageCount: 1,
     }).expect(202);
     // A target store that faltered is a retry, never the target's verdict.
+    // （宛先のストアが一時的に失敗したのは「再試行せよ」であって、宛先が下した判定ではない。）
     const faltered = vi
       .spyOn(HostedSessionMessageSession.prototype, 'receive')
       .mockRejectedValueOnce(
@@ -878,6 +990,8 @@ describe('Hosted Harness no-tool session', () => {
     faltered.mockRestore();
     // An append whose outcome is unknown is the same retryable store fault:
     // a 409 here would make the relay reject a message that may yet commit.
+    // （結果不明の追記（ack が失われた）も同じく再試行可能なストア障害。ここで 409 を返すと、
+    // 後でコミットされるかもしれないメッセージをリレーが拒否してしまう。）
     const unsettled = vi
       .spyOn(HostedSessionMessageSession.prototype, 'receive')
       .mockRejectedValueOnce(
@@ -897,6 +1011,10 @@ describe('Hosted Harness no-tool session', () => {
     unsettled.mockRestore();
     // A proven journal fence is the same store-side retryable answer: a 4xx
     // here would make the relay reject a message whose receipt is durable.
+    // （ジャーナルの fence（別の書き手に締め出された）が確定した場合も、ストア側の再試行可能な応答と
+    // 同じ扱い。ここで 4xx を返すと、受領がすでに永続化されたメッセージをリレーが拒否してしまう。）
+    // 【補足】3 つの例外（503 HTTP エラー / ManagedSessionAppendUnsettledError /
+    // ManagedSessionJournalFencedError）はどれも 503 session_message_failed にそろえる。
     const fenced = vi
       .spyOn(HostedSessionMessageSession.prototype, 'receive')
       .mockRejectedValueOnce(
@@ -914,6 +1032,7 @@ describe('Hosted Harness no-tool session', () => {
     expect(fencedOutcome.status).toBe(503);
     expect(fencedOutcome.body.code).toBe('session_message_failed');
     fenced.mockRestore();
+    // 【補足】受領（receipt）の無いメッセージを consume しようとすると 409 session_message_record。
     const noReceipt = await message({ messageId: 'msg_down', kind: 'consume' });
     expect(noReceipt.status).toBe(409);
     expect(noReceipt.body.code).toBe('session_message_record');
@@ -928,6 +1047,7 @@ describe('Hosted Harness no-tool session', () => {
       contentDigest: createHash('sha256').update(content).digest('hex'),
     });
     // No such child run here: refused for good, before anything publishes.
+    // （この Session に run-2 という子実行は無い。何かを公開する前に恒久的に拒否する。）
     expect(refused.status).toBe(409);
     expect(refused.body.code).toBe('session_message_record');
     expect(
@@ -938,6 +1058,11 @@ describe('Hosted Harness no-tool session', () => {
 
   // H4d-b: a parent with the attached run-1 loaded; `receive` posts one
   // child message to it through the route.
+  //
+  // 日本語
+  // H4d-b: attach 済みの run-1 を持つ親 Session を load する。返す `receive` は、子からのメッセージを
+  // 1 件ルート経由で投稿する関数。
+  // 【補足】内容の SHA-256（contentDigest）も一緒に送る。サーバー側は内容とダイジェストの一致を検証する【推測】。
   async function loadMessageParent() {
     await prewriteMessageSession(async () => undefined);
     mockBrokerBroker();
@@ -969,10 +1094,20 @@ describe('Hosted Harness no-tool session', () => {
 
   // H4f × H4d-b: a stopped run's message turns stop with it — the one in
   // flight is aborted and the ones waiting behind it never run.
+  //
+  // 日本語
+  // H4f × H4d-b: 停止された子実行のメッセージ Turn は一緒に止まる。実行中のものは中断（abort）され、
+  // その後ろで待っているものは実行されない。
+  // 【補足】手順: msg_running でモデル呼び出しを宙づりにし、msg_waiting を後ろに積んでから stop。
+  // 1 秒待っても msg_waiting は決着せず（Turn の後片付け中は触らない）、次の stop で
+  // stop_requested として決着する。モデル呼び出しは 1 回のまま。
   it('stops the message turn in flight and the messages waiting behind it', async () => {
     const { server, receive, clientId } = await loadMessageParent();
+    // 【補足】`let x!: T` の `!` は「確定代入アサーション」。後で必ず代入されると TypeScript に伝え、
+    // 未初期化エラーを抑える（Java のローカル変数にはない構文）。
     let signal!: AbortSignal;
     // An aborted model call rejects, as the provider's does.
+    // （中断されたモデル呼び出しは、本物のプロバイダーと同じく reject する。）
     state.model.mockImplementationOnce(
       (input) =>
         new Promise((_resolve, reject) => {
@@ -996,6 +1131,7 @@ describe('Hosted Harness no-tool session', () => {
         .set('X-Qwen-Client-Id', clientId)
         .send({ operationId: randomUUID(), kind: 'stop' });
     // A message turn in flight is aborted; the waiting one never starts.
+    // （実行中のメッセージ Turn は中断され、待機中のものは開始されない。）
     expect((await stop()).status).toBe(202);
     expect(signal.aborted).toBe(true);
     const settledOf = async (turnId: string) =>
@@ -1013,6 +1149,7 @@ describe('Hosted Harness no-tool session', () => {
     await new Promise((resolve) => setTimeout(resolve, 1_000));
     expect(await settledOf('msg_waiting:message')).toBeUndefined();
     // The relay's next stop, with no turn running, settles it.
+    // （実行中の Turn が無い状態でリレーが次の stop を送ると、待機中のメッセージが決着する。）
     expect((await stop()).status).toBe(202);
     expect(await settledOf('msg_waiting:message')).toMatchObject({
       outcome: 'cancelled',
@@ -1028,6 +1165,11 @@ describe('Hosted Harness no-tool session', () => {
   // H4f × H4d-b: the control plane can lose its attachment before a stop
   // reaches the Session. Its load carries the stop, so the first pass the
   // load kicks starts none of the waiting messages.
+  //
+  // 日本語
+  // H4f × H4d-b: コントロールプレーン（control plane）は、stop が Session に届く前に接続（attachment）を
+  // 失うことがある。その場合は load 要求が stop を運ぶ（stopMessages: true）ので、load が起動する最初の
+  // ポンプ処理（pass）は待機中のメッセージを 1 つも開始しない。
   it("loads a stopped run's Session without starting its waiting message", async () => {
     const content = Buffer.from('which branch should I use?');
     await prewriteMessageSession(async ({ messages }) => {
@@ -1075,6 +1217,13 @@ describe('Hosted Harness no-tool session', () => {
   // A load the resident Session refuses — its identity, its Store or its
   // tool profile — stops nothing; one it admits stops its messages from
   // then on.
+  //
+  // 日本語
+  // 常駐中の Session が拒否する load（ID・Store・ツールプロファイルが食い違う）は何も止めない。
+  // 受け入れられた load だけが、それ以降のメッセージを止める。
+  // 【補足】拒否される 3 パターン: tenantId 違い（409）、baseUrl 違い（409 hosted_session_store_mismatch）、
+  // toolProfile 違い（409 hosted_tool_profile_conflict）。その後 msg_runs は通常どおり完了し、
+  // 受け入れられた load の後の msg_held ではモデルが呼ばれないことを確認する。
   it("stops a resident Session's messages only by a load it admits", async () => {
     const { server, receive } = await loadMessageParent();
     const load = (descriptor: Record<string, unknown>) =>
@@ -1128,6 +1277,11 @@ describe('Hosted Harness no-tool session', () => {
   // A message turn that died inside its attempt in an earlier process is
   // not a waiting input: the pump no longer picks it for a stopped
   // Session, so the stop runs its aftermath and nothing stays owed.
+  //
+  // 日本語
+  // 以前のプロセスで試行（attempt）の途中に落ちたメッセージ Turn は「待機中の入力」ではない。停止された
+  // Session ではポンプがもうそれを拾わないので、stop がその事後処理（aftermath）を実行し、借りは何も残らない。
+  // 【補足】「途中で落ちた」状態は、sink に user 記録（daemonPromptId=msg_up:message）を直接書いて再現する。
   it('settles the crashed message turn of a stopped run', async () => {
     const content = Buffer.from('which branch should I use?');
     await prewriteMessageSession(async ({ messages, managed }) => {
@@ -1184,6 +1338,14 @@ describe('Hosted Harness no-tool session', () => {
   // A message turn that died inside its attempt in an earlier process
   // (or, with `attempted: false`, one still waiting), loaded before its run
   // stopped: the load's pump pass picks it, and is held at `holdAt`.
+  //
+  // 日本語
+  // 以前のプロセスで試行の途中に落ちたメッセージ Turn（`attempted: false` なら、まだ待機中のもの）を、
+  // 子実行が止まる前に load する。load のポンプ処理がそれを拾い、`holdAt` の地点で一時停止させる。
+  // 【補足】holdWakePass（wake.test-helper）は、入力読み込み（'input read'）またはトランスクリプト投影
+  // （'transcript projection'）の処理を Promise で止める仕掛け。pass.open() で再開できるので、
+  // 「ポンプ処理の最中に stop が来た」という競合状態を決定的に再現できる。
+  // 戻り値の stop / recoveryBlocked / settles は、各テストが状態を観察するための小さな関数群。
   async function loadCrashedMessageTurn({
     attempted = true,
     holdAt = 'transcript projection',
@@ -1254,6 +1416,9 @@ describe('Hosted Harness no-tool session', () => {
     };
   }
 
+  // 【補足】stop は、落ちた Turn を処理中の load ポンプ処理が終わるまで待つ（stillWaiting で
+  // 'waiting' を確認）。pass.open() 後に 202 を返し、決着は 1 件だけ・復旧ブロックは解除・
+  // モデルは呼ばれない。待たずに stop 側でも決着させると二重決着になるため。
   it('has a stop wait out the load pass over a crashed message turn', async () => {
     const { server, pass, stop, recoveryBlocked, settles } =
       await loadCrashedMessageTurn();
@@ -1271,9 +1436,17 @@ describe('Hosted Harness no-tool session', () => {
     ).toBe(204);
   }, 45_000);
 
+  // 【補足】load のポンプ処理が事後処理に失敗して Session をブロック状態で残した場合、
+  // stop はその Turn を自分で消費（consume）せず、ポンプのブロック解除サイクルに任せることを確認する。
   it('leaves a crashed message turn the load pass left blocked to the pump', async () => {
     // The pass's aftermath loses its consume write once, so the pass
     // ends with the Session blocked and the input owed.
+    //
+    // 日本語
+    // ポンプ処理の事後処理で、消費の書き込み（turn_result 記録）を 1 回だけ失敗させる。
+    // その結果、処理は Session をブロック状態・入力を owed のままにして終わる。
+    // 【補足】sink.write をスパイし、1 回目の turn_result だけ「503 で失われた」ことにする。
+    // consumes で書き込み回数を数え、最後に 2 回（失敗 1 + 再試行成功 1）であることを確認する。
     const write = ManagedSessionRecordSink.prototype.write;
     let consumes = 0;
     vi.spyOn(ManagedSessionRecordSink.prototype, 'write').mockImplementation(
@@ -1294,6 +1467,8 @@ describe('Hosted Harness no-tool session', () => {
     expect((await stopping).status).toBe(202);
     // The pass re-arms its blocked cycle, which settles the crash and
     // lifts the block; a consume by the stop would have left it blocked.
+    // （ポンプ処理はブロックサイクルを再設定（re-arm）し、それが落ちた Turn を決着させてブロックを解除する。
+    // もし stop が消費していたら、ブロックは残ったままになっていた。）
     await vi.waitFor(
       async () => {
         expect(await recoveryBlocked()).toBe(false);
@@ -1309,6 +1484,8 @@ describe('Hosted Harness no-tool session', () => {
     ).toBe(204);
   }, 45_000);
 
+  // 【補足】stop の待ち時間が切れて先に返った（stop が待つのをやめた）場合でも、後から進んだポンプ処理が
+  // ブロックサイクルを再設定し、最終的に決着・ブロック解除まで到達することを確認する。
   it('re-arms the blocked cycle of a pass the stop stopped waiting for', async () => {
     const write = ManagedSessionRecordSink.prototype.write;
     let consumes = 0;
@@ -1323,6 +1500,8 @@ describe('Hosted Harness no-tool session', () => {
       },
     );
     // The stop's wait, cut from its production bound.
+    // （stop の待ち時間を、本番の上限から 200ms に短縮する。exclusive はスケジューラーの排他実行で、
+    // 第 2 引数が待ち時間の上限【推測】。）
     const exclusive = HostedMonitorWakeScheduler.prototype.exclusive;
     vi.spyOn(
       HostedMonitorWakeScheduler.prototype,
@@ -1334,6 +1513,7 @@ describe('Hosted Harness no-tool session', () => {
       await loadCrashedMessageTurn();
     // The wait expires before the pass has classified the crash: the stop
     // answers without settling anything.
+    // （ポンプ処理が落ちた Turn を分類する前に待ち時間が切れる。stop は何も決着させずに応答する。）
     expect((await stop()).status).toBe(202);
     expect(await settles()).toBe(0);
     expect(consumes).toBe(0);
@@ -1341,6 +1521,8 @@ describe('Hosted Harness no-tool session', () => {
     // The pass blocks and loses its consume. Its settle-verify read no
     // longer sees the stopped message input, and it re-arms all the same,
     // so its blocked cycle settles the crash and lifts the block.
+    // （ポンプ処理はブロックし、消費の書き込みを失う。決着確認の読み直しでは停止済みメッセージ入力が
+    // もう見えないが、それでも再設定するので、ブロックサイクルが落ちた Turn を決着させブロックを解除する。）
     await vi.waitFor(
       async () => {
         expect(await recoveryBlocked()).toBe(false);
@@ -1356,6 +1538,9 @@ describe('Hosted Harness no-tool session', () => {
     ).toBe(204);
   }, 45_000);
 
+  // 【補足】stop が待っている間に通常のプロンプト（POST /prompt）が受理されて Turn が走り出した場合、
+  // 待ち明けの再確認でそれに気付き、実行中の Turn の下で事後処理を走らせない。落ちた Turn の決着は、
+  // Session がアイドルに戻った後の次の stop に任せる。モデル呼び出しは modelHeld で宙づりにして制御する。
   it('has a stop that waited leave a crashed message turn to a later stop when a prompt was admitted meanwhile', async () => {
     let modelEntered = false;
     let openModel!: () => void;
@@ -1386,10 +1571,12 @@ describe('Hosted Harness no-tool session', () => {
     pass.open();
     // The re-check after the wait finds the prompt: no aftermath runs
     // under it.
+    // （待ち明けの再確認でプロンプトが見つかるので、その下では事後処理を実行しない。）
     expect((await stopping).status).toBe(202);
     expect(await settles()).toBe(0);
     openModel();
     // The relay's next stop, on an idle Session, settles the crash.
+    // （アイドルになった Session へのリレーの次の stop が、落ちた Turn を決着させる。）
     await vi.waitFor(
       async () => {
         expect((await stop()).status).toBe(202);

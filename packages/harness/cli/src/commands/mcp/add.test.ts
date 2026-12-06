@@ -401,6 +401,8 @@ describe('mcp add command', () => {
       );
     });
 
+    // 【補足】--transport を明示した場合は利用者の意図が明確なので、
+    // 「引数が URL に見える」という stderr への警告（looks like a URL）を出さないこと。
     it('should not warn about URL shape when --transport is explicit', async () => {
       const writeSpy = vi
         .spyOn(process.stderr, 'write')

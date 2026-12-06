@@ -8,7 +8,15 @@ import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { requestPrefixFacts } from './requestPrefixDiagnostics.js';
 
+// 【補足】このファイルの役割: requestPrefixDiagnostics.ts の requestPrefixFacts() のテスト。
+// この関数は LLM へ送るプロンプト（system メッセージ・tools 定義・会話メッセージ）の
+// SHA-256 ハッシュ（指紋 / fingerprint）を計算する。diagnosticInterceptors.ts の
+// emitModelRequestPrefix() から呼ばれ、「前回のリクエストと先頭部分（prefix）が変わったか」を
+// 診断ログに残す。プロンプトキャッシュ（prefix caching）が効かなくなった原因を、
+// 本文を記録せずに特定するのが目的。
 describe('request prefix diagnostics', () => {
+  // 【補足】会話部分だけを変えると messages のハッシュだけが変わり、system/tools は不変。
+  // 結果に本文（'private'）が含まれないこと、入力 prompt を書き換えないことも確認する。
   it('separates system, tools and conversation differences without exposing content', () => {
     const prompt = {
       messages: [
@@ -31,6 +39,9 @@ describe('request prefix diagnostics', () => {
     expect(facts['system_sha256']).toMatch(/^[a-f0-9]{64}$/);
   });
 
+  // 【補足】messages の先頭 4096 バイトだけのハッシュ（messages_prefix_sha256）も出す。
+  // 末尾だけ変わった場合、全体ハッシュは異なるが先頭ハッシュは一致するので
+  // 「先頭は同じ＝キャッシュは効くはず」と判断できる。
   it('keeps a bounded prefix comparable when a later suffix changes', () => {
     const facts = (suffix: string) =>
       requestPrefixFacts({
@@ -43,6 +54,9 @@ describe('request prefix diagnostics', () => {
     expect(first['messages_sha256']).not.toBe(next['messages_sha256']);
   });
 
+  // 【補足】tool_fingerprints / system_fingerprints はエントリごとの短い指紋をカンマ区切りで並べたもの。
+  // ツール指紋は「名前ハッシュ先頭 8 文字:内容ハッシュ」形式で、どのツール／どの system メッセージが
+  // 変わったかを特定できる。ツール名自体（'CodeMode'）も平文では出さないことを確認する。
   it('attributes a tools or system change to the entry that changed', () => {
     const prompt = (codeModeDescription: string, reminder: string) => ({
       messages: [

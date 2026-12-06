@@ -199,6 +199,7 @@ describe('SessionGoalMarker', () => {
     expect(rowKeyDown).toHaveBeenCalledOnce();
   });
 
+  // ダブルクリックが親行の名前変更ハンドラー（onDoubleClick）に届かないことを確認する。
   it('stops a double-click from reaching the row rename handler', () => {
     const onOpen = vi.fn();
     const rowDoubleClick = vi.fn();

@@ -11,6 +11,16 @@ import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 
+// 【補足】このファイルの役割: settings.json の agents.overrides（サブエージェントごとに使えるツールなどを
+// 上書きする設定）の読み込み・検証を確認するテスト。
+// - 検証対象は ./settings-validation.ts の validateSettings() と、テスト用ヘルパー
+//   ../test-utils/resolveSettings.ts の loadSettings()（本番の設定解決と同じ SettingsService を使う）。
+// - 「不正な値を復旧（recovery）処理で取り除く際に、正しい overrides まで消したりディスクを書き換えたりしない」
+//   ことと、「インラインの MCP サーバー定義は override に書けない（任意コマンド実行の防止）」ことが主眼。
+// 【補足】各テストで一時ディレクトリを作り、ユーザー設定ディレクトリ（ENV_CONFIG_DIR）をそこへ向ける。
+// vi.resetModules() でモジュールキャッシュを毎回捨てるのは、設定モジュールが読み込み時に環境変数を
+// 参照・キャッシュするため、テスト間で状態が漏れないようにする目的【推測】。
+// そのため対象モジュールは各テスト内で動的 import（await import(...)）している。
 let root: string;
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), 'settings-agent-overrides-'));
@@ -27,6 +37,9 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
+// 【補足】正しい形の overrides（tools が空配列のものも含む）が、エラーなし・内容そのままで読み込まれ、
+// しかも設定ファイルの中身が一文字も書き換えられないことを確認する。
+// 空配列 [] が「不正値」と誤判定されて削除される回帰を防ぐ目的。
 it('loads tool overrides without recovery removing them or rewriting disk', async () => {
   const overrides = {
     demo: {
@@ -45,6 +58,8 @@ it('loads tool overrides without recovery removing them or rewriting disk', asyn
   expect(await readFile(path, 'utf8')).toBe(raw);
 });
 
+// 【補足】tools が文字列配列でない（数値入り配列・単なる文字列）場合はスキーマ検証で失敗することを確認する。
+// %j は vitest のテスト名に引数を JSON 文字列として埋め込む書式指定子。
 it.each([{ tools: [1] }, { tools: 'read_file' }])(
   'rejects malformed override fields: %j',
   async (override) => {
@@ -56,6 +71,12 @@ it.each([{ tools: [1] }, { tools: 'read_file' }])(
   },
 );
 
+// 【補足】override 内に mcpServers（MCP サーバーの起動コマンド）を直接書くことは禁止されている。
+// もし許すと、信頼したプロジェクトの設定経由で任意コマンド（ここでは 'must-not-run'）が起動されうる。
+// このテストは次の 2 点を確認する:
+//   1. validateSettings() が未知キー（unrecognized_keys）として mcpServers を指摘して失敗すること。
+//   2. 信頼済みワークスペースの設定として読み込むと、mcpServers だけが取り除かれ tools は残ること、
+//      かつディスク上のファイルは書き換えられないこと（除去はメモリ上だけで行う）。
 it('rejects inline MCP overrides and removes them when loading trusted project settings', async () => {
   const input = {
     agents: {
@@ -77,6 +98,7 @@ it('rejects inline MCP overrides and removes them when loading trusted project s
       keys: ['mcpServers'],
     }),
   );
+  // 【補足】ワークスペースを信頼済みにする。未信頼だとプロジェクト設定自体が読まれず、除去処理を検証できない。
   const trust = await import('./trustedFolders.js');
   vi.spyOn(trust, 'isWorkspaceTrusted').mockReturnValue({
     isTrusted: true,

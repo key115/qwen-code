@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 出力スタイル（outputStyle。応答の口調・形式を決めるプロンプト断片）と
+// スキル（.qwen/skills/*/SKILL.md）が CLI 起動時に正しく読み込まれるかを、実ファイルを一時ディレクトリに
+// 作って検証する結合テスト（integration test）。
+// - 対象は ./config.ts の loadCliConfig() と、それが返す Config（@qwen-code/core）の initialize() 系。
+// - `--add-dir` で追加したディレクトリのスキルが「最初の」スナップショットに含まれること、
+//   ワークツリー（git worktree）へ移動しても元プロジェクトの出力スタイルが使われ続けることを確認する。
+// - 実ディスクを使うため、各テストは mkdtemp で作った一時ディレクトリを finally で必ず削除する。
 import { ENV_CONFIG_DIR } from '@qwen-code/core';
 import { loadSettings } from '../test-utils/resolveSettings.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -26,6 +33,9 @@ import {
 } from './config.js';
 import {} from './settings.js';
 import { createTestPermissionManager } from '../test-utils/permissionManager.js';
+// 【補足】本物の loadCliConfig() は permissionManager（ツール実行許可の管理）が必須引数。
+// テストでは毎回渡すのが手間なので、省略時にテスト用の PermissionManager を自動で補うラッパーを用意している。
+// `Omit<T, K> & { K?: ... }` は「T から K を除き、K を任意（optional）にした型」を作る TypeScript の書き方。
 const loadCliConfig = (
   settings: Parameters<typeof baseLoadCliConfig>[0],
   sessionId: string,
@@ -69,6 +79,9 @@ vi.mock('@qwen-code/resource', async (importOriginal) => {
   };
 });
 
+// 【補足】ワークスペースを常に「信頼済み（trusted）」扱いにする。信頼されていないフォルダでは
+// プロジェクト設定やスキルの読み込みが制限されるため、このモックがないと一時ディレクトリの
+// .qwen 配下が無視されてテストが成立しない。
 vi.mock('./trustedFolders.js', () => ({
   isWorkspaceTrusted: vi.fn(() => ({ isTrusted: true, source: 'file' })),
 }));
@@ -79,6 +92,14 @@ afterEach(() => {
 });
 
 describe('OutputStyle startup with --add-dir', () => {
+  // 【補足】SDK（非対話・--print）モードと対話（interactive）モードの両方で、
+  // `--add-dir` に指定した追加ディレクトリのスキルが起動直後の最初のスナップショットに入っているかを検証する。
+  // 手順:
+  //   1. 一時ディレクトリに workspace（cwd）と extra（追加ディレクトリ）を作り、extra にスキルを置く。
+  //   2. フラグ設定で outputStyle=Learning を入れつつ、CLI 引数で outputStyle=Explanatory を指定する。
+  //   3. Config を初期化し、スキル本文・出力スタイル名・再読み込みが起きていないことを確認する。
+  // reloadOutputStyles が呼ばれていない＝監視による後追い再読み込みに頼らず、初回で揃っていることの証明。
+  // CLI 引数（Explanatory）が設定（Learning）より優先されることも同時に確認している。
   it.each(['sdk', 'interactive'] as const)(
     'loads additional-directory skills in the first %s snapshot',
     async (startupMode) => {
@@ -88,6 +109,8 @@ describe('OutputStyle startup with --add-dir', () => {
       const skillDir = join(extra, '.qwen', 'skills', 'additional-skill');
       let config: Config | undefined;
       const reloadStyles = vi.spyOn(ProjectResource.prototype, 'reloadOutputStyles');
+      // 【補足】ユーザー設定ディレクトリ（通常は ~/.qwen）を一時ディレクトリに向け、開発者の実環境の
+      // 設定やスキルがテストに混入しないようにする。プラグイン読み込みも空結果に差し替えて外部依存を断つ。
       vi.stubEnv(ENV_CONFIG_DIR, join(root, 'user-config'));
       vi.spyOn(PluginManager.prototype, 'loadSessionPlugins').mockResolvedValue(
         {
@@ -123,6 +146,8 @@ describe('OutputStyle startup with --add-dir', () => {
           { cwd, startupMode },
         );
 
+        // 【補足】対話モードは本番でも initializeForInteractiveStartup() を先に呼んでから initialize() する。
+        // その起動順序を再現し、どちらの経路でもスキルが揃うことを確かめる。
         if (startupMode === 'interactive') {
           await config.initializeForInteractiveStartup();
         }
@@ -140,6 +165,11 @@ describe('OutputStyle startup with --add-dir', () => {
       }
     },
   );
+  // 【補足】ワークツリー（git worktree）に入ったり出たりしても、出力スタイルは元プロジェクトの
+  // .qwen/output-styles から読まれ続けることを検証する。
+  // 元プロジェクトとワークツリーの両方に同名スタイル "example" を置き、中身（Original / Worktree）で
+  // どちらが読まれたかを判別する。ディレクトリ名に日本語以外の非 ASCII（中文）と空白を含め、
+  // パス処理の文字化け・エスケープ漏れも同時に検出できるようにしている。
   it('keeps original-project styles when entering and leaving a worktree', async () => {
     const root = await mkdtemp(join(tmpdir(), 'output-style-worktree-'));
     const cwd = join(root, '中文 project');
@@ -181,6 +211,8 @@ describe('OutputStyle startup with --add-dir', () => {
       );
       await config.initialize();
       expect(config.getOutputStyle()?.prompt).toBe('Original');
+      // 【補足】ワークツリーへ移動した状態を再現する。設定ディレクトリ（getConfigDir）は
+      // originalCwd 側の .qwen のままであり、スタイルも Original が返ることを確認する。
       config.setWorktreeSettings({
         name: 'test',
         path: worktree,
@@ -193,6 +225,7 @@ describe('OutputStyle startup with --add-dir', () => {
       expect((await config.getAvailableOutputStyles())['example']?.prompt).toBe(
         'Original',
       );
+      // 【補足】ワークツリーから元の cwd に戻った後も、引き続き Original であることを確認する。
       config.setWorktreeSettings(undefined);
       config.setTargetDir(cwd);
       expect((await config.getAvailableOutputStyles())['example']?.prompt).toBe(

@@ -18,6 +18,22 @@ import { Storage } from '@qwen-code/core';
 import { SettingScope,
 } from './settings.js';
 
+// 【補足】このファイルの役割: プロジェクト設定ファイル（<workspace>/.qwen/settings.json）を
+// 実際にディスク上で書き換え、SettingsService のファイル監視（watcher）経由で
+// 設定スナップショット（LoadedSettings）が自動リロードされるかを検証する統合テスト。
+// - createCliSettingsService（./createCliSettingsService.ts）で本番相当のサービスを作る
+// - loadSettingsWithService / loadSettings（../test-utils/resolveSettings.ts）でスナップショットを得る
+// - watchChanges({ acceptChange, onChange }) の acceptChange は「この変更を受け入れるか」の
+//   承認フック（TUI では確認ダイアログに相当）、onChange は反映後の通知
+// ファイル監視は非同期なので、各テストは vi.waitFor で最大 8 秒待つ。
+// 各テストは finally で監視解除・service.dispose()・一時ディレクトリ削除を必ず行う
+// （監視ハンドルが残るとテストプロセスが終了しない）。
+
+// 【補足】1 つの SettingsService を共有する 2 つのスナップショットのうち、
+// 1) 承認する側（settings）だけが外部編集 new.md を反映し、拒否する側（blocked）は old.md のまま
+// 2) acceptChange フック内でさらにファイルを書き換え refreshSource: true を返すと、
+//    フック内で書いた最新内容（hook.md）が読み直されて反映される
+// ことを確認する。セッションごとに独立して承認/拒否できることの保証。
 it('reloads a project Settings snapshot from the shared SettingsService watcher', async () => {
   const workspace = mkdtempSync(join(tmpdir(), 'settings-manager-watch-'));
   const filePath = new Storage(workspace).getWorkspaceSettingsPath();
@@ -85,6 +101,9 @@ it('reloads a project Settings snapshot from the shared SettingsService watcher'
   }
 });
 
+// 【補足】自セッションの書き込みは「自分の変更なので通知しない（エコー抑止）」仕組みがある。
+// その抑止が、監視開始前の書き込み（session.md）のせいで、監視開始後の最初の外部編集
+// （external.md）まで誤って握りつぶさないことを確認する回帰テスト。
 it('does not suppress the first external edit after a pre-watch session write', async () => {
   const workspace = mkdtempSync(join(tmpdir(), 'settings-manager-late-watch-'));
   const filePath = new Storage(workspace).getWorkspaceSettingsPath();
@@ -122,6 +141,8 @@ it('does not suppress the first external edit after a pre-watch session write', 
   }
 });
 
+// 【補足】別の SettingsService で事前に読み込んだスナップショット（loadSettings の戻り値）を、
+// 後から attachSettingsService で別サービスの監視に紐付けても外部編集が反映されることを確認する。
 it('can attach a plain preloaded projection to SettingsService watching', async () => {
   const workspace = mkdtempSync(join(tmpdir(), 'settings-manager-attach-'));
   const filePath = new Storage(workspace).getWorkspaceSettingsPath();
@@ -151,6 +172,9 @@ it('can attach a plain preloaded projection to SettingsService watching', async 
   }
 });
 
+// 【補足】監視開始時に存在しない設定ファイルについて、作成 → 削除 → 再作成の 3 段階すべてで
+// 変更が検知され onChange('projectSettings') が呼ばれることを確認する。
+// 削除後は project 層が空（{}）に戻ること、mockClear で各段階の呼び出しを区別している点に注意。
 it('observes project settings creation, deletion and recreation', async () => {
   const workspace = mkdtempSync(join(tmpdir(), 'settings-manager-create-'));
   const filePath = new Storage(workspace).getWorkspaceSettingsPath();
@@ -204,6 +228,9 @@ it('observes project settings creation, deletion and recreation', async () => {
   }
 });
 
+// 【補足】同じワークスペースを開く 2 セッション（writer / reader）で、writer の setValue による
+// 書き込みは reader には変更として届き（承認フックが 1 回呼ばれる）、
+// writer 自身には跳ね返らない（自分の書き込みで承認ダイアログが出ない）ことを確認する。
 it('delivers a session write to another session without echoing to the writer', async () => {
   const workspace = mkdtempSync(join(tmpdir(), 'settings-manager-write-'));
   const filePath = new Storage(workspace).getWorkspaceSettingsPath();
@@ -241,6 +268,10 @@ it('delivers a session write to another session without echoing to the writer', 
   }
 });
 
+// 【補足】承認フックが常に拒否する状態でも、ユーザーが明示的に reload() した場合は
+// フックを経由せずに最新内容（blocked.md）を取り込み、subscribe したリスナーに 1 回通知される。
+// 一方で reload 後の自動検知（blocked-again.md）は従来どおり承認が必要なまま、であることを確認する。
+// 明示リロードが「以後ずっと自動反映を許可する」スイッチになってしまわないことの保証。
 it('explicit reload bypasses a rejecting watcher hook and updates the same session', async () => {
   const workspace = mkdtempSync(join(tmpdir(), 'settings-explicit-reload-'));
   const filePath = new Storage(workspace).getWorkspaceSettingsPath();

@@ -212,6 +212,8 @@ describe('mcp add-json command', () => {
     );
   });
 
+  // 【補足】--scope の値がそのまま upsertMcpServer の第 3 引数に渡ること（user / project の 2 件）。
+  // 第 5 引数 true は「既存なら書き込まない」（create-only）指定。
   it('should use user scope when --scope=user is used', async () => {
     await parser.parseAsync(
       ['--scope', 'user', 'my-server', '{"command":"echo"}'],

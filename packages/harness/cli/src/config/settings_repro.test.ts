@@ -6,6 +6,12 @@
  */
 
 import { loadSettings } from '../test-utils/resolveSettings.js';
+// 【補足】このファイルの役割: ユーザーから報告された「特定の settings.json で CLI がクラッシュする」
+// 問題の再現（repro）テスト。fs / os / trustedFolders / @qwen-code/core をすべてモックし、
+// 実ディスクに触れずに loadSettings（../test-utils/resolveSettings.ts）へ問題の設定内容を読ませる。
+// 現状は失敗するため it.skip で無効化されている（下記「skip: 现存失败」= 現在失敗中）。
+// 下の `/// <reference types=...>` は vitest のグローバル API（describe / it など）の型を読み込む
+// TypeScript の三重スラッシュ指令。
 /// <reference types="vitest/globals" />
 
 // Mock 'os' first.
@@ -72,6 +78,9 @@ vi.mock('fs', async (importOriginal) => {
 
 vi.mock('./extension.js');
 
+// 【補足】vi.hoisted() は vi.mock() のファクトリーより先に評価される値を作るための関数。
+// vi.mock はファイル先頭に巻き上げ（hoist）られるため、通常の const をファクトリー内で参照すると
+// 未初期化エラーになる。coreEvents.emitFeedback（ユーザーへの警告通知）を差し替えて観測可能にする。
 const mockCoreEvents = vi.hoisted(() => ({
   emitFeedback: vi.fn(),
 }));
@@ -94,6 +103,9 @@ describe('Settings Repro', () => {
   let mockStripJsonComments: Mocked<typeof stripJsonComments>;
   let mockFsMkdirSync: Mocked<typeof fs.mkdirSync>;
 
+  // 【補足】resetAllMocks でモックの実装まで初期化した後、既定の振る舞いを再設定する:
+  // ファイルは存在しない・中身は '{}'・JSON コメント除去は素通し・ワークスペースは信頼済み。
+  // 各テストは必要な部分だけ mockImplementation で上書きする。
   beforeEach(() => {
     vi.resetAllMocks();
 
@@ -119,6 +131,9 @@ describe('Settings Repro', () => {
   });
 
   // skip: 现存失败
+  // 【補足】（訳: スキップ理由 = 現在失敗している）報告された問題の settings.json（user 層のみ存在）を
+  // 読み込んでも例外にならず、merged.model.name がオブジェクトにならない（＝誤ったマージをしない）
+  // ことを確認するためのテスト。
   it.skip('should handle the problematic settings.json without crashing', () => {
     (mockFsExistsSync as Mock).mockImplementation(
       (p: fs.PathLike) => p === USER_SETTINGS_PATH,
