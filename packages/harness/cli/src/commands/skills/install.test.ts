@@ -5,8 +5,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: commands/skills/install.ts の handleInstall() / createInstallCommand()
+// （`qwen skills install <ソース>`）を検証するユニットテスト。
+// スキルのソース（Git リポジトリ URL やローカルパス）を取得して user / workspace スコープへ配置する処理で、
+// 実体は utils/skillUtils.ts の installSkill(ソース, スコープ, サブパス, onLog, requestConsent)。
+// ここではそれをモックし、CLI 層が次を正しく行うかを確認する:
+//   - 引数・オプション（--scope / -s、project 別名、--path サブディレクトリ）の受け渡し
+//   - 同意確認（第三者のスキルを導入する前の確認）: 通常は問い合わせ、--consent なら確認文を表示して省略、
+//     拒否されたら中断して終了コード 1
+//   - 進捗ログ（onLog）と結果・エラーの利用者向け表示（coreEvents.emitFeedback）
 import { vi, describe, it, expect, beforeEach } from 'vitest';
 
+// 【補足】vi.mock ファクトリーから参照するモックは vi.hoisted で作る（巻き上げ順の問題を避けるため）。
+// requestConsentNonInteractive は非対話（標準入力から y/n を読む）同意確認、
+// skillsConsentString は同意を求める説明文を作る関数。
 const mockInstallSkill = vi.hoisted(() => vi.fn());
 const mockRequestConsentNonInteractive = vi.hoisted(() => vi.fn());
 const mockSkillsConsentString = vi.hoisted(() => vi.fn());
@@ -25,6 +37,7 @@ vi.mock('../../utils/skillConsent.js', () => ({
   skillsConsentString: mockSkillsConsentString,
 }));
 
+// 【補足】利用者向けメッセージ（coreEvents.emitFeedback）をスパイに置き換え、ANSI を除いた平文で記録する。
 const { emitFeedback, coreEvents } = await vi.hoisted(async () => {
   const { createMockCoreFeedback } = await import(
     '../../test-utils/mockCoreFeedback.js'
@@ -32,6 +45,7 @@ const { emitFeedback, coreEvents } = await vi.hoisted(async () => {
   return createMockCoreFeedback({ stripAnsi: true });
 });
 
+// 【補足】core は完全モック。このコマンドが使う coreEvents と getErrorMessage だけを提供する。
 vi.mock('@qwen-code/core', () => ({
   coreEvents,
   getErrorMessage: vi.fn((e: unknown) =>
@@ -42,6 +56,7 @@ vi.mock('@qwen-code/core', () => ({
 import { handleInstall, createInstallCommand } from './install.js';
 
 describe('skill install command', () => {
+  // 【補足】process.exit を無効化し、同意確認は既定で「同意する」を返すように設定する。
   beforeEach(() => {
     vi.clearAllMocks();
     vi.spyOn(process, 'exit').mockImplementation(() => undefined as never);
@@ -49,6 +64,7 @@ describe('skill install command', () => {
     mockRequestConsentNonInteractive.mockResolvedValue(true);
   });
 
+  // 【補足】commander のコマンド定義（名前・説明・--scope の短縮形と選択肢）の検証。
   describe('installCommand', () => {
     it('should have correct command and describe', () => {
       const cmd = createInstallCommand();
@@ -73,6 +89,9 @@ describe('skill install command', () => {
     });
   });
 
+  // 【補足】installSkill のモックは、本物と同様に第 5 引数の同意確認コールバック（rc）を呼んでから結果を返す。
+  // これにより「同意確認が非対話の問い合わせ関数に確認文を渡して呼ばれる」ことまで検証できる。
+  // 成功時はスキル名と配置先（location）が表示されること。
   it('should call installSkill with correct arguments for user scope', async () => {
     mockInstallSkill.mockImplementation(async (_s, _sc, _p, _ol, rc) => {
       await rc([]);
@@ -104,6 +123,8 @@ describe('skill install command', () => {
     );
   });
 
+  // 【補足】--consent 指定時は問い合わせを省略するが、何に同意したかは記録として表示すること。
+  // CI などの非対話環境で使うためのフラグ。
   it('should skip prompt and log consent when --consent is provided', async () => {
     mockInstallSkill.mockImplementation(async (_s, _sc, _p, _ol, rc) => {
       await rc([]);
@@ -124,6 +145,7 @@ describe('skill install command', () => {
     expect(mockInstallSkill).toHaveBeenCalled();
   });
 
+  // 【補足】installSkill が onLog（第 4 引数）で通知した進捗が、そのまま利用者に表示されること。
   it('should surface installation progress to the user', async () => {
     mockInstallSkill.mockImplementation(async (source, _sc, _p, onLog) => {
       onLog(`Cloning skill from ${source}...`);
@@ -138,6 +160,7 @@ describe('skill install command', () => {
     );
   });
 
+  // 【補足】同意が拒否されたら installSkill 側が例外で中断し、エラー表示と終了コード 1 になること。
   it('should abort installation if consent is denied', async () => {
     mockRequestConsentNonInteractive.mockResolvedValue(false);
     mockInstallSkill.mockImplementation(async (_s, _sc, _p, _ol, rc) => {
@@ -158,6 +181,7 @@ describe('skill install command', () => {
     expect(mockExitCli).toHaveBeenCalledWith(1);
   });
 
+  // 【補足】workspace スコープと、リポジトリ内のサブディレクトリ（path）が第 2・第 3 引数で渡ること。
   it('should call installSkill with correct arguments for workspace scope and subpath', async () => {
     mockInstallSkill.mockResolvedValue([
       { name: 'test-skill', location: '/mock/workspace/skills/test-skill' },
@@ -178,6 +202,7 @@ describe('skill install command', () => {
     );
   });
 
+  // 【補足】インストール失敗時は例外を外に漏らさず、エラーメッセージを表示して終了コード 1 で終わること。
   it('should handle errors gracefully', async () => {
     mockInstallSkill.mockRejectedValue(new Error('Install failed'));
 

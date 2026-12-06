@@ -473,6 +473,13 @@ describe('MessageList effective Markdown streaming state', () => {
     });
   });
 
+  // 【補足】React の並行レンダリング（Concurrent Rendering）では、描画関数が実行されても
+  // DOM へコミットされずに破棄されることがある。MessageList は描画中のラッチ書き込みを
+  // pending 用 ref に入れ、コミット後にだけ確定 ref へ昇格させる設計。ここでは
+  //   1. startTransition + 永遠に解決しない Promise を throw する <Suspend /> で
+  //      「アイドル描画が走ったがコミットされない」状況を作り、
+  //   2. その後の応答中のコミットで、破棄された描画のラッチが昇格されていない（= live 行が
+  //      確定扱いされていない）ことを確認する。
   it('does not promote a latch written by an abandoned idle render', async () => {
     vi.stubGlobal(
       'ResizeObserver',
@@ -509,6 +516,8 @@ describe('MessageList effective Markdown streaming state', () => {
     };
     // The Suspense boundary must be part of every render so the transition
     // render is abandoned rather than committed as a remount.
+    // Suspense 境界は毎回の描画に含めておく必要がある。そうしないとトランジション描画が
+    // 破棄されず、再マウントとしてコミットされてしまう。
     const render = (
       isResponding: boolean,
       messages: Message[],
@@ -543,6 +552,8 @@ describe('MessageList effective Markdown streaming state', () => {
 
     // An idle render that never commits latches the live row in the pending
     // ref; the next committed (responding) render must not promote it.
+    // コミットされないアイドル描画が、ライブ行を pending 側の ref にラッチしてしまう。
+    // 次にコミットされる（応答中の）描画は、それを確定側へ昇格させてはならない。
     await act(async () => {
       startTransition(() => {
         root.render(
@@ -573,6 +584,8 @@ describe('MessageList effective Markdown streaming state', () => {
     const committedCalls = transformMarkdown.mock.calls.slice(abandonedCalls);
     // The abandoned render never committed: the first committed idle render's
     // latch still settles the stale row.
+    // 破棄された描画は一度もコミットされていない。最初にコミットされたアイドル描画のラッチは
+    // 引き続き古い行を確定させている。
     const staleCalls = committedCalls.filter(
       ([text]) => text === 'Stale answer',
     );
@@ -587,6 +600,8 @@ describe('MessageList effective Markdown streaming state', () => {
     );
   });
 
+  // 【補足】以下はコンパクトモード（ツール呼び出しと思考を 1 行に集約表示するモード）での検証。
+  // 集約された思考の内容だけが変わる更新（ストリーミング末尾の高速パス）でも、アイドルなら確定表示のままであること。
   it('settles a compact aggregated thought across idle content-only ticks', () => {
     const prompt: Message = { id: 'prompt', role: 'user', content: 'Question' };
     const tools: Message = {
@@ -621,6 +636,9 @@ describe('MessageList effective Markdown streaming state', () => {
     });
   });
 
+  // 【補足】権限承認待ち（pendingApproval）があると集約行は強制展開され、思考行が単独行として
+  // 出し直される。集約 → 展開 → 再集約のどの段階でも確定表示が保たれること
+  // （実装側は集約グループの ID と先頭メンバーの ID の両方をラッチしている）。
   it('keeps a settled compact thought settled when a pending approval force-expands its run', () => {
     const prompt: Message = { id: 'prompt', role: 'user', content: 'Question' };
     const thought: Message = {
@@ -651,6 +669,7 @@ describe('MessageList effective Markdown streaming state', () => {
     });
 
     // Responding while still aggregated: stays settled.
+    // 集約されたまま応答中になる: 確定のまま。
     render(true, undefined, { compactMode: true });
     expect(transformMarkdown).toHaveBeenLastCalledWith('plan', {
       source: 'thinking',
@@ -659,6 +678,7 @@ describe('MessageList effective Markdown streaming state', () => {
 
     // The approval force-expands the run; the thought re-emits standalone and
     // must stay settled.
+    // 承認待ちが集約を強制展開する。思考は単独行として出し直されるが、確定のままでなければならない。
     render(true, undefined, { compactMode: true, pendingApproval: approval });
     expect(transformMarkdown).toHaveBeenLastCalledWith('plan', {
       source: 'thinking',
@@ -666,6 +686,7 @@ describe('MessageList effective Markdown streaming state', () => {
     });
 
     // The approval resolves; the run re-aggregates and stays settled.
+    // 承認が解決すると再び集約され、確定のまま。
     render(true, undefined, { compactMode: true });
     expect(transformMarkdown).toHaveBeenLastCalledWith('plan', {
       source: 'thinking',
@@ -673,6 +694,7 @@ describe('MessageList effective Markdown streaming state', () => {
     });
   });
 
+  // 【補足】逆方向: 単独行として確定した思考が、後から隣接したツールグループに集約されても確定のままであること。
   it('keeps a settled standalone thought settled when an adjoined tool group aggregates it', () => {
     const prompt: Message = { id: 'prompt', role: 'user', content: 'Question' };
     const thought: Message = {
@@ -700,6 +722,8 @@ describe('MessageList effective Markdown streaming state', () => {
     });
   });
 
+  // 【補足】確定済みの集約行に新しいライブ思考が合流しても、そのライブ思考はストリーミング表示されること
+  // （ラッチが集約グループ全体を一律に確定させてしまわないことの確認）。
   it('lets a genuinely live thought stream when it adjoins a settled compact run', () => {
     const prompt: Message = { id: 'prompt', role: 'user', content: 'Question' };
     const thought: Message = {
@@ -732,6 +756,8 @@ describe('MessageList effective Markdown streaming state', () => {
 
     // A continuation turn's thinking folds into the same aggregated run; its
     // content never sat in the latch, so it must keep streaming.
+    // 継続ターンの thinking が同じ集約行に折り込まれる。その内容は一度もラッチに入っていないので、
+    // ストリーミングし続けなければならない。
     render(true, [prompt, thought, tools, liveThought], {
       compactMode: true,
     });

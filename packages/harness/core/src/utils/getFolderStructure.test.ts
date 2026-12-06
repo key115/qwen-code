@@ -14,9 +14,18 @@ import * as path from 'node:path';
 import { CONFIG_DIR } from './paths.js';
 import { BRAND_IGNORE_FILE_NAME } from '../config/constants.js';
 
+// 【補足】このファイルの役割: getFolderStructure.ts の単体テスト。getFolderStructure() はディレクトリを
+// 幅優先探索（BFS）で読み、`├───` / `└───` 罫線付きのツリー文字列を作る。utils/environmentContext.ts から
+// 呼ばれ、セッション開始時に「作業ディレクトリの構成」として LLM のコンテキストに渡される。
+// コンテキストウィンドウを食い過ぎないよう maxItems（既定 200）で表示件数を制限し、node_modules などの
+// 既定除外フォルダや .gitignore / ブランド ignore で無視されたものは中身を展開せず '名前/...' と表示する。
+// 期待値はテンプレートリテラルでツリー全体を書き、出力と完全一致（toBe）で比較している。
+// パス区切りは OS 依存なので path.sep を埋め込んでいる（Windows でも通るように）。
+
 describe('getFolderStructure', () => {
   let testRootDir: string;
 
+  // 【補足】テスト用の一時ディレクトリ配下に空ディレクトリ／空ファイルを作るヘルパー（親ディレクトリも自動作成）。
   async function createEmptyDir(...pathSegments: string[]) {
     const fullPath = path.join(testRootDir, ...pathSegments);
     await fsPromises.mkdir(fullPath, { recursive: true });
@@ -71,6 +80,9 @@ ${testRootDir}${path.sep}
     );
   });
 
+  // 【補足】既定の除外フォルダ（node_modules 等）は '...' 付きで表示され中身は展開されない。
+  // 何かが省略・除外されたときだけ、ヘッダーに「... は省略を意味する」旨の説明文が付く。
+  // ドットファイル（.hiddenfile）や空フォルダは除外されない。
   it('should ignore folders specified in ignoredFolders (default)', async () => {
     await createTestFile('.hiddenfile');
     await createTestFile('file1.txt');
@@ -122,6 +134,7 @@ ${testRootDir}${path.sep}
     expect(structure.trim()).toBe(expected);
   });
 
+  // 【補足】fileIncludePattern（正規表現）に合うファイルだけを表示する。フォルダ自体は残る。
   it('should filter files by fileIncludePattern', async () => {
     await createTestFile('fileA1.ts');
     await createTestFile('fileA2.js');
@@ -140,6 +153,8 @@ ${testRootDir}${path.sep}
     expect(structure.trim()).toBe(expected);
   });
 
+  // 【補足】ここから maxItems による打ち切りの検証。BFS なので浅い階層から順に件数を消費し、
+  // 上限に達した時点で残りは '...' で表される（深い階層の中身は表示されない）。
   it('should handle maxItems truncation for files within a folder', async () => {
     await createTestFile('fileA1.ts');
     await createTestFile('fileA2.js');
@@ -199,6 +214,7 @@ ${testRootDir}${path.sep}
     expect(structure.trim()).toBe(expected);
   });
 
+  // 【補足】存在しないディレクトリでも例外を投げず、エラー文を含む文字列を返すこと（LLM へのコンテキストとしてそのまま使えるように）。
   it('should handle non-existent directory', async () => {
     const nonExistentPath = path.join(testRootDir, 'non-existent');
     const structure = await getFolderStructure(nonExistentPath);
@@ -242,6 +258,9 @@ ${testRootDir}${path.sep}
     expect(structure.trim()).toBe(expected);
   });
 
+  // 【補足】fileService（FileDiscoveryService）を渡したときだけ .gitignore / ブランド ignore が適用される。
+  // .git ディレクトリを作るのは、Git リポジトリと認識させて .gitignore を有効にするため。
+  // '!/.qwen/config.yaml' のような否定パターンで再包含したファイルは表示されることも確認する。
   describe('with gitignore', () => {
     beforeEach(async () => {
       await fsPromises.mkdir(path.join(testRootDir, '.git'), {
@@ -332,12 +351,13 @@ ${testRootDir}${path.sep}
         fileService,
         fileFilteringOptions: {
           respectBrandIgnore: false,
-          respectGitIgnore: true, // Explicitly disable gemini ignore only
+          respectGitIgnore: true, // Explicitly disable gemini ignore only （ブランド ignore だけを明示的に無効化する）
           customIgnoreFilePaths: [],
         },
       });
       expect(structure).toContain('ignored.txt');
       // node_modules is still ignored by default
+      // node_modules は（ignore ファイルではなく既定の除外フォルダとして）引き続き除外される
       expect(structure).toContain(`node_modules${path.sep}...`);
     });
   });

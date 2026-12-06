@@ -7,10 +7,17 @@ import { I18nProvider } from '../i18n';
 import { TranscriptRenderModeProvider } from '../transcriptRenderMode';
 import styles from './MessageTimestamp.module.css';
 
+// 【補足】このファイルの役割: MessageTimestamp.tsx のテスト。
+// - formatTimestamp(): 同日なら HH:mm:ss、それ以外は yyyy-MM-dd HH:mm:ss に整形する純粋関数。
+// - MessageTimestamp コンポーネント: メッセージ本体を包み、時刻ツールチップ、コピーボタン、
+//   「More message actions」オーバーフローメニュー（ツール呼び出し一覧 / 編集 / 削除）を出し分ける。
+// jsdom 上に実際にマウントし、DOM の aria-label やメニュー項目をクエリして検証している。
+
 (
   globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
 
+// 【補足】render() でマウントしたものを記録し、afterEach でまとめてアンマウントする。
 const mounted: Array<{ root: Root; container: HTMLElement }> = [];
 
 afterEach(() => {
@@ -20,6 +27,7 @@ afterEach(() => {
   }
 });
 
+// 【補足】I18nProvider（英語）で包んでマウントする。ラベル文字列を英語で比較できるようにするため。
 function render(node: ReactNode): HTMLElement {
   const container = document.createElement('div');
   document.body.appendChild(container);
@@ -29,6 +37,9 @@ function render(node: ReactNode): HTMLElement {
   return container;
 }
 
+// 【補足】オーバーフローメニューを開く。Radix UI の DropdownMenu は jsdom ではクリックより
+// キーボード操作（ArrowDown）のほうが確実に開くため、keydown イベントを発火させている【推測】。
+// メニュー本体は portal で document.body 直下に描画されるので、項目は document から探す（menuItem 参照）。
 function openMenu(container: HTMLElement) {
   const trigger = container.querySelector<HTMLButtonElement>(
     'button[aria-label="More message actions"]',
@@ -52,6 +63,8 @@ function menuItem(label: string): HTMLElement {
 describe('formatTimestamp', () => {
   // Built from local-time parts so expectations are timezone independent
   // (month is 0-based: 5 = June).
+  // ローカル時刻の各部品から組み立てているので、期待値はタイムゾーンに依存しない
+  // （月は 0 始まり: 5 = 6 月。Java の旧 java.util.Date と同じ）。
   const now = new Date(2026, 5, 13, 12, 0, 0);
 
   it('shows only HH:mm:ss for a same-day timestamp', () => {
@@ -66,12 +79,14 @@ describe('formatTimestamp', () => {
 
   it('shows full yyyy-MM-dd HH:mm:ss for a previous year', () => {
     // Same month/day as `now` but last year — must not be read as "today".
+    // `now` と同じ月日だが前年。「今日」と誤判定してはならない（年まで比較しているかの確認）。
     const ts = new Date(2025, 5, 13, 9, 8, 7).getTime();
     expect(formatTimestamp(ts, now)).toBe('2025-06-13 09:08:07');
   });
 });
 
 describe('MessageTimestamp', () => {
+  // 【補足】document モード（エクスポート等の静的表示）では操作 UI を一切出さないこと。
   it('omits the action row and menu in document mode', () => {
     const container = render(
       <TranscriptRenderModeProvider value="document">
@@ -102,10 +117,13 @@ describe('MessageTimestamp', () => {
     expect(tip).not.toBeNull();
     // Every variant ends in HH:mm:ss; the leading parts depend on the real
     // "now", so assert the shape rather than an exact string here.
+    // どの形式でも末尾は HH:mm:ss になる。先頭部分は実際の「現在時刻」に依存するため、
+    // ここでは厳密な文字列ではなく形だけを検証する。
     expect(tip?.textContent).toMatch(/\d{2}:\d{2}:\d{2}$/);
     expect(container.textContent).toContain('body');
   });
 
+  // 【補足】timestamp が無く操作用 props も無ければ、ラッパー要素を挟まず子要素をそのまま描画すること。
   it('renders no wrapper when timestamp is undefined', () => {
     const container = render(
       <MessageTimestamp>
@@ -139,6 +157,7 @@ describe('MessageTimestamp', () => {
     );
   });
 
+  // 【補足】行内に直接出るボタンはコピーと「…」の 2 つだけで、編集はメニュー経由で呼ばれること。
   it('keeps only copy and overflow in the row and edits through the menu', () => {
     const onEdit = vi.fn();
     const ts = new Date(2026, 5, 13, 9, 8, 7).getTime();
@@ -191,6 +210,8 @@ describe('MessageTimestamp', () => {
     expect(onOpenTurnCalls).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】timestamp の有無・hideTimestamp・chatMode のどの組み合わせでも削除メニューが機能し、
+  // メニューが aria-labelledby でトリガーボタンに紐付き（アクセシビリティ）、選択後は閉じること。
   it.each([
     { timestamp: undefined },
     { timestamp: 1, hideTimestamp: true },
@@ -214,6 +235,7 @@ describe('MessageTimestamp', () => {
     expect(document.querySelector('[role="menu"]')).toBeNull();
   });
 
+  // 【補足】deleteDisabled のときは項目を隠さず無効表示（aria-disabled）にし、クリックしても onDelete を呼ばないこと。
   it('keeps a disabled deletion entry visible without dispatching it', () => {
     const onDelete = vi.fn();
     const container = render(
@@ -228,6 +250,7 @@ describe('MessageTimestamp', () => {
     expect(onDelete).not.toHaveBeenCalled();
   });
 
+  // 【補足】メニューに入れる操作が 1 つも無ければ「…」ボタン自体を出さないこと。
   it('omits the edit action when no handler is given', () => {
     const ts = new Date(2026, 5, 13, 9, 8, 7).getTime();
     const container = render(

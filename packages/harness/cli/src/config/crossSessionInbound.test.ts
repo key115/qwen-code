@@ -5,10 +5,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: crossSessionInbound.ts の resolveCrossSessionInbound() のテスト。
+// 設定 `security.crossSessionInbound`（他セッションから届くメッセージを accept = 受け入れ /
+// hold = 保留 / refuse = 拒否 のどれで扱うか）を、flag・local・user・project の 4 層から決める規則を確認する。
+// 規則の要点:
+//   1. 信頼できる層（flag ＞ local ＞ user）は通常の優先順位で決まる（local は信頼済みプロジェクトのみ）
+//   2. リポジトリ共有の project 層は「より厳しくする方向」（accept → hold → refuse）にしか効かない
+//   3. 結果には出所（source: 'user' | 'repo'）・層（scope）・ファイルパスが付き、`/peers` 表示や
+//      保留理由（repo-setting）の判定に使われる
+// 呼び出し元: startup/crossSessionMessaging.ts、ui/commands/peersCommand.ts。
 import { describe, expect, it } from 'vitest';
 import { resolveCrossSessionInbound } from './crossSessionInbound.js';
 import type { LoadedSettings } from './settings.js';
 
+// 【補足】テストで値を設定できる 4 つの層の名前（文字列リテラルのユニオン型）。
 type Scope = 'user' | 'project' | 'local' | 'flag';
 
 /**
@@ -40,11 +50,13 @@ function settings(
   } as unknown as LoadedSettings;
 }
 
+// 【補足】解決結果から policy だけを取り出す短縮ヘルパー。`?.` は結果が undefined なら undefined を返す。
 function policyOf(values: Partial<Record<Scope, string>>, isTrusted = true) {
   return resolveCrossSessionInbound(settings(values, isTrusted))?.policy;
 }
 
 describe('resolveCrossSessionInbound', () => {
+  // 【補足】どの層にも値が無ければ undefined（呼び出し側が既定の方針を使う）。
   it('returns undefined when no scope sets a value', () => {
     expect(policyOf({})).toBeUndefined();
   });
@@ -53,6 +65,7 @@ describe('resolveCrossSessionInbound', () => {
     expect(policyOf({ user: 'hold' })).toBe('hold');
   });
 
+  // 【補足】起動時に指定するフラグ設定（--settings）は user 設定より優先される。緩める方向（refuse → accept）でも有効。
   it('lets the flag scope win over the user scope', () => {
     expect(policyOf({ flag: 'accept', user: 'refuse' })).toBe('accept');
   });
@@ -82,10 +95,12 @@ describe('resolveCrossSessionInbound', () => {
   });
 
   describe('the repository scope may only tighten', () => {
+    // 【補足】project 層はリポジトリにコミットされ他人が書けるため、ユーザーの保留方針を accept に緩めることはできない。
     it('ignores a project value that loosens the user value', () => {
       expect(policyOf({ user: 'hold', project: 'accept' })).toBe('hold');
     });
 
+    // 【補足】逆に、より厳しい refuse への変更は安全なので採用される。
     it('honours a project value that tightens the user value', () => {
       expect(policyOf({ user: 'accept', project: 'refuse' })).toBe('refuse');
     });
@@ -98,6 +113,7 @@ describe('resolveCrossSessionInbound', () => {
       expect(policyOf({ project: 'refuse', local: 'accept' })).toBe('refuse');
     });
 
+    // 【補足】信頼できる層が未設定なら、project の hold がそのまま採用される（未設定 = accept 相当より厳しいため）。
     it('applies a repo value when no trusted scope set one', () => {
       expect(policyOf({ project: 'hold' })).toBe('hold');
     });
@@ -111,10 +127,13 @@ describe('resolveCrossSessionInbound', () => {
     });
   });
 
+  // 【補足】列挙値（accept / hold / refuse）以外の文字列はタイプミス等とみなし、未指定扱いにする。
   it('ignores values outside the enum', () => {
     expect(policyOf({ user: 'yolo' })).toBeUndefined();
   });
 
+  // 【補足】「どこから来た値か」（attribution = 出所の帰属）を検証するグループ。
+  // source はユーザーが制御する値か（'user'）、リポジトリ由来か（'repo'）を表す。
   describe('attribution', () => {
     it('reports the user scope and its file', () => {
       expect(resolveCrossSessionInbound(settings({ user: 'hold' }))).toEqual({
@@ -162,6 +181,7 @@ describe('resolveCrossSessionInbound', () => {
       ).toMatchObject({ policy: 'hold', source: 'repo', scope: 'project' });
     });
 
+    // 【補足】flag 層はユーザー自身が起動時に指定するものなので、source は 'user' になる。
     it('treats the flag scope as trusted rather than repo', () => {
       expect(
         resolveCrossSessionInbound(settings({ flag: 'hold' })),

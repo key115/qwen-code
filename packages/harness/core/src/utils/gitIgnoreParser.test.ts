@@ -11,6 +11,14 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import * as os from 'node:os';
 
+// 【補足】このファイルの役割: gitIgnoreParser.ts の GitIgnoreParser（git 本体と同じ規則でパスが無視対象かを
+// 判定するクラス）の単体テスト。services/fileDiscoveryService.ts や utils/filesearch/fileSearch.ts から使われ、
+// ファイル一覧・検索・読み込みツールが .gitignore 対象（node_modules やビルド成果物など）を扱わないようにする。
+// isIgnored(相対パス, isDirectory) の第 2 引数は「そのパスがディレクトリか」で、'dist/' のような
+// ディレクトリ専用パターンの判定に必要。
+// parser は beforeEach で .gitignore を作る前に生成しているので、ignore ファイルは isIgnored 呼び出し時に
+// （必要に応じて）読み込まれる遅延読み込みであることも暗に前提としている。
+
 describe('GitIgnoreParser', () => {
   let parser: GitIgnoreParser;
   let projectRoot: string;
@@ -21,6 +29,7 @@ describe('GitIgnoreParser', () => {
     await fs.writeFile(fullPath, content);
   }
 
+  // 【補足】空の .git ディレクトリを作り、Git リポジトリのルートとして認識させる。
   async function setupGitRepo() {
     await fs.mkdir(path.join(projectRoot, '.git'), { recursive: true });
   }
@@ -34,6 +43,8 @@ describe('GitIgnoreParser', () => {
     await fs.rm(projectRoot, { recursive: true, force: true });
   });
 
+  // 【補足】基本ルール: ルートの .gitignore、.git/info/exclude（コミットされないローカル専用の除外設定）、
+  // .git 自体は常に無視、ディレクトリ専用パターンは isDirectory=true のときだけ一致する、を確認する。
   describe('Core Git Logic', () => {
     beforeEach(async () => {
       await setupGitRepo();
@@ -72,6 +83,10 @@ describe('GitIgnoreParser', () => {
     });
   });
 
+  // 【補足】サブディレクトリの .gitignore の扱い:
+  //   - 深い階層のルールが浅い階層より優先される（subdir で '!special.log' と再包含できる）
+  //   - サブディレクトリのパターンはそのディレクトリ基準で解釈される（ルート直下の同名ファイルには効かない）
+  //   - 親ディレクトリ自体が無視されていれば、その中の .gitignore で再包含しても無効（git と同じ仕様）
   describe('Nested .gitignore precedence', () => {
     beforeEach(async () => {
       await setupGitRepo();
@@ -106,6 +121,9 @@ describe('GitIgnoreParser', () => {
     });
   });
 
+  // 【補足】細かな構文: 'docs/*' + '!docs/README.md' の組み合わせ（docs/ 自体は無視されない）、
+  // '\#' や '\!' のエスケープ（コメントや否定ではなく文字そのもの）、末尾空白の扱い
+  // （'foo\ ' はエスケープされた空白を含む、'bar ' の末尾空白は削除される）。
   describe('Advanced Pattern Matching', () => {
     beforeEach(async () => {
       await setupGitRepo();
@@ -134,6 +152,8 @@ describe('GitIgnoreParser', () => {
     });
   });
 
+  // 【補足】コンストラクタの第 2 引数で渡す追加パターンは、.gitignore より優先される（最後に評価される）。
+  // 呼び出し側が設定などから独自の除外・再包含ルールを足すための仕組み。
   describe('Extra Patterns (Constructor-passed)', () => {
     it('should apply extraPatterns with highest precedence', async () => {
       await createTestFile('.gitignore', '*.txt');

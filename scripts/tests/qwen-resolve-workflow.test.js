@@ -21,6 +21,20 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
 
+// 【補足】このファイルの役割: .github/workflows/qwen-code-pr-review.yml（PR レビュー/コマンド用ワークフロー）のうち、
+// 主に `@qwen-code /resolve` コメントで起動する「マージ競合の自動解決」ジョブ（resolve-pr → publish-resolution）と、
+// AI レビュージョブ（review-pr）の安全装置を検証するメタテスト。
+// 検証方法は 2 種類:
+//   1. YAML テキストを job()/step() で切り出し、重要な文字列（ガード条件、タイムアウト、プロンプト文言等）が
+//      正しいジョブ/分岐に「正しい順序で」あることを確認する静的検証。
+//   2. run: ブロックのシェルを extractBlock() で抜き出し、gh/git/timeout 等をスタブに差し替えて
+//      実際に bash で実行する振る舞い検証（例: review-pr が使う gh ラッパーが閉じた PR や古い head への
+//      書き込みを拒否するか）。
+// 関連: qwen-autofix.yml（同じ PR への push と競合しないよう並行制御を共有）、qwen-pr-review-workflow.test.js。
+// テスト名や本文中の (R11-7) (#10110) 等は過去のレビュー指摘/issue 番号。
+//
+// 【補足】repoRoot: このテストファイル（scripts/tests/）から 2 階層上＝リポジトリルート。
+// ESM には __dirname がないので import.meta.url → fileURLToPath で求める。
 const repoRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   '../..',
@@ -35,6 +49,14 @@ const repoRoot = path.resolve(
 // an exit-code probe skipped the coverage on every macOS host although
 // macOS ships /usr/bin/mkfifo. With no operand both implementations print
 // usage and exit non-zero; only ENOENT means "absent".
+// 日本語: プラットフォーム判定ではなく「機能の有無」の確認: FIFO による固まり（wedge）テストには mkfifo(1) が必要。
+// vitest.config は win32 だけを除外するので、merge_group/schedule で動く test_macos レーンでもこのスイートが動く。
+// mkfifo のないホストでは spawnSync('mkfifo', ...) が例外を投げずに ENOENT を返し、FIFO が作られないまま
+// wedge の検証が間違った理由で通ってしまう（R11-7）。GNU かどうかではなく「存在」を調べる: BSD の mkfifo は
+// `--help` を拒否するので、終了コードで判定すると /usr/bin/mkfifo がある macOS でも全ホストでスキップされていた。
+// オペランドなしならどちらの実装も使い方を表示して非ゼロ終了する。ENOENT だけが「存在しない」を意味する。
+// 【補足】FIFO（名前付きパイプ）は書き手がいないと open が永久にブロックする特殊ファイル。これを使って
+// 「読み込みにタイムアウトがないとハングする」退行を検出する。
 const hasMkfifo = (() => {
   const probe = spawnSync('mkfifo', [], { stdio: 'ignore' });
   return probe.error?.code !== 'ENOENT';
@@ -51,6 +73,14 @@ const hasMkfifo = (() => {
 // restoring PATH-stub resolution); the per-harness pins after the spread
 // still override. A sweep, not a name list: the next capture production
 // adds must not reopen the door.
+// 日本語: レビューレーンは本番の QWEN_CI_REAL_*（本物のコマンドのパスを捕捉した変数）をレビュー対象エージェントの
+// 環境に export しており、下の再生ハーネスはどれも process.env を展開している。それを継承すると、再生した
+// `"${QWEN_CI_REAL_X:-x}"` の読み取りが bin に置いたスタブではなく「本物の」コマンドに解決されてしまう —
+// FIFO wedge テストは FIFO が差し込まれないまま通り、上限（bound）を外す退行が、まさにこのスイートが動くと
+// 文書化されたレーンで緑のまま出荷される（R28-1）。そこで継承した捕捉変数を「すべて」最初に無効化する
+// （空文字は :- フォールバックでは未設定扱いになり、PATH 上のスタブ解決に戻る）。展開後のハーネスごとの指定は
+// 引き続き上書きできる。名前の列挙ではなく一括処理（sweep）にしているのは、本番が次に追加する捕捉変数でも
+// 穴が再び開かないようにするため。
 function neutralizedRealPins() {
   return Object.fromEntries(
     Object.keys(process.env)
@@ -59,10 +89,13 @@ function neutralizedRealPins() {
   );
 }
 
+// 【補足】文字列を正規表現内でリテラルとして扱えるよう特殊文字をエスケープする（Java の Pattern.quote 相当）。
 function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+// 【補足】ワークフロー YAML テキストから、インデント 2（jobs 直下）の `<name>:` から次の同レベルキーまでを切り出す。
+// 見つからなければ空文字（呼び出し側の toContain が失敗して気づける）。
 function job(workflow, name) {
   const start = workflow.indexOf(`\n  ${name}:`);
   if (start === -1) {
@@ -74,6 +107,7 @@ function job(workflow, name) {
     : workflow.slice(start, start + 1 + nextJob);
 }
 
+// 【補足】section（ジョブのテキスト等）から `- name: '<name>'` のステップを、次の `- name:` か次のジョブまで切り出す。
 function step(section, name) {
   const escaped = escapeRegExp(name);
   const match = section.match(
@@ -87,6 +121,11 @@ function step(section, name) {
 // The behavioural tests below execute shell sliced out of the workflow's
 // `run: |-` blocks; the index guards and the 10-space dedent live in one
 // place so a drifted helper cannot silently extract a wrong range.
+// 日本語: 下の振る舞いテストは、ワークフローの `run: |-` ブロックから切り出したシェルを実行する。
+// インデックスの検証と 10 スペースの字下げ除去を 1 箇所にまとめ、ずれたヘルパーが黙って間違った範囲を
+// 抜き出さないようにする。
+// 【補足】startMarker〜endMarker の範囲を返す。includeStart/includeEnd でマーカー自体を含めるか選べる。
+// マーカーが見つからなければ expect で即失敗する。
 function extractBlock(source, startMarker, endMarker, options = {}) {
   const { includeStart = true, includeEnd = true } = options;
   const start = source.indexOf(startMarker);
@@ -102,6 +141,9 @@ function extractBlock(source, startMarker, endMarker, options = {}) {
     .replace(/^ {10}/gm, '');
 }
 
+// 【補足】review-pr の 'Run review' ステップ内でヒアドキュメント（<<'QWEN_GH_WRAPPER'）として生成される
+// gh ラッパースクリプトの本文を取り出す。このラッパーはエージェントが gh で PR に書き込む前に
+// 「PR が OPEN か」「head SHA がレビュー対象から動いていないか」を検査する（guard_pr_write）。
 function reviewGhWrapper(runStep) {
   return extractBlock(
     runStep,
@@ -115,6 +157,10 @@ function reviewGhWrapper(runStep) {
 // read is a `timeout 5 head -c 128` open, and a lane without GNU coreutils
 // (macOS) ships no timeout(1). A bare pass-through is not sufficient: a
 // rename-swapped FIFO then blocks the open forever (R8-10).
+// 日本語: 上限を「実際に強制する」timeout(1) のスタブ: ラッパーの救済（salvage）マーカーの読み取りは
+// `timeout 5 head -c 128` による open であり、GNU coreutils のないレーン（macOS）には timeout(1) がない。
+// 単に素通しするだけでは不十分: rename で差し替えられた FIFO が open を永久にブロックしてしまう（R8-10）。
+// 【補足】Node で子プロセスを起動し、指定秒数後に SIGKILL して終了コード 124（GNU timeout と同じ）を返す。
 function boundedTimeoutStub() {
   const js =
     'const [dur, ...cmd] = process.argv.slice(1);' +
@@ -131,6 +177,10 @@ function boundedTimeoutStub() {
 // like a real open (no writer). Only a timeout bound resolves the read;
 // shimming both readers keeps the wedge red for a regression back to a
 // bare `cat`.
+// 日本語: head と cat の両方として置く読み取りスタブで、open の瞬間に対象ファイルを FIFO に rename で差し替える
+// （[ -f ] による事前チェックでは防げない時間窓）。その後は本物の open と同様にブロックする（書き手なし）。
+// 読み取りを終わらせられるのはタイムアウトの上限だけ。両方の読み取りコマンドを差し替えておくことで、
+// 素の `cat` に戻す退行でも wedge テストが赤のままになる。
 function swapAtOpenStub() {
   return (
     [
@@ -156,6 +206,16 @@ function runReviewGhWrapper(
   // watcher's past-threshold pin (#10110). salvageFifo plants a static
   // FIFO at the marker; swapSalvageOnRead rename-swaps one in at the
   // read's open — the window [ -f ] cannot refuse (R8-10).
+  // 日本語: salvageContent: 指定すると、その内容の救済マーカーファイルを作り QWEN_CI_REVIEW_SALVAGE_OK_FILE として
+  // export する — supersede（後続 push による置き換え）監視が閾値超えで固定するマーカー（#10110）。
+  // salvageFifo はマーカー位置に静的な FIFO を置き、swapSalvageOnRead は読み取りの open 時に FIFO を
+  // rename で差し込む — [ -f ] では拒否できない時間窓（R8-10）。
+  // 【補足】runReviewGhWrapper の流れ:
+  //   1. 一時ディレクトリにラッパー（gh）と偽の本物 gh（real-gh）を書く。real-gh は `pr view` には
+  //      FAKE_PR_STATE と FAKE_HEAD_SHA を返し、それ以外の呼び出しは引数を gh.log に記録する。
+  //   2. bin/ に timeout スタブ（必要なら head/cat の差し替えスタブ）を置き PATH の先頭にする。
+  //   3. ラッパーを args で実行し、終了コード・stderr・gh.log（実際に書き込みが通ったか）を返す。
+  //   ラッパーが書き込みを拒否すると終了コード 90 で、gh.log は空のまま。
   { salvageContent, salvageFifo = false, swapSalvageOnRead = false } = {},
 ) {
   const tempDir = mkdtempSync(path.join(tmpdir(), 'qwen-review-gh-'));
@@ -169,6 +229,8 @@ function runReviewGhWrapper(
       spawnSync('mkfifo', [salvagePath]);
       // A plant that silently failed would let the wedge case pass for
       // the wrong reason (the read of a missing file returns at once).
+      // 日本語: FIFO の設置が黙って失敗していると、wedge ケースが間違った理由で通ってしまう
+      // （存在しないファイルの読み取りは即座に返るため）。
       expect(statSync(salvagePath).isFIFO()).toBe(true);
     } else if (salvageContent !== undefined) {
       salvagePath = path.join(tempDir, 'salvage-ok');
@@ -193,6 +255,8 @@ function runReviewGhWrapper(
     // The marker read is a bounded `timeout 5 head -c 128` open: give the
     // wrapper a bound-enforcing timeout(1) on every lane (macOS ships
     // none) — and the swap head stub when the wedge arm is requested.
+    // 日本語: マーカーの読み取りは上限付きの `timeout 5 head -c 128` による open: どのレーンでも上限を強制する
+    // timeout(1) をラッパーに与える（macOS には無い）— wedge 分岐を要求されたときは差し替え用の head スタブも。
     const binDir = path.join(tempDir, 'bin');
     mkdirSync(binDir);
     writeFileSync(path.join(binDir, 'timeout'), boundedTimeoutStub());
@@ -209,11 +273,15 @@ function runReviewGhWrapper(
       // A regression that unbounds the marker read must turn the suite
       // RED on the harness bound, not hang it: spawnSync kills the child
       // at 30s and the status assertions fail on the missing exit.
+      // 日本語: マーカー読み取りの上限を外す退行は、スイートをハングさせるのではなくハーネスの上限で「赤」にしなければ
+      // ならない: spawnSync は 30 秒で子プロセスを kill し、終了コードがないため status の検証が失敗する。
       timeout: 30_000,
       env: {
         ...process.env,
         // Inherited review-lane captures would route the guard's bounded
         // marker read past the bin timeout/head stubs (R28-1).
+        // 日本語: 継承したレビューレーンの捕捉変数があると、ガードの上限付きマーカー読み取りが bin の timeout/head スタブを
+        // 迂回してしまう（R28-1）。
         ...neutralizedRealPins(),
         PATH: `${binDir}:${process.env.PATH}`,
         FAKE_GH_LOG: ghLogPath,
@@ -237,6 +305,9 @@ function runReviewGhWrapper(
 }
 
 describe('qwen resolve workflow', () => {
+  // 【補足】qwen-code-pr-review.yml の resolve-pr / publish-resolution / review-pr / authorize などの各ジョブを検証する
+  // メインのテスト群。resolveJob/reviewJob 等はこの describe の途中（下方）で定義される const だが、
+  // it のコールバックは describe 本体の評価後に実行されるので参照できる。
   const workflow = readFileSync(
     path.join(repoRoot, '.github/workflows/qwen-code-pr-review.yml'),
     'utf8',
@@ -249,6 +320,11 @@ describe('qwen resolve workflow', () => {
     // leg pushed at 04:05 and was rejected `fetch first`, throwing away a full
     // agent run. GitHub concurrency groups are repository-scoped, so an
     // IDENTICAL prefix in both files is what makes them mutually exclusive.
+    // 日本語: 両ジョブともベースブランチをマージして PR の head に push する。別々のワークフローにあるので、
+    // ワークフローごとの concurrency 名ではそれぞれ自分自身としか排他されない。#7355 で観測: /resolve が 03:51 に push し、
+    // autofix 側が 04:05 に push して `fetch first` で拒否され、エージェント実行 1 回分が丸ごと無駄になった。
+    // GitHub の concurrency グループはリポジトリ単位なので、両ファイルで「同一の」接頭辞を使うことが相互排他の鍵。
+    // 【補足】groupOf() は job の `concurrency: group: '<接頭辞>-${{ ... }}'` から接頭辞部分を正規表現で取り出す。
     const autofix = readFileSync(
       path.join(repoRoot, '.github/workflows/qwen-autofix.yml'),
       'utf8',
@@ -263,10 +339,12 @@ describe('qwen resolve workflow', () => {
     expect(resolveLock).toBeTruthy();
     // The invariant: renaming one side alone silently re-opens the race, and
     // nothing else in the suite would notice.
+    // 日本語: 不変条件: 片方だけ名前を変えると競合が黙って復活し、スイートの他の部分では誰も気づかない。
     expect(autofixLock).toBe(resolveLock);
 
     // Each side must still key the group on the PR number — a shared prefix
     // with a per-run suffix would serialise nothing.
+    // 日本語: どちらもグループのキーに PR 番号を使わなければならない — 共有の接頭辞でも実行ごとの接尾辞だと何も直列化されない。
     expect(job(workflow, 'resolve-pr')).toContain(
       `group: '${resolveLock}-\${{ github.event.issue.number || github.event.inputs.pr_number }}'`,
     );
@@ -275,6 +353,8 @@ describe('qwen resolve workflow', () => {
     );
     // Queue, never cancel: the loser of the race must run after the winner and
     // re-check, not be discarded (or discard the winner's in-flight work).
+    // 日本語: キャンセルせず順番待ちにする: 競合に負けた側は勝った側の後に実行して再確認すべきで、捨てられたり
+    // （勝った側の実行中の作業を捨てたり）してはならない。
     for (const [text, name] of [
       [workflow, 'resolve-pr'],
       [autofix, 'review-address'],
@@ -284,6 +364,8 @@ describe('qwen resolve workflow', () => {
   });
 
   it('uses the existing PR command workflow', () => {
+    // 【補足】/resolve は独立ワークフロー（旧 qwen-fix-conflicts.yml）ではなく、既存の PR コマンド用ワークフローに
+    // 統合されていること、およびコメント本文・PR が open であること・authorize ジョブの判定を起動条件にしていることを確認。
     expect(
       existsSync(
         path.join(repoRoot, '.github/workflows/qwen-fix-conflicts.yml'),
@@ -304,6 +386,7 @@ describe('qwen resolve workflow', () => {
   });
 
   it('cancels in-flight lifecycle reviews when the PR closes', () => {
+    // 【補足】PR が閉じられたら実行中のレビューをキャンセルする（トップレベルの concurrency 設定）ことを確認。
     const concurrencyStart = workflow.indexOf('\nconcurrency:');
     const concurrency = workflow.slice(
       concurrencyStart,
@@ -331,18 +414,27 @@ describe('qwen resolve workflow', () => {
     // the threshold, post against the reviewed head) vs CEDE (end early);
     // `closed` still cancels — a closed PR's review is pointless and its
     // posting is blocked by the OPEN guard anyway.
+    // 日本語: 一字一句で固定する: ここに `synchronize` を再追加すると、投稿の数分前だった 4 時間 6 分のレビューを捨てた
+    // 宣言的キャンセルが黙って復活する（PR #9729、run 32726618419）。現在は push すると PR グループに PENDING として
+    // 並び、実行中の run の supersede 監視が KEEP（閾値を超えていれば救済し、レビューした head に対して投稿）か
+    // CEDE（早期終了して譲る）かを決める。`closed` は引き続きキャンセルする — 閉じた PR のレビューは無意味で、
+    // どのみち OPEN ガードが投稿を止める。
     expect(concurrency).toContain(
       "cancel-in-progress: \"${{ github.event_name == 'pull_request_target' && github.event.action == 'closed' }}\"",
     );
     // The other half of the model: every CEDE branch relies on a push
     // QUEUING a replacement lifecycle run, which only happens while
     // `synchronize` stays a pull_request_target trigger.
+    // 日本語: このモデルのもう半分: CEDE の各分岐は、push によって代わりのライフサイクル run が「キューに入る」ことに
+    // 依存しており、それは `synchronize` が pull_request_target のトリガーである間しか起きない。
+    // 【補足】ここだけは yaml で parse して on.pull_request_target.types を見ている。
     const types = parse(workflow).on?.pull_request_target?.types ?? [];
     expect(types).toContain('synchronize');
     expect(types).toContain('closed');
   });
 
   it('listens for /resolve comments', () => {
+    // 【補足】`@qwen-code /resolve` ちょうど、または後ろに引数が続く形を受け付け、旧コマンド /fix_conflicts は残っていないこと。
     expect(workflow).toContain(
       "github.event.comment.body == '@qwen-code /resolve'",
     );
@@ -363,6 +455,8 @@ describe('qwen resolve workflow', () => {
     expect(workflow).toContain('Check the [workflow run]');
     // Report-skipped-request must run even when the prepare step crashes — its
     // always() gate is what lets the EXIT-trap decision=failed actually report.
+    // 日本語: Report skipped request は prepare ステップがクラッシュしても動かなければならない — always() 条件があるからこそ、
+    // EXIT トラップが設定した decision=failed が実際に報告される。
     expect(resolveJob).toContain('Report skipped request');
     expect(resolveJob).toContain(
       "always() && (steps.prepare.outputs.decision == 'skip'",
@@ -370,11 +464,14 @@ describe('qwen resolve workflow', () => {
   });
 
   it('fails unknown conflict detection explicitly', () => {
+    // 【補足】競合の有無が判定できない（unknown）ときは黙って進めず、明示的に失敗させることを確認。
     expect(workflow).toContain('if [ "$conflict" = "unknown" ]; then');
     expect(workflow).toContain('Could not determine conflict status');
   });
 
   it('only resolves conflicts — runs no build, typecheck, lint, test, or install', () => {
+    // 【補足】資格情報を持つ resolve-pr ジョブでは PR のコード（npm スクリプトや依存インストール）を実行しない
+    // （悪意ある PR のコード実行で資格情報が漏れるのを防ぐ）ことを確認。
     expect(resolveJob).not.toContain('npm run build');
     expect(resolveJob).not.toContain('npm run typecheck');
     expect(resolveJob).not.toContain('npm run lint');
@@ -389,6 +486,12 @@ describe('qwen resolve workflow', () => {
     // stopped mid-word (#2993, #4256, #6206 all ended at 2100 bytes total).
     // The inventory duplicates the diff; what only the resolver knows is the
     // root cause, whether the merge was semantic, and what it could not check.
+    // 日本語: この契約ができる前に測定した結果: 実質的な /resolve の要約はどれもファイルごとの一覧で、バイト上限に
+    // ちょうど達して単語の途中で途切れていた（#2993、#4256、#6206 はすべて合計 2100 バイトで終わっていた）。
+    // 一覧は diff の重複にすぎない。解決者だけが知っているのは、根本原因、マージが意味的（semantic）だったか、
+    // 何を確認できなかったか。
+    // 【補足】そのため 'Resolve conflicts' ステップのプロンプトに、4000 バイト未満・一覧は最初に削る・
+    // 4 つの見出しを書く、という指示が含まれることを確認する。
     const prompt = step(resolveJob, 'Resolve conflicts');
     expect(prompt).toContain('Keep the summary under 4000 bytes');
     expect(prompt).toContain(
@@ -400,19 +503,27 @@ describe('qwen resolve workflow', () => {
     expect(prompt).toContain('**What you could not verify.**');
     // /resolve runs no tests AND may not edit non-conflicted files, so a merge
     // that breaks an untouched test can only be reported, never fixed here.
+    // 日本語: /resolve はテストを実行せず、競合していないファイルも編集できないので、手を付けていないテストを壊す
+    // マージはここでは報告しかできず、修正はできない。
     expect(prompt).toContain('NON-conflicted test');
     // Project convention for anything posted as a PR comment.
+    // 日本語: PR コメントとして投稿するものに対するプロジェクトの慣例（中国語の説明を折りたたみで付ける）。
     expect(prompt).toContain('<summary>中文说明</summary>');
   });
 
   it('truncates an over-long report visibly, on a character boundary', () => {
     // The report is composed in the publish job.
+    // 日本語: レポートは publish ジョブで組み立てられる。
+    // 【補足】publish-resolution ジョブから SUMMARY_MAX_BYTES 定義〜append_safe_file() 関数までを正規表現で切り出し、
+    // bash で実際に実行して、長すぎるレポートの切り詰め方を検証する。
     const helper = job(workflow, 'publish-resolution').match(
       /(SUMMARY_MAX_BYTES=\d+\n[\s\S]*?append_safe_file\(\) \{[\s\S]*?\n {10}\})/,
     )?.[1];
     expect(helper).toBeTruthy();
     // The instructed limit must sit BELOW the enforced one, or a report that
     // obeys the prompt still gets cut.
+    // 日本語: プロンプトで指示する上限（4000）は、強制する上限より「下」でなければならない。
+    // そうでないとプロンプトに従ったレポートでも切られてしまう。
     const cap = Number(helper.match(/SUMMARY_MAX_BYTES=(\d+)/)[1]);
     expect(cap).toBeGreaterThan(4000);
 
@@ -439,6 +550,7 @@ describe('qwen resolve workflow', () => {
     };
 
     // A report inside the budget is passed through whole and unannotated.
+    // 日本語: 予算内のレポートはそのまま、注記なしで通す。
     const short = new TextDecoder().decode(
       run('# Merge report\n\nRoot cause: #7351 touched the same chain.\n'),
     );
@@ -446,6 +558,7 @@ describe('qwen resolve workflow', () => {
     expect(short).not.toContain('truncated at');
 
     // An over-long one is cut AND says so — the silent stop is the bug.
+    // 日本語: 長すぎるものは切った上で「切った」と明記する — 黙って途切れることこそがバグ。
     const long = new TextDecoder().decode(run(`${'x'.repeat(cap + 500)}\n`));
     expect(long).toContain(`truncated at ${cap} bytes`);
     expect(long).toContain('attached to this [workflow run](');
@@ -454,10 +567,15 @@ describe('qwen resolve workflow', () => {
     // it must be dropped rather than emitted as a broken tail. One leading
     // ASCII byte offsets the 3-byte characters so the cap falls INSIDE one —
     // without the offset the cut would land cleanly and prove nothing.
+    // 日本語: 切断はバイト境界で行われるので、境界をまたぐマルチバイト文字は壊れた末尾として出力せず捨てなければならない。
+    // 先頭に ASCII 1 バイトを置いて 3 バイト文字（'中'）の位置をずらし、上限がちょうど文字の「途中」に来るようにする —
+    // ずらさないと切断がきれいに収まり、何も証明できない。
     const wideBuf = run(`x${'中'.repeat(Math.ceil(cap / 3) + 2)}`);
     // Fatal-decode the raw bytes bash emitted: a split multi-byte character
     // would throw here. Re-encoding a JS string first (TextEncoder) can never
     // produce invalid UTF-8, so that round-trip would make this assertion inert.
+    // 日本語: bash が出力した生のバイト列を fatal モードでデコードする: マルチバイト文字が分断されていればここで例外になる。
+    // 先に JS 文字列を再エンコード（TextEncoder）すると不正な UTF-8 は決して生じないので、その往復ではこの検証が無意味になる。
     expect(() =>
       new TextDecoder('utf-8', { fatal: true }).decode(wideBuf),
     ).not.toThrow();
@@ -467,6 +585,7 @@ describe('qwen resolve workflow', () => {
   });
 
   it('uses resolve naming for run artifacts', () => {
+    // 【補足】成果物名・作業ディレクトリ・結果コメントのマーカーが resolve の命名で統一されている（旧名が残っていない）こと。
     expect(workflow).toContain('qwen-resolve-');
     expect(workflow).toContain('/tmp/qwen-resolve');
     expect(workflow).toContain('<!-- qwen-resolve-result -->');
@@ -474,6 +593,8 @@ describe('qwen resolve workflow', () => {
   });
 
   it('isolates review agent state per run', () => {
+    // 【補足】セルフホストランナーではディレクトリが再利用されるため、エージェントの状態（QWEN_HOME、/tmp/stage-*.md）を
+    // 実行ごとに消して作り直し、前回のレビューの残骸が混ざらないようにしていることを確認。
     const cleanStep = step(reviewJob, 'Clean stale agent state');
     const agentStep = step(reviewJob, 'Run review');
 
@@ -486,6 +607,8 @@ describe('qwen resolve workflow', () => {
   });
 
   it('allows maintainers to extend review timeout from /review comments', () => {
+    // 【補足】`/review --timeout=<分>` や `timeout=<分>` でタイムアウトを延長でき、桁数（3 桁超は拒否）と
+    // 上限（リポジトリ変数 QWEN_REVIEW_MAX_TIMEOUT_MINUTES）で検証されることを確認。
     const contextStep = step(reviewJob, 'Resolve PR context');
     const runStep = step(reviewJob, 'Run review');
 
@@ -503,6 +626,9 @@ describe('qwen resolve workflow', () => {
     // through the step's env: the run body must stay free of `${{ }}` or the
     // whole workflow exceeds the 21000-character expression limit and becomes
     // invalid. Both halves are asserted so neither can drift alone.
+    // 日本語: 上限値は引き続きリポジトリ変数から来るが、ステップの env 経由でスクリプトに渡す: run 本文に `${{ }}` を
+    // 含めてはならない。さもないとワークフロー全体が式の 21000 文字制限を超えて無効になる。
+    // 両側（env 定義と run 内の参照）を検証して、片方だけがずれることを防ぐ。
     expect(runStep).toContain('MAX_TIMEOUT_MINUTES="$MAX_TIMEOUT_MINUTES_VAR"');
     expect(runStep).toContain(
       "MAX_TIMEOUT_MINUTES_VAR: '${{ vars.QWEN_REVIEW_MAX_TIMEOUT_MINUTES }}'",
@@ -522,6 +648,7 @@ describe('qwen resolve workflow', () => {
     const runStep = step(reviewJob, 'Run review');
 
     // The context step records whether the caller chose a timeout explicitly.
+    // 日本語: context ステップは、呼び出し側が明示的にタイムアウトを指定したかを記録する。
     expect(contextStep).toContain('TIMEOUT_EXPLICIT=false');
     expect(contextStep).toContain('TIMEOUT_EXPLICIT=true');
     expect(contextStep).toContain('echo "timeout_explicit=$TIMEOUT_EXPLICIT"');
@@ -532,6 +659,8 @@ describe('qwen resolve workflow', () => {
     // Auto-tiering only applies without an explicit --timeout, keys off
     // additions + deletions, and never exceeds the QWEN_REVIEW_MAX_TIMEOUT_MINUTES
     // cap: small PRs keep 180, anything larger gets the full cap.
+    // 日本語: 自動の段階分け（tiering）は明示的な --timeout がないときだけ適用され、追加行＋削除行で判定し、
+    // QWEN_REVIEW_MAX_TIMEOUT_MINUTES の上限は決して超えない: 小さい PR（300 行以下）は 180 分、それ以外は上限いっぱい。
     expect(runStep).toContain('EFFECTIVE_TIMEOUT_MINUTES="$TIMEOUT_MINUTES"');
     expect(runStep).toContain(
       'if [ "${TIMEOUT_EXPLICIT:-false}" != "true" ]; then',
@@ -542,6 +671,9 @@ describe('qwen resolve workflow', () => {
     // The size guard must WRAP the comparison it protects: swapping the two
     // ifs keeps both texts present while an empty PR_SIZE_LINES (a failed
     // size lookup) hits the bare integer test and silently gets the cap.
+    // 日本語: サイズのガードは、それが守る比較を「包んで」いなければならない: 2 つの if を入れ替えても両方の文字列は
+    // 存在したままだが、空の PR_SIZE_LINES（サイズ取得の失敗）が素の整数比較に当たって黙って上限値になってしまう。
+    // 【補足】そのため if [ -n ...] から次の else までを切り出し、その中に -le 300 の比較があることを確認する。
     const sizeGuardStart = runStep.indexOf('if [ -n "$PR_SIZE_LINES" ]; then');
     expect(sizeGuardStart).toBeGreaterThan(-1);
     const sizeGuardArm = runStep.slice(
@@ -558,6 +690,8 @@ describe('qwen resolve workflow', () => {
     );
     // Slice the small-PR arm so a swap of the two assignments between the
     // branches fails: unordered containment keeps both texts present.
+    // 日本語: 小さい PR 側の分岐を切り出し、2 つの代入が分岐間で入れ替わったら失敗するようにする:
+    // 順序を問わない包含チェックだけでは両方の文字列が存在したままになる。
     const smallPrStart = runStep.indexOf(
       'if [ "$PR_SIZE_LINES" -le 300 ]; then',
     );
@@ -576,6 +710,9 @@ describe('qwen resolve workflow', () => {
     // tiering writes precede both consumers, or a block moved below its
     // consumer keeps the suite green while non-small PRs run on the
     // pre-tier budget (the exact incident this feature exists for).
+    // 日本語: ここまでの検証はすべて順序を問わない包含チェック: 段階分けの両方の書き込みが、両方の利用箇所より前にあることを
+    // 固定する。さもないと、ブロックが利用箇所の下に移動してもスイートは緑のまま、小さくない PR が段階分け前の予算で
+    // 動いてしまう（まさにこの機能が生まれるきっかけになった障害）。
     const tierInit = runStep.indexOf(
       'EFFECTIVE_TIMEOUT_MINUTES="$TIMEOUT_MINUTES"',
     );
@@ -594,6 +731,9 @@ describe('qwen resolve workflow', () => {
   });
 
   it('tells maintainers how to retry timed-out reviews with more time', () => {
+    // 【補足】レビューがタイムアウト（終了コード 137 = SIGKILL 等）したとき、失敗種別 failure_kind を出力し、
+    // フォールバックコメントで「上限未満なら --timeout=上限で再実行を」「上限なら既に最大を使った」と
+    // 適切な復旧方法を案内することを、分岐ごとに切り出して検証する。
     const runStep = step(reviewJob, 'Run review');
     const fallbackStep = step(reviewJob, 'Post fallback comment on failure');
 
@@ -619,6 +759,9 @@ describe('qwen resolve workflow', () => {
     // unordered containment keeps both texts present in the wrong arms.
     // Search for the else from the arm start so an unrelated earlier if/else
     // in this step cannot invert the slice.
+    // 日本語: 上限未満の分岐を切り出し、2 つの本文が入れ替わったら失敗するようにする: 順序を問わない包含チェックでは
+    // 両方の文字列が間違った分岐にあっても存在したままになる。else は分岐の開始位置から探すので、このステップ内の
+    // 無関係な前方の if/else によって切り出しが逆転することはない。
     const belowMaxStart = fallbackStep.indexOf(
       'if [ "$TIMEOUT_MINUTES" -lt "$MAX_TIMEOUT_MINUTES" ]; then',
     );
@@ -634,11 +777,15 @@ describe('qwen resolve workflow', () => {
     // Symmetric slice for the at-max arm: it is an adjacent body= assignment
     // in the same if-chain as the quota branch, the exact transposition class
     // the belowMaxArm slice catches.
+    // 日本語: 上限到達側の分岐も対称的に切り出す: これは quota 分岐と同じ if 連鎖内で隣り合う body= 代入であり、
+    // まさに belowMaxArm の切り出しが検出する「入れ替わり」の類型。
     const atMaxStart = fallbackStep.indexOf('else', belowMaxStart);
     expect(atMaxStart).toBeGreaterThan(-1);
     // Line-anchored end: a bare indexOf('fi') stops at the first word
     // CONTAINING "fi" ("specified", "notification"), silently truncating the
     // arm and giving the not-toContain below a vacuous pass.
+    // 日本語: 行頭に固定した終端: 素の indexOf('fi') だと "fi" を「含む」最初の単語（"specified"、"notification"）で止まり、
+    // 分岐を黙って短く切り、下の not.toContain を中身のない合格にしてしまう。
     const atMaxEnd = fallbackStep.slice(atMaxStart).search(/\n\s*fi\b/);
     expect(atMaxEnd).toBeGreaterThan(-1);
     const atMaxArm = fallbackStep.slice(atMaxStart, atMaxStart + atMaxEnd);
@@ -647,6 +794,7 @@ describe('qwen resolve workflow', () => {
     );
     expect(atMaxArm).not.toContain('/review --timeout=');
     // The quota branch carries its own recovery advice; pin it to its arm.
+    // 日本語: quota（モデル利用枠の枯渇）分岐には独自の復旧案内がある。それをその分岐に固定する。
     const quotaStart = fallbackStep.indexOf(
       'elif [ "$FAILURE_KIND" = "quota" ]; then',
     );
@@ -661,12 +809,16 @@ describe('qwen resolve workflow', () => {
     // The branch CONDITION, not just both branch bodies: with both bodies
     // pinned as substrings, any comparison flip (-ge/-gt/-le) keeps both
     // strings present and ships the wrong recovery advice on every timeout.
+    // 日本語: 両分岐の本文だけでなく分岐の「条件」も固定する: 両本文を部分文字列として固定しても、比較演算子の反転
+    // （-ge/-gt/-le）では両方の文字列が残ったまま、毎回のタイムアウトで間違った復旧案内を出してしまう。
     expect(fallbackStep).toContain(
       'if [ "$TIMEOUT_MINUTES" -lt "$MAX_TIMEOUT_MINUTES" ]; then',
     );
     expect(fallbackStep).toContain('**Qwen Code review timed out.**');
     // The comment must come AFTER all three arms: containment holds wherever
     // the line sits, so a move into one arm would silently drop the others.
+    // 日本語: コメント投稿は 3 つの分岐「すべての後」になければならない: 包含チェックはその行がどこにあっても成り立つので、
+    // ある分岐の中に移動すると他の分岐では黙って投稿されなくなる。
     const genericBodyStart = fallbackStep.indexOf(
       '**Qwen Code review did not complete successfully.**',
     );
@@ -675,6 +827,7 @@ describe('qwen resolve workflow', () => {
     expect(commentStart).toBeGreaterThan(genericBodyStart);
     // The wiring that delivers every body pinned above: pointing the command
     // at a different variable posts text none of these assertions protect.
+    // 日本語: 上で固定した各本文を届ける配線: コマンドが別の変数を指すと、どの検証も守っていない文章が投稿されてしまう。
     expect(fallbackStep).toContain('--body "$body"');
     expect(fallbackStep).not.toContain(
       '_Qwen Code review did not complete successfully:',
@@ -682,12 +835,15 @@ describe('qwen resolve workflow', () => {
   });
 
   it('skips stale automatic review runs before invoking qwen', () => {
+    // 【補足】自動レビュー（pull_request_target）では、qwen を起動する前に PR の現在の head とイベントの head を比較し、
+    // 既に新しい push があれば古いレビューを実行せず exit 0 でスキップすることを確認（無駄な実行と古い指摘の投稿を防ぐ）。
     const runStep = step(reviewJob, 'Run review');
     const staleHeadStart = runStep.indexOf(
       'if [ "$EVENT_NAME" = "pull_request_target" ]; then',
     );
     // Without this, a reworded guard makes `indexOf` return -1 and the slice
     // below silently degrades instead of failing.
+    // 日本語: これがないと、ガードの文言が変わったときに `indexOf` が -1 を返し、下の切り出しが失敗せず黙って劣化する。
     expect(staleHeadStart).toBeGreaterThan(-1);
     const staleHeadCheck = runStep.slice(
       staleHeadStart,
@@ -697,6 +853,8 @@ describe('qwen resolve workflow', () => {
     // Both context values arrive as step env so the run body carries no
     // `${{ }}` — see the expression-length test in
     // qwen-pr-review-workflow.test.js for why that is load-bearing.
+    // 日本語: どちらのコンテキスト値もステップの env として渡すので、run 本文に `${{ }}` は含まれない —
+    // それが重要な理由は qwen-pr-review-workflow.test.js の式長テストを参照。
     expect(runStep).toContain("EVENT_NAME: '${{ github.event_name }}'");
     expect(runStep).toContain(
       "EVENT_HEAD_SHA: '${{ github.event.pull_request.head.sha }}'",
@@ -717,6 +875,8 @@ describe('qwen resolve workflow', () => {
   });
 
   it('guards PR review publication against closed or stale PRs', () => {
+    // 【補足】gh ラッパー内の guard_pr_write() が、レビュー/コメント系の API パス（reviews、comments）への書き込み時に
+    // PR の状態と head を検査すること、フォールバックコメント側も同じ検査をすることを文字列で確認する。
     const runStep = step(reviewJob, 'Run review');
     const fallbackStep = step(reviewJob, 'Post fallback comment on failure');
 
@@ -747,6 +907,8 @@ describe('qwen resolve workflow', () => {
   });
 
   it('blocks wrapped gh review writes when the PR is closed or stale', () => {
+    // 【補足】ラッパーを実際に動かす振る舞いテスト: PR が CLOSED、または head が head-a → head-b に動いた場合、
+    // 終了コード 90 で拒否し、本物の gh（gh.log）には何も届かないことを確認。
     const runStep = step(reviewJob, 'Run review');
     const closedReview = runReviewGhWrapper(
       runStep,
@@ -785,6 +947,10 @@ describe('qwen resolve workflow', () => {
     // The marker content must equal the head this run reviewed
     // (EXPECTED_HEAD_SHA): the supersede watcher pins it there, so a stale
     // marker left by another run on the reused runner can never match.
+    // 日本語: マーカーの内容は、この run がレビューした head（EXPECTED_HEAD_SHA）と一致しなければならない:
+    // supersede 監視がそこに固定するので、再利用されたランナー上で別の run が残した古いマーカーは決して一致しない。
+    // 【補足】救済（salvage）: レビュー中に push があっても、閾値を超えて進んだレビューは捨てずに「レビューした head」に
+    // 対して投稿を許可する仕組み（#10110）。
     const salvaged = runReviewGhWrapper(
       runStep,
       ['api', 'repos/owner/repo/pulls/123/reviews', '--input', 'review.json'],
@@ -800,6 +966,7 @@ describe('qwen resolve workflow', () => {
     );
 
     // Wrong pin — a marker for some other head blocks exactly as before.
+    // 日本語: 固定先が違う — 別の head 向けのマーカーでは、従来どおりブロックされる。
     const wrongPin = runReviewGhWrapper(
       runStep,
       ['api', 'repos/owner/repo/pulls/123/reviews', '--input', 'review.json'],
@@ -815,6 +982,7 @@ describe('qwen resolve workflow', () => {
     expect(wrongPin.ghLog).toBe('');
 
     // Salvage never overrides the OPEN check: a closed PR stays blocked.
+    // 日本語: 救済が OPEN チェックを上書きすることはない: 閉じた PR はブロックされたまま。
     const closedSalvage = runReviewGhWrapper(
       runStep,
       ['api', 'repos/owner/repo/pulls/123/reviews', '--input', 'review.json'],
@@ -840,6 +1008,10 @@ describe('qwen resolve workflow', () => {
       // wedges the posting path forever, the attempt budget bleeds out, and
       // the salvage-armed cede then discards a finished review with no
       // failure signal at all.
+      // 日本語: R8-10: 例外経路でのマーカー読み取りは、タイムアウトで上限を設けサイズも制限した 1 回の open。
+      // open の瞬間に rename で差し込まれた FIFO — あるいは静的に置かれた FIFO — は、上限内で「ブロック側」に
+      // 倒れ（fail closed）なければならない: 上限のない open は投稿経路を永久に固まらせ、試行の予算を使い果たし、
+      // その後の救済付き CEDE が完成済みのレビューを失敗の兆候もなく捨ててしまう。
       const wedged = runReviewGhWrapper(
         runStep,
         ['api', 'repos/owner/repo/pulls/123/reviews', '--input', 'review.json'],
@@ -871,6 +1043,7 @@ describe('qwen resolve workflow', () => {
   );
 
   it('allows wrapped gh review writes when the PR is still current', () => {
+    // 【補足】正常系: PR が OPEN で head も変わっていなければ書き込みが本物の gh に届くことを確認（ガードが過剰に拒否しないこと）。
     const runStep = step(reviewJob, 'Run review');
     const currentSummary = runReviewGhWrapper(
       runStep,

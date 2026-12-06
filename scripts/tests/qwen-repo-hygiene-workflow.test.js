@@ -18,14 +18,28 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
+// 【補足】このファイルの役割: 週次の「リポジトリ衛生パトロール」ワークフロー
+// （.github/workflows/repo-hygiene.yml）と、そこから呼ばれる AI エージェント実行スクリプト
+// （.qwen/skills/repo-hygiene/scripts/run-agent.mjs）のテスト。ワークフローは
+//   dedup（既存の hygiene PR があれば中止）→ scan（読み取り専用で findings.json を作る）
+//   → fix（findings を読み修正コミット、サイズゲート、サンドボックスでの独立検証、PR 作成）
+// の構成。テストは 4 系統: (1) YAML テキストに安全上重要な設定が含まれるかの静的検証、
+// (2) サイズゲートの bash を実 git リポジトリで実行する検証、(3) ステップ内の `node -e` 埋め込み
+// プログラム（findings.json の帳簿付け）を切り出して実行する検証、(4) run-agent.mjs を
+// qwen CLI のスタブ（偽バイナリ）で動かす検証。YAML は parse せず正規表現で文字列として扱う点に注意。
+// gitAvailable: git が無い環境では実 git を使うテストをスキップするためのフラグ。
 const workflow = readFileSync('.github/workflows/repo-hygiene.yml', 'utf8');
 const runnerScriptPath = '.qwen/skills/repo-hygiene/scripts/run-agent.mjs';
 const gitAvailable = spawnSync('git', ['--version']).status === 0;
 
+// 【補足】文字列を正規表現の中でリテラルとして使えるよう特殊文字をエスケープする（Java の Pattern.quote 相当）。
 function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+// 【補足】ワークフロー YAML テキストから `- name: '<name>'` で始まるステップのテキストを切り出す。
+// 終端は「次の `- name:`」か「インデント 2 のキー（次のジョブ）」かファイル末尾（先読み (?=...) で判定）。
+// 見つからなければ空文字を返すので、呼び出し側の toContain が失敗して気づける。
 function step(name) {
   const escaped = escapeRegExp(name);
   const match = workflow.match(
@@ -36,6 +50,7 @@ function step(name) {
   return match?.[0] ?? '';
 }
 
+// 【補足】`\n  <name>:`（インデント 2 = jobs 直下）から次の同レベルのキーまでをジョブのテキストとして切り出す。
 function job(name) {
   const start = workflow.indexOf(`\n  ${name}:`);
   if (start === -1) {
@@ -48,6 +63,8 @@ function job(name) {
 }
 
 // The body of a step's `run: |-` block, dedented to column zero.
+// 日本語: ステップの `run: |-` ブロック本体を、行頭の字下げ（10 スペース）を取り除いて返す。
+// 【補足】取り出した bash をファイルに書いて実際に実行するために使う。
 function stepBody(name) {
   const body = step(name).match(/run: \|-\n([\s\S]*)$/)?.[1] ?? '';
   return body.replace(/^ {10}/gm, '');
@@ -57,6 +74,9 @@ function stepBody(name) {
 // substring unique to the block we want. None of the bookkeeping programs
 // contain a single quote, so the first whitespace-then-quote line after the
 // opening `node -e '` is the real closing delimiter.
+// 日本語: ステップ内に埋め込まれた `node -e '...'` プログラムのうち、目的のブロックにだけ含まれる
+// 目印文字列（marker）で選んだものを返す。帳簿付け用プログラムはどれもシングルクォートを含まないので、
+// `node -e '` の後に最初に現れる「空白＋クォートだけの行」が本当の閉じ区切りになる。
 function nodeBlock(stepText, marker) {
   const re = /node -e '\n([\s\S]*?)\n[ \t]*'/g;
   let match;
@@ -68,6 +88,8 @@ function nodeBlock(stepText, marker) {
   return '';
 }
 
+// 【補足】一時ディレクトリを作って fn に渡し、成功・失敗に関わらず finally で必ず削除するヘルパー
+// （Java の try-with-resources に近い使い方）。
 function withTmpDir(fn) {
   const dir = mkdtempSync(join(tmpdir(), 'repo-hygiene-'));
   try {
@@ -77,6 +99,8 @@ function withTmpDir(fn) {
   }
 }
 
+// 【補足】findings.json の 1 件分（修正候補）のフィクスチャ。id 以外は中身を問わないダミー値。
+// 実運用ではコミットメッセージ末尾の `[id]` とこの id が対応付けられる。
 const fixtureFix = (id) => ({
   id,
   rootCause: 'r',
@@ -85,6 +109,8 @@ const fixtureFix = (id) => ({
   minimalFix: 'm',
 });
 
+// 【補足】findings.json の構造は { fixes: 修正する候補, reportOnly: 修正せず報告だけする候補 }。
+// seedFindings で初期状態を書き、readFindings で処理後の状態を読む。
 function seedFindings(workdir, fixes, reportOnly = []) {
   writeFileSync(
     join(workdir, 'findings.json'),
@@ -96,6 +122,8 @@ function readFindings(workdir) {
   return JSON.parse(readFileSync(join(workdir, 'findings.json'), 'utf8'));
 }
 
+// 【補足】nodeBlock() で切り出した JS を、現在の Node 実行ファイル（process.execPath）で `-e` 実行する。
+// WORKDIR などの環境変数で入力を与える（ワークフロー上での実行を再現）。
 function runNodeBlock(script, workdir, env = {}) {
   return spawnSync(process.execPath, ['-e', script], {
     encoding: 'utf8',
@@ -103,6 +131,8 @@ function runNodeBlock(script, workdir, env = {}) {
   });
 }
 
+// 【補足】本物の qwen CLI の代わりに run-agent.mjs から起動される偽バイナリ（スタブ）を作る。
+// 中身は与えた JS 行で、終了コードや出力を自由に制御できる。chmod 0o755 で実行可能にする。
 function writeQwenStub(dir, lines = []) {
   const stub = join(dir, 'qwen-stub.mjs');
   writeFileSync(stub, ['#!/usr/bin/env node', ...lines, ''].join('\n'));
@@ -113,6 +143,9 @@ function writeQwenStub(dir, lines = []) {
 // A stub that learns its workdir from the runner's prompt (the runner embeds
 // `--workdir <dir>` in the Invocation line; the skill body only ever uses the
 // `<workdir>` placeholder, so the first literal match is the real one).
+// 日本語: ランナーのプロンプトから workdir を読み取るスタブ（ランナーは Invocation 行に `--workdir <dir>` を
+// 埋め込む。スキル本文は `<workdir>` というプレースホルダしか使わないので、最初のリテラル一致が本物）。
+// 【補足】スタブが workdir に failure.md や findings.json を書く「エージェントの振る舞い」を再現するために使う。
 function writeWorkdirStub(dir, lines) {
   return writeQwenStub(dir, [
     "import { writeFileSync } from 'node:fs';",
@@ -122,6 +155,8 @@ function writeWorkdirStub(dir, lines) {
   ]);
 }
 
+// 【補足】run-agent.mjs を子プロセスで起動する。timeout 15 秒でテストのハングを防ぐ。
+// runScan はその scan モード版のショートカット。
 function runRunner(args, env = {}) {
   return spawnSync(process.execPath, [runnerScriptPath, ...args], {
     encoding: 'utf8',
@@ -147,6 +182,10 @@ function runScan(dir, stub, extraArgs = []) {
 // the macOS merge-queue job, where BSD sed needs `sed -i '' -e EXPR`. Shim
 // `sed` on darwin only; on GNU sed the passthrough leaves production behavior
 // untouched.
+// 日本語: ゲートステップはリベースのエディタとして `sed -i -e EXPR`（GNU 形式）を実行する。ワークフロー自体は
+// ubuntu-latest でしか動かないが、このスイートは macOS のマージキュージョブでも動き、BSD sed では
+// `sed -i '' -e EXPR` が必要。darwin のときだけ `sed` を差し替えるシムを PATH の先頭に置く。
+// GNU sed では素通しなので本番の挙動には影響しない。
 function withGnuSed(env, root) {
   if (process.platform !== 'darwin') {
     return env;
@@ -170,7 +209,9 @@ function withGnuSed(env, root) {
 }
 
 describe('repo-hygiene workflow structure', () => {
+  // 【補足】ワークフロー YAML の構造・権限・安全設定を文字列の有無で固定する静的テスト群。
   it('splits the patrol into a read-only scan phase and a writing fix phase', () => {
+    // 【補足】週次 cron（月曜 03:00 UTC）、同時実行グループ、作業ディレクトリと、scan/fix の 2 フェーズ分割を確認。
     expect(workflow).toContain("cron: '0 3 * * 1'");
     expect(workflow).toContain("group: 'repo-hygiene'");
     expect(workflow).toContain("WORKDIR: '/tmp/hygiene'");
@@ -181,22 +222,26 @@ describe('repo-hygiene workflow structure', () => {
     expect(fixJob).toBeTruthy();
     // The fix phase only runs on a successful scan, and reads the scan's
     // findings artifact rather than re-scanning.
+    // 日本語: fix フェーズは scan が成功したときだけ動き、再スキャンせず scan の findings アーティファクトを読む。
     expect(fixJob).toContain("needs.scan.result == 'success'");
     expect(fixJob).toContain("needs: 'scan'");
     expect(fixJob).toContain('Download scan findings');
 
     // Both phases are read-only at the permissions level; the push uses the
     // bot PAT, never a workflow write token.
+    // 日本語: 権限レベルでは両フェーズとも読み取り専用。push は bot の PAT で行い、ワークフローの書き込みトークンは使わない。
     expect(scanJob).toContain("contents: 'read'");
     expect(fixJob).toContain("contents: 'read'");
   });
 
   it('skips the whole patrol while a hygiene PR is already open', () => {
+    // 【補足】hygiene/ ブランチの PR が開いている間は重複 PR を作らないよう、パトロール全体をスキップすることを確認。
     const dedupJob = job('dedup');
     expect(dedupJob).toContain('gh pr list');
     expect(dedupJob).toContain('startswith("hygiene/")');
     expect(dedupJob).toContain('open_prs_present=true');
     // Both downstream jobs gate on the dedup output.
+    // 日本語: 下流の両ジョブとも dedup の出力で実行可否を判定する。
     expect(job('scan')).toContain(
       "needs.dedup.outputs.open_prs_present == 'false'",
     );
@@ -206,6 +251,7 @@ describe('repo-hygiene workflow structure', () => {
   });
 
   it('bounds every job and the long agent steps with timeouts', () => {
+    // 【補足】AI エージェントが止まらなくてもランナーを占有し続けないよう、ジョブとステップに上限時間があることを確認。
     expect(job('dedup')).toContain('timeout-minutes: 5');
     expect(job('scan')).toContain('timeout-minutes: 120');
     expect(job('fix')).toContain('timeout-minutes: 180');
@@ -214,6 +260,7 @@ describe('repo-hygiene workflow structure', () => {
   });
 
   it('keeps the scan agent read-only (no commit/add/push, no permissions block)', () => {
+    // 【補足】scan エージェントに許可するシェルコマンドは git diff/log 等の読み取り系だけで、commit/add/push は許さない。
     const scanStep = step('Run scan agent');
     expect(scanStep).toContain('"run_shell_command(git diff)"');
     expect(scanStep).toContain('"run_shell_command(git log)"');
@@ -221,6 +268,7 @@ describe('repo-hygiene workflow structure', () => {
     expect(scanStep).not.toContain('run_shell_command(git add)');
     expect(scanStep).not.toContain('run_shell_command(git push)');
     // Only the fix agent carries an allow/deny permissions block.
+    // 日本語: allow/deny の permissions ブロックを持つのは fix エージェントだけ。
     expect(scanStep).not.toContain('"permissions"');
     expect(step('Run fix agent')).toContain('"permissions"');
   });
@@ -232,6 +280,8 @@ describe('repo-hygiene workflow structure', () => {
     expect(fixStep).not.toContain('run_shell_command(git push)');
     // The deny list keeps the agent off the workflow, the lockfiles, and the
     // build/lint/test config that verification later relies on.
+    // 日本語: deny リストで、エージェントがワークフロー・ロックファイル、および後の検証が依存する
+    // build/lint/test 設定を書き換えられないようにする（検証自体を骨抜きにされるのを防ぐ）。
     for (const denied of [
       'write_file(/.github/**)',
       'write_file(/.git/**)',
@@ -250,6 +300,8 @@ describe('repo-hygiene workflow structure', () => {
   });
 
   it('refuses to fix from a scan that reported it was blocked or malformed', () => {
+    // 【補足】scan が failure.md を書いた（ブロックされた）場合や findings.json が空・不正 JSON・形式違いの場合は
+    // fix に進まないことを、Validate findings ステップの条件文で確認。
     const validate = step('Validate findings');
     expect(validate).toContain('if [[ -s "${WORKDIR}/failure.md" ]]; then');
     expect(validate).toContain(
@@ -262,12 +314,15 @@ describe('repo-hygiene workflow structure', () => {
   });
 
   it('executes agent-written code only inside a network-less sandbox', () => {
+    // 【補足】エージェントが書いたコードは信頼できないので、typecheck/build/lint は docker のサンドボックス
+    // （ネットワークなし、全 capability 削除、権限昇格禁止）でのみ実行することを確認。
     const verify = step('Independent verification');
     expect(verify).toContain('--network none');
     expect(verify).toContain('--cap-drop ALL');
     expect(verify).toContain('--security-opt no-new-privileges');
     expect(verify).toContain('--init --rm -i');
     // The code-touching checks run inside the image, not on the bare runner.
+    // 日本語: コードに触れるチェックはランナー上ではなくイメージ内で実行する。
     expect(verify).toContain(
       'docker run "${SANDBOX_ARGS[@]}" "${QWEN_SANDBOX_IMAGE}" bash -c \'npm run typecheck\'',
     );
@@ -279,6 +334,8 @@ describe('repo-hygiene workflow structure', () => {
     );
     // Gate scripts are re-staged from the trusted checkout right before
     // verification, so an agent write to RUNNER_TEMP cannot redefine a gate.
+    // 日本語: ゲート用スクリプトは検証直前に信頼済みチェックアウトから配置し直すので、エージェントが
+    // RUNNER_TEMP に書き込んでもゲートを再定義できない。
     expect(verify).toContain(
       'cp .github/scripts/check-settings-schema.sh "${RUNNER_TEMP}/check-settings-schema.sh"',
     );
@@ -292,6 +349,9 @@ describe('repo-hygiene workflow structure', () => {
     // steps consume after verification, so it is mounted read-only: sandboxed
     // code must not rewrite the prose the bot later publishes. HOME and the npm
     // cache live in a dedicated read-write scratch dir instead of WORKDIR.
+    // 日本語: WORKDIR には検証後に公開・issue ステップが使う PR タイトル/本文と findings.json があるので
+    // 読み取り専用でマウントする: サンドボックス内のコードが、bot が後で公開する文章を書き換えてはならない。
+    // HOME と npm キャッシュは WORKDIR ではなく専用の読み書き可能な作業ディレクトリに置く。
     expect(verify).toContain(
       '--mount "type=bind,src=${WORKDIR},dst=${WORKDIR},readonly"',
     );
@@ -308,6 +368,8 @@ describe('repo-hygiene workflow structure', () => {
   });
 
   it('pushes from a clean clone with neutralized git config and bypassed hooks', () => {
+    // 【補足】エージェントが仕込んだ git 設定や hooks が push 時に動かないよう、グローバル/システム設定を
+    // /dev/null にし、クリーンなクローンから --no-verify（hooks を実行しない）で push することを確認。
     const publish = step('Push and open PR');
     expect(publish).toContain('export GIT_CONFIG_GLOBAL=/dev/null');
     expect(publish).toContain('export GIT_CONFIG_SYSTEM=/dev/null');
@@ -316,6 +378,7 @@ describe('repo-hygiene workflow structure', () => {
     );
     expect(publish).toContain('push --no-verify');
     // The PAT rides only on the push command line, never into a config file.
+    // 日本語: PAT は push のコマンドラインにだけ載せ、設定ファイルには決して書かない。
     expect(publish).toContain(
       'https://x-access-token:${GITHUB_TOKEN}@github.com/${REPO}.git',
     );
@@ -323,6 +386,8 @@ describe('repo-hygiene workflow structure', () => {
 });
 
 describe('repo-hygiene size gate', () => {
+  // 【補足】サイズゲート: エージェントの 1 コミット（1 修正）が大きすぎる場合（本番ファイル 4 個以上 or
+  // 本番差分 101 行以上）にそのコミットを捨てる仕組みのテスト。docs・*.md・テストは数えない。
   it('pins the per-commit caps, the production-only exclude, and a single full-SHA rebase', () => {
     const gate = step('Gate on agent outcome');
     expect(gate).toContain("MAX_FILES_PER_FIX='3'");
@@ -333,24 +398,36 @@ describe('repo-hygiene size gate', () => {
     // One interactive rebase drops every oversized commit at once; sequential
     // rebases only work while drops stay newest-first, so a single todo edit
     // is the load-bearing invariant.
+    // 日本語: 1 回のインタラクティブリベースで大きすぎるコミットをまとめて drop する。リベースを繰り返す方式は
+    // drop が新しい順である間しか機能しないので、todo リストを 1 回だけ編集することが重要な不変条件。
+    // 【補足】GIT_SEQUENCE_EDITOR に sed を指定し、todo の `pick <sha>` を `drop <sha>` に書き換える。
     expect(gate.match(/rebase -i "origin\/main"/g)).toHaveLength(1);
     expect(gate).toContain('GIT_SEQUENCE_EDITOR="sed -i${SED_EXPRS}"');
     // core.abbrev=40 makes the todo list full SHAs so the sed match cannot hit
     // a colliding short-SHA prefix.
+    // 日本語: core.abbrev=40 で todo リストを完全な SHA にし、sed の照合が衝突する短縮 SHA の接頭辞に
+    // 誤一致しないようにする。
     expect(gate).toContain('git -c core.abbrev=40 rebase -i "origin/main"');
     expect(gate).toContain(
       'SED_EXPRS="${SED_EXPRS} -e \'s/^pick \\(${sha}\\)/drop \\1/\'"',
     );
     // A conflicted drop aborts and salvages rather than pushing a half-rebased
     // branch.
+    // 日本語: drop で競合したらリベースを中断して救済処理に回り、リベース途中のブランチを push しない。
     expect(gate).toContain('git rebase --abort || true');
     // The dirty-tree check must precede the no-diff early exit.
+    // 日本語: 作業ツリーの未コミット変更チェックは「差分なし」での早期終了より前になければならない。
     expect(gate.indexOf('git status --porcelain')).toBeLessThan(
       gate.indexOf('git diff --quiet origin/main'),
     );
   });
 
   it.skipIf(!gitAvailable)(
+    // 【補足】実際の git リポジトリ（bare の origin 付き）を一時ディレクトリに作り、5 つのコミット
+    //   A: 本番 1 ファイル＋docs/テスト（残る）、D: 本番ちょうど 3 ファイル（境界値、残る）、
+    //   E: 本番ちょうど 100 行（境界値、残る）、B: 本番 4 ファイル（drop）、C: 本番 120 行（drop）
+    // を積んでから、ワークフローのゲートステップの bash を実行する。drop されたコミットに対応する
+    // finding が reportOnly（status: dropped-gate）に移り、GITHUB_OUTPUT と PR 本文に反映されることを確認。
     'drops oversized commits, keeps boundary and test/docs-only changes, and books them to reportOnly',
     () => {
       withTmpDir((root) => {
@@ -400,6 +477,7 @@ describe('repo-hygiene size gate', () => {
 
         // A: one production file plus docs/test noise — survives, and the
         // docs/test files must NOT count toward the cap.
+        // 日本語: A: 本番ファイル 1 つと docs/テストの雑多な変更 — 残る。docs/テストのファイルは上限の計算に入れてはならない。
         writeFileSync(join(repo, 'a.ts'), 'export const a = 1;\n');
         mkdirSync(join(repo, 'docs'), { recursive: true });
         writeFileSync(join(repo, 'docs', 'x.md'), 'doc\n');
@@ -407,12 +485,14 @@ describe('repo-hygiene size gate', () => {
         git(['add', '.']);
         git(['commit', '-qm', 'fix: small [A]']);
         // D: exactly three production files — boundary, survives (cap is > 3).
+        // 日本語: D: 本番ファイルちょうど 3 つ — 境界値で残る（上限は 3 を超えたら）。
         for (const n of ['d1', 'd2', 'd3']) {
           writeFileSync(join(repo, `${n}.ts`), `export const ${n} = 1;\n`);
         }
         git(['add', '.']);
         git(['commit', '-qm', 'fix: three files [D]']);
         // E: exactly one hundred production lines — boundary, survives.
+        // 日本語: E: 本番ちょうど 100 行 — 境界値で残る。
         writeFileSync(
           join(repo, 'e.ts'),
           Array.from(
@@ -423,12 +503,14 @@ describe('repo-hygiene size gate', () => {
         git(['add', '.']);
         git(['commit', '-qm', 'fix: hundred lines [E]']);
         // B: four production files — dropped by the file cap.
+        // 日本語: B: 本番ファイル 4 つ — ファイル数上限で drop される。
         for (const n of ['b1', 'b2', 'b3', 'b4']) {
           writeFileSync(join(repo, `${n}.ts`), `export const ${n} = 1;\n`);
         }
         git(['add', '.']);
         git(['commit', '-qm', 'fix: too many files [B]']);
         // C: one hundred twenty production lines — dropped by the line cap.
+        // 日本語: C: 本番 120 行 — 行数上限で drop される。
         writeFileSync(
           join(repo, 'c.ts'),
           Array.from(
@@ -445,6 +527,8 @@ describe('repo-hygiene size gate', () => {
         const ghOutput = join(root, 'gh-output.txt');
         writeFileSync(ghOutput, '');
 
+        // 【補足】ステップ本文中の GitHub Actions 式 `${{ steps.branch.outputs.name }}` はランナー上で展開されるものなので、
+        // テストでは文字列置換でブランチ名に差し替えてから bash で実行する。
         const gateScript = join(root, 'gate.sh');
         writeFileSync(
           gateScript,
@@ -466,6 +550,7 @@ describe('repo-hygiene size gate', () => {
         expect(result.status).toBe(0);
         // The two oversized commits are named and dropped; the boundary and
         // test/docs-only commits are not.
+        // 日本語: 大きすぎる 2 コミットは名前付きで drop され、境界値のコミットとテスト/docs のみのコミットは drop されない。
         expect(result.stdout).toContain('touches 4 production files; cap is 3');
         expect(result.stdout).toContain(
           'has 120 production diff lines; cap is 100',
@@ -473,9 +558,12 @@ describe('repo-hygiene size gate', () => {
         // Exactly two commits are dropped (the file-cap and line-cap ones).
         // The boundary 3-file and 100-line commits and the test/docs-only
         // commit all survive, so no other "Dropping." message may appear.
+        // 日本語: drop されるのはちょうど 2 コミット（ファイル数上限と行数上限のもの）。境界値の 3 ファイル・100 行の
+        // コミットとテスト/docs のみのコミットは残るので、他の "Dropping." メッセージは出てはならない。
         expect(result.stdout.split('Dropping.').length - 1).toBe(2);
 
         // Only B and C are booked to reportOnly, as dropped-gate.
+        // 日本語: reportOnly に dropped-gate として記録されるのは B と C だけ。
         const findings = readFindings(workdir);
         expect(findings.fixes.map((f) => f.id).sort()).toEqual(['A', 'D', 'E']);
         expect(findings.reportOnly.map((f) => f.id).sort()).toEqual(['B', 'C']);
@@ -485,6 +573,7 @@ describe('repo-hygiene size gate', () => {
         }
 
         // The branch keeps exactly the three surviving commits.
+        // 日本語: ブランチには残った 3 コミットだけがある。
         const subjects = git(['log', '--format=%s', `origin/main..${BRANCH}`]);
         expect(subjects).toContain('fix: small [A]');
         expect(subjects).toContain('fix: three files [D]');
@@ -493,11 +582,13 @@ describe('repo-hygiene size gate', () => {
         expect(subjects).not.toContain('fix: too many lines [C]');
 
         // The gate reports the surviving commit count and a fixes result.
+        // 日本語: ゲートは残ったコミット数と fixes という結果を GITHUB_OUTPUT に出力する。
         const output = readFileSync(ghOutput, 'utf8');
         expect(output).toContain('result=fixes');
         expect(output).toContain('commits=3');
 
         // The PR body is annotated with the dropped commits.
+        // 日本語: PR 本文には drop されたコミットが追記される。
         const prBody = readFileSync(join(workdir, 'pr-body.md'), 'utf8');
         expect(prBody).toContain('fix: too many files [B]');
         expect(prBody).toContain('fix: too many lines [C]');
@@ -509,7 +600,11 @@ describe('repo-hygiene size gate', () => {
 });
 
 describe('repo-hygiene findings bookkeeping', () => {
+  // 【補足】失敗・drop・差し戻しの各状況で findings.json を書き換える `node -e` 埋め込みプログラムのテスト。
+  // コミットメッセージ末尾の `[ID]` で finding を特定し、fixes から reportOnly へ status 付きで移す。
+  // これにより、最終的な報告（issue/PR 本文）で「なぜ修正されなかったか」が分かる。
   it('salvages committed findings when the agent fails after committing', () => {
+    // 【補足】エージェントがコミット後に失敗した場合: SALVAGED_MSGS のコミット（[A]）を reportOnly（salvaged）へ移す。
     withTmpDir((workdir) => {
       seedFindings(workdir, [fixtureFix('A'), fixtureFix('B')]);
       const script = nodeBlock(
@@ -531,6 +626,7 @@ describe('repo-hygiene findings bookkeeping', () => {
   });
 
   it('moves every committed finding to reportOnly when the gate fails before push', () => {
+    // 【補足】push 前にゲートが失敗した場合: fixes を全件 reportOnly（gate-failed）へ移す。
     withTmpDir((workdir) => {
       seedFindings(workdir, [fixtureFix('A'), fixtureFix('B')]);
       const script = nodeBlock(step('Gate on agent outcome'), 'gate-failed');
@@ -547,6 +643,7 @@ describe('repo-hygiene findings bookkeeping', () => {
   });
 
   it('books gate-dropped commits to reportOnly without touching survivors', () => {
+    // 【補足】ゲートで drop されたコミット（DROPPED_MSGS）に対応する finding だけを移し、生き残りは fixes に残す。
     withTmpDir((workdir) => {
       seedFindings(workdir, [fixtureFix('A'), fixtureFix('B')]);
       const script = nodeBlock(step('Gate on agent outcome'), 'dropped-gate');
@@ -577,6 +674,8 @@ describe('repo-hygiene findings bookkeeping', () => {
       expect(script).toBeTruthy();
       // C is the breaker (its removal made typecheck pass); A and B are
       // collateral discarded while isolating it.
+      // 日本語: C が原因（breaker。外すと typecheck が通った）で、A と B は原因を特定する過程で巻き添えで捨てられた。
+      // 【補足】原因は reverted-verify、巻き添えは reverted-collateral と区別して記録されることを確認。
       const result = runNodeBlock(script, workdir, {
         REVERTED_MSGS: 'fix: a [A]\nfix: b [B]\nfix: c [C]\n',
         BREAKER_MSG: 'fix: c [C]',
@@ -596,6 +695,7 @@ describe('repo-hygiene findings bookkeeping', () => {
   });
 
   it('moves surviving findings to reportOnly when post-typecheck verification fails', () => {
+    // 【補足】typecheck 後の検証（build/lint/test 等）が失敗した場合: 残っていた fixes を全件 failed-verify として移す。
     withTmpDir((workdir) => {
       seedFindings(workdir, [fixtureFix('A'), fixtureFix('B')]);
       const script = nodeBlock(
@@ -618,6 +718,8 @@ describe('repo-hygiene findings bookkeeping', () => {
 });
 
 describe('repo-hygiene runner', () => {
+  // 【補足】run-agent.mjs（qwen CLI をサブプロセスで起動するラッパー）の引数検証・プロンプト生成・
+  // 失敗時の failure.md 生成・タイムアウト処理を、qwen のスタブで検証する。
   it('limits the runner to the scan and fix phases', () => {
     const result = runRunner(['--mode', 'bogus', '--print-prompt']);
     expect(result.status).not.toBe(0);
@@ -652,6 +754,8 @@ describe('repo-hygiene runner', () => {
   });
 
   it('builds scan and fix prompts from the staged skill and structured options', () => {
+    // 【補足】--print-prompt で生成プロンプトだけを出力させ、スキル本文（SKILL.md）と Invocation 行が
+    // フェーズごとに正しく組み立てられることを確認（qwen は起動しない）。
     withTmpDir((dir) => {
       const scan = runRunner([
         '--mode',
@@ -686,6 +790,8 @@ describe('repo-hygiene runner', () => {
     const runner = readFileSync(runnerScriptPath, 'utf8');
     withTmpDir((dir) => {
       // Mirror the workflow's staging: hygiene-skill/{SKILL.md,scripts/run-agent.mjs}.
+      // 日本語: ワークフローの配置（hygiene-skill/{SKILL.md,scripts/run-agent.mjs}）を再現する。
+      // 【補足】ランナーは自分の位置から ../SKILL.md を解決する。この配置契約が崩れると本番で動かない。
       mkdirSync(join(dir, 'hygiene-skill', 'scripts'), { recursive: true });
       writeFileSync(
         join(dir, 'hygiene-skill', 'SKILL.md'),
@@ -707,10 +813,13 @@ describe('repo-hygiene runner', () => {
       expect(ok.stdout).toContain('STAGED_SKILL_SENTINEL');
       expect(ok.stdout).toMatch(/Skill directory: \S*[/\\]hygiene-skill\n/);
       // The frontmatter must be stripped from the inlined skill.
+      // 日本語: プロンプトに埋め込むスキルからは frontmatter（先頭の --- で囲まれたメタデータ）を除去していなければならない。
       expect(ok.stdout).not.toContain('name: repo-hygiene');
 
       // A flat layout (runner alone, no ../SKILL.md) must crash with ENOENT,
       // proving this test catches a staging regression.
+      // 日本語: フラットな配置（ランナー単体で ../SKILL.md がない）では ENOENT で落ちなければならない。
+      // これにより、このテストが配置の退行を検出できることを証明する。
       mkdirSync(join(dir, 'flat'), { recursive: true });
       const flatRunner = join(dir, 'flat', 'run-agent.mjs');
       writeFileSync(flatRunner, runner);
@@ -725,6 +834,8 @@ describe('repo-hygiene runner', () => {
   });
 
   it('marks tool-call loop guard failures for human review', () => {
+    // 【補足】qwen がツール呼び出し回数の上限（ループガード）で止まった場合、通常の失敗と区別して
+    // failure.md に「loop guard」と書き、人のレビューを促すことを確認。
     withTmpDir((dir) => {
       const stub = writeQwenStub(dir, [
         "process.stderr.write('turn_tool_call_cap: too many tool calls\\n');",
@@ -742,6 +853,7 @@ describe('repo-hygiene runner', () => {
   });
 
   it('detects loop guard output even after it falls out of the log tail', () => {
+    // 【補足】ループガードのメッセージの後に 21,000 文字の出力が続き、ログ末尾（tail）から押し出されても検出できることを確認。
     withTmpDir((dir) => {
       const stub = writeQwenStub(dir, [
         "process.stderr.write('Loop detection halted the run\\n');",
@@ -757,6 +869,7 @@ describe('repo-hygiene runner', () => {
   });
 
   it('does not mark generic subprocess failures as loop guard', () => {
+    // 【補足】一般的な失敗はループガード扱いにしない（誤検出しない）ことの確認。
     withTmpDir((dir) => {
       const stub = writeQwenStub(dir, [
         "process.stderr.write('temporary upstream error\\n');",
@@ -774,6 +887,7 @@ describe('repo-hygiene runner', () => {
   });
 
   it('preserves an agent-written failure.md when the subprocess fails', () => {
+    // 【補足】エージェント自身が書いた failure.md（詳細な理由）を、ランナーの汎用メッセージで上書きしないことを確認。
     withTmpDir((dir) => {
       const stub = writeWorkdirStub(dir, [
         "writeFileSync(`${workdir}/failure.md`, 'agent detail\\n');",
@@ -797,12 +911,15 @@ describe('repo-hygiene runner', () => {
       const result = runScan(dir, stub);
       // Blocked is a reportable outcome, not an infra error: exit 0 so the
       // workflow's validate step (not a crash) decides what to do.
+      // 日本語: 「ブロックされた」はインフラエラーではなく報告すべき結果: 終了コード 0 にして、
+      // クラッシュではなくワークフローの validate ステップが対応を決める。
       expect(result.status).toBe(0);
       expect(result.stderr).toContain('Repo-hygiene agent wrote failure.md');
     });
   });
 
   it('fails when the agent exits cleanly without the required output', () => {
+    // 【補足】正常終了しても必須出力（scan なら findings.json）が無ければ失敗扱いにすることを確認。
     withTmpDir((dir) => {
       const stub = writeQwenStub(dir, ['process.exit(0);']);
       const result = runScan(dir, stub);
@@ -826,6 +943,7 @@ describe('repo-hygiene runner', () => {
   });
 
   it('kills a hung agent at the timeout and reports it', () => {
+    // 【補足】QWEN_TIMEOUT_MS=100 にして、5 秒待つスタブがタイムアウトで kill され failure.md に記録されることを確認。
     withTmpDir((dir) => {
       const stub = writeQwenStub(dir, [
         'setTimeout(() => process.exit(0), 5000);',
@@ -842,6 +960,8 @@ describe('repo-hygiene runner', () => {
   }, 15_000);
 
   it('settles the log stream without hanging on a stream error', () => {
+    // 【補足】ログ書き込みストリームのエラーで Promise が解決されずハングしないよう、error ハンドラと
+    // destroyed 判定がソースにあることを文字列で確認する（再現が難しいため静的チェック）。
     const runner = readFileSync(runnerScriptPath, 'utf8');
     expect(runner).toContain("log.on('error', () => {});");
     expect(runner).toContain('if (log.destroyed)');
@@ -852,6 +972,10 @@ describe('repo-hygiene PR label step', () => {
   // The label block sits inside the much larger 'Push and open PR' step;
   // extract just it and replay it under `bash -e` against a recording gh
   // stub, like the pr-self-report-label suite does.
+  // 日本語: ラベル付与のブロックは、はるかに大きい 'Push and open PR' ステップの中にある。そこだけを
+  // 切り出し、呼び出しを記録する gh スタブに対して `bash -e` で再生する（pr-self-report-label のスイートと同じ方式）。
+  // 【補足】runLabelBlock の probeOk/postOk で、ラベル存在確認（GET）と付与（POST）の成否を切り替える。
+  // gh スタブは呼ばれた引数を calls.log に追記するので、どの API が呼ばれたかを後で検証できる。
   const labelBlock = stepBody('Push and open PR').match(
     /# Label requested by issue #7383[\s\S]*?\nfi\n/,
   )?.[0];
@@ -894,6 +1018,7 @@ describe('repo-hygiene PR label step', () => {
   it('extracts the label block verbatim from the publish step', () => {
     expect(labelBlock).toBeTruthy();
     // The probe encodes the slashed label name in the PATH SEGMENT.
+    // 日本語: 存在確認では、スラッシュを含むラベル名を URL のパスセグメント内でエンコード（%2F）する。
     expect(labelBlock).toContain('labels/autofix%2Frepo-hygiene');
   });
 
@@ -904,12 +1029,14 @@ describe('repo-hygiene PR label step', () => {
       'gh api repos/o/r/labels/autofix%2Frepo-hygiene',
     );
     // The PR number comes from the ${PR_URL##*/} extraction.
+    // 日本語: PR 番号は ${PR_URL##*/}（bash で最後の / 以降を取り出す）から得る。
     expect(added.calls).toContain(
       'gh api -X POST repos/o/r/issues/77/labels -f labels[]=autofix/repo-hygiene',
     );
   });
 
   it('skips without creating when the probe cannot confirm the label', () => {
+    // 【補足】ラベルの存在が確認できなければ、勝手にラベルを作らずスキップすることを確認。
     const skipped = runLabelBlock({ probeOk: false });
     expect(skipped.status).toBe(0);
     expect(skipped.calls).not.toContain('-X POST');
@@ -919,6 +1046,7 @@ describe('repo-hygiene PR label step', () => {
   });
 
   it('warns but does not fail the step when the POST fails', () => {
+    // 【補足】ラベル付与はおまけの処理なので、失敗しても警告だけでステップ（PR 作成）を失敗させない。
     const failed = runLabelBlock({ postOk: false });
     expect(failed.status).toBe(0);
     expect(failed.out).toContain('Could not add label autofix/repo-hygiene');

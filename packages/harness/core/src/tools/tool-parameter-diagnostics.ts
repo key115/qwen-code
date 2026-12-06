@@ -5,8 +5,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+
+// 【補足】このファイルの役割: ツールのパラメータ検証が失敗したときに、テレメトリ向けの
+// 「診断データ（diagnostic data）」を組み立てる。
+// - 例えば LLM が `{"limit": "10"}`（数値のはずが文字列）を渡して JSON Schema 検証に失敗した場合、
+//   「params.limit で type 制約違反、期待 number・実際 string」のような分類情報を記録する。
+// - 重要な設計: 値そのもの（ファイル内容やユーザーデータ）は一切記録しない。型と「形の分類（bucket）」、
+//   長さを制限・サニタイズした名前だけを残し、プライバシーとログ肥大化を防ぐ。
+// - 主な呼び出し元: packages/harness/core/src/tools/tools.ts の build()（検証失敗時に
+//   ToolParameterValidationError を投げる）と、tools/streaming-tool-executor.ts（エラーから診断データを取り出す）。
 import type { ErrorObject } from 'ajv';
 
+// 【補足】パラメータエラーの細分類。json_schema=スキーマ違反、custom_semantic=ツール独自の意味検証、
+// tool_state=ツールの状態起因、missing_reference=参照先が無い、file_precondition=ファイルの前提条件違反、
+// unknown_*=分類できなかった（build 時 / 実行時）。
 export type ToolParameterErrorSubtype =
   | 'json_schema'
   | 'custom_semantic'
@@ -16,6 +28,8 @@ export type ToolParameterErrorSubtype =
   | 'unknown_build_validation'
   | 'unknown_execution_validation';
 
+// 【補足】診断の詳細（JSON 文字列化されてテレメトリに載る）。schema_version は将来の形式変更に備えた版番号。
+// quality は 'precise'（スキーマエラーから正確に分類できた）か 'fallback'（推定・不明）か。
 export interface ToolParameterDiagnosticDetails {
   schema_version: 1;
   validation_source: 'json_schema' | 'custom' | 'build' | 'tool_execution';
@@ -30,17 +44,24 @@ export interface ToolParameterDiagnosticDetails {
   validation_phase: 'build' | 'execution';
 }
 
+// 【補足】テレメトリのイベント属性としてそのまま載せるための形。details はネストせず JSON 文字列にしている
+// （属性値はフラットな文字列であることが多いため【推測】）。
 export interface ToolParameterDiagnosticData extends Record<string, unknown> {
   tool_error_stage: 'parameter_validation';
   tool_error_subtype: ToolParameterErrorSubtype;
   tool_error_details_json: string;
 }
 
+// 【補足】値の「形」の要約。type は大まかな型、bucket は空/非空や JSON 文字列かどうか等の分類。
 interface ValueShape {
   type: string;
   bucket: string;
 }
 
+// 【補足】診断データ付きのパラメータ検証エラー。tools.ts の build() が投げ、上位でキャッチされて
+// getToolParameterDiagnosticData() で data が取り出される。
+// `readonly data` のようにコンストラクタ引数に修飾子を付けると、同名のフィールドが自動で宣言・代入される
+// （TS の parameter properties。Java ならフィールド宣言と this.data = data を手で書くところ）。
 export class ToolParameterValidationError extends Error {
   constructor(
     message: string,
@@ -51,6 +72,8 @@ export class ToolParameterValidationError extends Error {
   }
 }
 
+// 【補足】細分類と詳細から診断データを作る共通関数。Omit<T, K> は T から K を除いた型で、
+// schema_version は呼び出し側に指定させず、ここで常に 1 を入れる。
 export function createToolParameterDiagnosticData(
   subtype: ToolParameterErrorSubtype,
   details: Omit<ToolParameterDiagnosticDetails, 'schema_version'>,
@@ -66,6 +89,9 @@ export function createToolParameterDiagnosticData(
   };
 }
 
+// 【補足】任意のエラー（unknown）から診断データを安全に取り出す。error.data が正しい形
+// （tool_error_stage === 'parameter_validation' かつ subtype/details が文字列）のときだけ返し、
+// それ以外は undefined。ToolParameterValidationError 以外のエラーでも同じ形の data を持っていれば拾える。
 export function getToolParameterDiagnosticData(
   error: unknown,
 ): ToolParameterDiagnosticData | undefined {
@@ -82,6 +108,7 @@ export function getToolParameterDiagnosticData(
     : undefined;
 }
 
+// 【補足】build 時/実行時の検証失敗で、原因を分類できなかった場合のフォールバック診断データ。
 export function createUnknownBuildDiagnosticData(): ToolParameterDiagnosticData {
   return createToolParameterDiagnosticData('unknown_build_validation', {
     validation_source: 'build',
@@ -100,6 +127,10 @@ export function createUnknownExecutionDiagnosticData(): ToolParameterDiagnosticD
   });
 }
 
+// 【補足】入力値の各位置（JSON Pointer 形式のパス。例: '', '/edits', '/edits/0/old_string'）ごとに値の形を記録する。
+// tools.ts の build() で、スキーマ検証「前」に呼ばれる。検証が 'coerce' モードで値を型変換
+// （例: "10" → 10）してしまう可能性があるため、LLM が実際に送った元の形を先に保存しておく。
+// 巨大・深い入力で時間がかからないよう、最大 256 ノード・深さ 12 までに制限している。
 export function captureParameterShapes(
   input: unknown,
 ): ReadonlyMap<string, ValueShape> {
@@ -125,6 +156,11 @@ export function captureParameterShapes(
   return shapes;
 }
 
+// 【補足】Ajv（JSON Schema バリデーター）の 1 件のエラーから、json_schema 種別の診断データを作る。
+// - parameter_path: 'params.edits[].old_string' のように正規化したパス
+// - expected_type / actual_type: 期待した型と、実際に送られた（元の）型
+// - required エラーなら実際の型は 'missing'
+// 条件付きスプレッド `...(cond ? {...} : {})` は「条件を満たすときだけプロパティを追加する」TS/JS の定番の書き方。
 export function createSchemaDiagnosticData(
   error: ErrorObject,
   schema: unknown,
@@ -157,6 +193,8 @@ export function createSchemaDiagnosticData(
   });
 }
 
+// 【補足】期待される型を求める。通常は Ajv エラーの params.type から取れるが、required（必須項目の欠落）
+// エラーの場合はそこに型が無いので、スキーマを辿って欠落したプロパティの type を調べる。
 function getExpectedType(
   error: ErrorObject,
   schema: unknown,
@@ -173,6 +211,8 @@ function getExpectedType(
   return typeof expected === 'string' ? expected : undefined;
 }
 
+// 【補足】インスタンスパス（値側のパス）に対応するスキーマ部分を辿る。数字のセグメントは配列要素とみなし
+// items へ、それ以外は properties[セグメント] へ進む。
 function schemaAtInstancePath(
   schema: unknown,
   instancePath: string,
@@ -189,6 +229,11 @@ function schemaAtInstancePath(
   return current;
 }
 
+// 【補足】値の形を分類する（値そのものは記録しない）。
+// 例: null → null, [] → array_empty, '' → string_empty, '{"a":1}' → string_json_object,
+// {} → object_empty, NaN → number_nonfinite, undefined → missing。
+// 文字列が JSON に見える場合（4096 文字以下）だけパースを試み、「JSON を文字列のまま渡してしまった」
+// という LLM のよくある誤りを検出できるようにしている。
 function describeValueShape(value: unknown): ValueShape {
   if (value === null) return { type: 'null', bucket: 'null' };
   if (Array.isArray(value)) {
@@ -211,6 +256,7 @@ function describeValueShape(value: unknown): ValueShape {
         }
       } catch {
         // Shape classification is best-effort and never records the value.
+        // （日本語）形の分類はベストエフォート（できる範囲で行う）であり、値そのものは決して記録しない。
       }
     }
     return { type: 'string', bucket: 'string_nonempty' };
@@ -235,6 +281,11 @@ function describeValueShape(value: unknown): ValueShape {
   return { type: 'other', bucket: 'other' };
 }
 
+// 【補足】JSON Pointer 形式のパスを、プライバシーに配慮した表示用パスに正規化する。
+// - 配列の添字は '[]' に置き換える（何番目かは記録しない）
+// - スキーマに定義されたプロパティ名だけをそのまま残し、未定義のキー（ユーザーデータかもしれない）は '{}' にする
+// - 最大 12 セグメントまで
+// 例: '/edits/3/old_string' → 'params.edits[].old_string'
 function normalizeParameterPath(
   instancePath: string,
   schema: unknown,
@@ -276,6 +327,7 @@ function normalizeParameterPath(
     .join('')}`;
 }
 
+// 【補足】Ajv のキーワードを、大まかな制約カテゴリ（型・存在・形式・個数/長さ・形・許可値など）に分類する。
 function constraintCategory(keyword: string): string {
   if (keyword === 'type') return 'type';
   if (keyword === 'required') return 'presence';
@@ -295,6 +347,7 @@ function constraintCategory(keyword: string): string {
   return 'schema_constraint';
 }
 
+// 【補足】値がプレーンなオブジェクト（配列・null 以外）なら Record として返し、それ以外は undefined。
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -309,6 +362,7 @@ function getStringParam(
   return typeof value === 'string' && value ? value : undefined;
 }
 
+// 【補足】記録する文字列を安全な文字だけにし、64 文字に切り詰める（テレメトリの肥大化・不正文字を防ぐ）。
 function boundedCategory(value: string): string {
   return value.replace(/[^A-Za-z0-9_.-]/gu, '_').slice(0, 64);
 }
@@ -317,6 +371,7 @@ function boundedPathSegment(value: string): string {
   return value.replace(/[^A-Za-z0-9_-]/gu, '_').slice(0, 64);
 }
 
+// 【補足】JSON Pointer（RFC 6901）のエスケープ。'~' → '~0'、'/' → '~1'。下の関数はその逆変換。
 function escapeJsonPointer(value: string): string {
   return value.replace(/~/gu, '~0').replace(/\//gu, '~1');
 }

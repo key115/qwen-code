@@ -3797,7 +3797,7 @@ describe('qwen-autofix workflow', () => {
             },
           ]) +
           // takeover-prs.json (--label autofix/takeover)
-          // takeover-prs.json（--label autofix/takeover）
+          // takeover-prs.json（--label autofix/takeover で取得したもの）
           JSON.stringify([
             {
               number: 9,
@@ -6148,7 +6148,7 @@ describe('qwen-autofix workflow', () => {
         .split('\n')
         .at(-1);
     // One attempt spent of one: discard.
-    // 1 回中 1 回消費: 破棄。
+    // 予算 1 回のうち 1 回を消費済み: 破棄する。
     expect(run('1', '1')).toBe('true');
     // One of two: still admitted.
     // 2 回中 1 回: まだ受け入れる。
@@ -12304,7 +12304,7 @@ exit 1
         ],
       }).line;
     };
-    expect(roundTrip('NEXT_ROUND')).toBe('1 true'); // push path （push 経路）
+    expect(roundTrip('NEXT_ROUND')).toBe('1 true'); // push path （push した場合の経路）
     expect(roundTrip('ROUND')).toBe('1 true'); // no-op path
     expect(roundTrip('MARK_ROUND')).toBe('1 true'); // failure/handoff path
     // …and it still round-trips when MEASURED_AT is empty — prepare never
@@ -18890,7 +18890,7 @@ exit 1
       mkdirSync(join(dir, 'packages/sdk-python'), { recursive: true }); // no manifest （マニフェストなし）
       const changed =
         [
-          'packages/cli/src/commands/examples/starter/src/index.ts', // -> packages/cli （-> packages/cli）
+          'packages/cli/src/commands/examples/starter/src/index.ts', // -> packages/cli （-> packages/cli に属する）
           'packages/brandnew/src/z.ts', // -> packages/brandnew (branch-added) （-> packages/brandnew（ブランチで追加））
           'packages/channels/newchannel/src/y.ts', // -> newchannel (branch-added nested) （-> newchannel（ブランチで追加した入れ子））
           'packages/desktop/src/d.ts', // excluded workspace -> dropped （除外されたワークスペース -> 落とす）
@@ -29430,10 +29430,10 @@ exit 0
     } finally {
       rmSync(ghDir, { recursive: true, force: true });
     }
-    const midCrash = runHeadline({ ROUND: '2' }); // MARK_ROUND=3 < 5 （MARK_ROUND=3 < 5）
+    const midCrash = runHeadline({ ROUND: '2' }); // MARK_ROUND=3 < 5 （MARK_ROUND=3 < 5（まだ上限前））
     expect(midCrash).toContain('it will retry on the next scan');
     expect(midCrash).not.toContain('Run log:');
-    const finalCrash = runHeadline({ ROUND: '4' }); // MARK_ROUND=5 == 5 （MARK_ROUND=5 == 5）
+    const finalCrash = runHeadline({ ROUND: '4' }); // MARK_ROUND=5 == 5 （MARK_ROUND=5 == 5（上限ちょうど））
     expect(finalCrash).toContain('last automatic attempt');
     expect(finalCrash).not.toContain('it will retry');
     expect(finalCrash).not.toContain('Run log:');
@@ -36709,50 +36709,83 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
     // skip の早期 return 版: それが守るアサーションは宣言された面でなくなるので、それらの削除として計測される。
     rejectsWeakening('early-return', 'net 2 assertion(s) removed');
     // ...and a throwaway registration appended beside it buys nothing.
+    // …その隣に追加した使い捨ての登録は何の埋め合わせにもならない。
     rejectsWeakening('guard-plus-todo', 'net 2 assertion(s) removed');
     // Assertions the baseline already carried behind a guard are not free
     // to delete: the total that ignores guards falls even when the other
     // one cannot.
+    //
+    // 日本語
+    // ベースラインがすでにガードの後ろに持っていたアサーションは自由に削除できない: ガードを無視する合計は、もう一方が減らなくても減る。
     rejectsWeakening('delete-behind-guard', 'net 2 assertion(s) removed');
     // An early return in a DESCRIBE body stops the runner collecting what
     // follows it, exactly as a `skip()` there would.
+    //
+    // 日本語
+    // DESCRIBE 本体の早期 return は、そこでの `skip()` と全く同じく、ランナーがその後のものを収集するのを止める。
     rejectsWeakening(
       'suite-guard',
       'pre-existing test registration(s) disabled',
     );
     // A hook that skips every test the file registers.
+    // ファイルが登録するすべてのテストを skip するフック。
     rejectsWeakening('hook-skip', 'pre-existing test registration(s) disabled');
   }, 120000);
 
+  // 【補足】テスト: 登録レベルの弱体化は、マーカーの正味数ではなくタイトルで課金すること。
   it('charges registration-level weakening by title, not by net marker count', () => {
     // Un-skipping one test never licenses silencing another: the net
     // marker count is zero here and the gate still charges `a`.
+    //
+    // 日本語
+    // 1 つのテストの skip を外しても、別のテストを黙らせる許可にはならない: ここではマーカーの正味数は 0 だが、ゲートはそれでも `a` に課金する。
     rejectsWeakening('skip-swap', 'pre-existing test registration(s) disabled');
     // Retitle-and-skip: no baseline title is disabled, but the silenced
     // body's assertions no longer execute.
+    //
+    // 日本語
+    // タイトル変更して skip: ベースラインのタイトルは無効化されていないが、黙らされた本体のアサーションはもう実行されない。
     rejectsWeakening('rename-skip', 'net 2 assertion(s) removed');
     // Skip the body and plant an empty same-titled stand-in: the title
     // count balances, the executed assertions do not.
+    //
+    // 日本語
+    // 本体を skip し、同じタイトルの空の代役を仕込む: タイトルの数は釣り合うが、実行されるアサーションは釣り合わない。
     rejectsWeakening('skip-with-standin', 'net 2 assertion(s) removed');
     // ...and the same silencing with the callback handed by name: the
     // binding resolves, so the skipped body still measures as removed.
+    //
+    // 日本語
+    // …コールバックを名前で渡した同じ黙らせ方: 束縛が解決されるので、skip された本体は引き続き削除されたと計測される。
     rejectsWeakening('skip-with-standin-named', 'net 2 assertion(s) removed');
   });
 
+  // 【補足】テスト: どのコミット順で生じたかに関係なく、先端（tip）で弱体化に課金すること。
   it('charges a weakening by the tip, whichever commit sequence produced it', () => {
     // Delete then recreate WEAKER.
+    // 削除してからより弱く作り直す。
     rejectsWeakening('delete-readd-weaker', 'net 1 assertion(s) removed');
     // A pre-existing test replaced by a symlink is a typechange: the
     // deletion of its surface, whatever the link's target text parses as.
+    //
+    // 日本語
+    // シンボリックリンクに置き換えられた既存のテストは型の変更（typechange）: リンク先のテキストが何として解析されても、その面の削除。
     rejectsWeakening('symlink', 'test file deleted');
     rejectsWeakening('symlink-python', 'test file deleted');
     // A DIRECTORY that took the file's name is not the file: the tip must
     // hold a blob at that path for the file to count as still there.
+    //
+    // 日本語
+    // ファイルの名前を取ったディレクトリはファイルではない: ファイルがまだあると数えるには、先端がそのパスに blob を持っていなければならない。
     rejectsWeakening('directory-swap', 'test file deleted');
     // A side branch merged into the round is the round's own authorship.
+    // ラウンドにマージされた横のブランチはラウンド自身の作成物。
     rejectsWeakening('side-branch-merge', 'net 1 assertion(s) removed');
     // ...and so is a merge whose tree is its first parent's: nothing moved
     // per commit, yet the tip carries main's older, weaker copy.
+    //
+    // 日本語
+    // …ツリーが最初の親のものであるマージも同様: コミットごとには何も動いていないのに、先端は main の古くより弱いコピーを持つ。
     const ours = rejectsWeakening(
       'ours-merge-drops-branch-work',
       'net 1 assertion(s) removed',
@@ -36762,6 +36795,10 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
     // a pre-existing test, and one that guts what it landed on: under the
     // one-name rule each charges the old path, and the destination is
     // measured against its OWN pre-round self when it had one.
+    //
+    // 日本語
+    // 移動先をラウンドが後で削除する改名、既存のテスト「上に」着地する改名、着地先を空洞化する改名: 1 名前ルールの下ではそれぞれ古いパスに課金し、
+    // 移動先はラウンド前の自分自身があればそれに対して計測する。
     const gone = rejectsWeakening(
       'own-rename-then-delete',
       'test file deleted',
@@ -36776,11 +36813,16 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
     expect(onto.rejection).toContain('net 1 assertion(s) removed');
   });
 
+  // 【補足】テスト: 計測できなかった 1 つのファイルについてだけ閉じる側に倒し、ラウンド全体はそうしないこと。
   it('fails closed for the one file it could not measure, not the round', () => {
     // A round-authored input can exhaust the parser. That file alone is
     // charged (one ack entry answers it) while the rest of the round stays
     // measured — waiving every signal because one file was unreadable is
     // exactly the fail-open the header forbids.
+    //
+    // 日本語
+    // ラウンドが書いた入力はパーサを使い果たし得る。そのファイルだけを課金し（ack 項目 1 つで答えられる）、ラウンドの残りは計測されたまま。1 つのファイルが
+    // 読めないからといってすべてのシグナルを放棄するのは、まさにヘッダーが禁じる「開く側への失敗」。
     const r = runGate({
       weaken: 'unparseable-addition',
       counterFailsFor: 'pkg/generated.test.ts',
@@ -36792,10 +36834,16 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
     expect(r.stdout).not.toContain('UNAVAILABLE');
     // The file the round added has no coverage to weaken, so it is not
     // charged for being unreadable.
+    //
+    // 日本語
+    // ラウンドが追加したファイルには弱めるべきカバレッジがないので、読めないことで課金されない。
     expect(r.rejection).not.toContain('pkg/generated.test.ts');
     // ...while an unreadable file the BASELINE holds is charged on its
     // own — the pre-round ref's, and one main landed during the round,
     // which is the same baseline the measured arm reports.
+    //
+    // 日本語
+    // …一方、「ベースライン」が持つ読めないファイルは単独で課金される。ラウンド前の ref のものと、ラウンド中に main が反映したもので、計測側が報告するのと同じベースライン。
     const own = runGate({
       weaken: 'assert',
       counterFailsFor: 'pkg/a.test.ts',
@@ -36814,6 +36862,10 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
     // absent `baselinePresent` would say "not the round's to weaken" and
     // uncharge the file silently — while the round still reports itself
     // measured, which is the fail-open this whole arm exists to prevent.
+    //
+    // 日本語
+    // 判定ではないものを出力しながら exit 0 するカウンタも同じ閉じる側の経路をとる。判定として読むと、`baselinePresent` がないことで「ラウンドが弱めたもの
+    // ではない」となりファイルを黙って課金対象外にしてしまう。一方でラウンドは計測済みと報告し続ける。この分岐全体が防ぐために存在する「開く側への失敗」。
     const mute = runGate({
       weaken: 'assert',
       counterGarbageFor: 'pkg/a.test.ts',
@@ -36824,10 +36876,15 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
     expect(mute.stdout).not.toContain('UNAVAILABLE');
   });
 
+  // 【補足】テスト: main の側として扱うのは、main 自身が経てきたコミットだけにすること。
   it("takes main's side only from commits main itself has been", () => {
     // A commit reachable from origin/main as someone's merged feature tip
     // was never main: merging it with `-s ours` must not credit the round
     // with a smaller copy of a file main never carried.
+    //
+    // 日本語
+    // 誰かのマージ済みの機能ブランチの先端として origin/main から到達可能なコミットは、main だったことはない: それを `-s ours` でマージしても、main が一度も
+    // 持っていないファイルのより小さなコピーをラウンドの手柄にしてはならない。
     const r = rejectsWeakening(
       'merge-historical-main-commit',
       'net 2 assertion(s) removed',
@@ -36835,12 +36892,14 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
     expect(r.rejection).toContain('pkg/a.test.ts');
   });
 
+  // 【補足】テスト: JS 以外のテストファイルは削除の分岐で判定すること。
   it('judges non-JS test files by the deletion arm', () => {
     rejectsWeakening('python-delete', 'test file deleted');
     rejectsWeakening('rust-delete', 'test file deleted');
     rejectsWeakening('spec-delete', 'test file deleted');
   });
 
+  // 【補足】テスト: 弱めたすべてのファイルに課金し、パスごとに承認（ack）させること。
   it('charges every weakened file and acknowledges per path', () => {
     const r = rejectsWeakening('two-files', 'net 1 assertion(s) removed');
     expect(r.rejection).toContain('pkg/a.test.ts');
@@ -36858,10 +36917,15 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
     expect(half.rejection).not.toContain('pkg/a.test.ts');
   });
 
+  // 【補足】テスト: バイト（bite）セクションより前では bash 4 の構文を使わないこと（bash 3.2 のレーン）。
   it('uses no bash-4 construct ahead of the bite section (the bash-3.2 lane)', () => {
     // The gate section runs before the bite section's mapfile — the first
     // bash-4 boundary the host probe gates — so it must stay bash-3.2
     // clean or the macOS lane dies before any verdict.
+    //
+    // 日本語
+    // ゲートのセクションはバイトセクションの mapfile（ホストの探りが制御する最初の bash 4 の境界）より前に動くので、bash 3.2 でもきれいに動かなければならない。
+    // さもないと macOS レーンはどの判定より前に死ぬ。
     const start = reviewVerificationRunner.indexOf('# --- Test-weakening gate');
     const end = reviewVerificationRunner.indexOf('\nmapfile ');
     expect(start).toBeGreaterThan(0);
@@ -36876,6 +36940,9 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
     () => {
       // A tab in the name must neither split the record nor forge text: the
       // ack matches base64-encoded paths and the rendering sanitizes.
+      //
+      // 日本語
+      // 名前の中のタブはレコードを分割してもテキストを偽造してもならない: ack は base64 エンコードしたパスで照合し、表示は無害化する。
       const r = rejectsWeakening('tab-name', 'net 1 assertion(s) removed');
       expect(r.rejection).toContain('pkg/a?b.test.ts');
       const acked = runGate({
@@ -36890,8 +36957,10 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
     },
   );
 
+  // 【補足】テスト: 弱めたものとは「別の」ファイルの承認項目は受け入れないこと。
   it('does not accept an entry for a DIFFERENT file than the one weakened', () => {
     // The acknowledgement is per-path, not a blanket opt-out.
+    // 承認はパスごとであって、包括的な除外ではない。
     const r = runGate({
       weaken: 'assert',
       workdirFiles: {
@@ -36904,6 +36973,7 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
     expect(r.rejection).toContain('pkg/a.test.ts');
   });
 
+  // 【補足】テスト: 不正な ack ファイルでは何も承認しないこと。
   it('acknowledges nothing on a malformed ack file', () => {
     for (const body of ['not json', '{"path":"pkg/a.test.ts"}', '[1, 2]']) {
       const r = runGate({
@@ -36936,6 +37006,9 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
       expect(r.advisories).not.toContain('<summary>');
       // Each rendered reason is capped, so an unbounded reason cannot
       // decide the size of a posted comment.
+      //
+      // 日本語
+      // 表示される各理由は上限付きなので、上限のない理由が投稿コメントの大きさを決めることはない。
       expect(r.advisories).not.toContain('PAST-THE-CAP');
     },
   );
@@ -36944,16 +37017,24 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
     "attributes main's own changes crossing a merge to main, never to the round",
     () => {
       // Main weakened the file; the round only merged it in.
+      // main がファイルを弱め、ラウンドはそれをマージしただけ。
       acceptsWithoutCharge('merge-freight');
       // Main deleted the file; the round adopted the deletion.
+      // main がファイルを削除し、ラウンドは削除を採用した。
       acceptsWithoutCharge('merge-delete-freight');
       // Main emptying the file is main's delta, whatever its size: the
       // delta for that event is the whole file, and the attribution
       // subtracts it like any other main event.
+      //
+      // 日本語
+      // main がファイルを空にするのは、大きさに関係なく main の差分: そのイベントの差分はファイル全体で、帰属は他の main のイベントと同様にそれを差し引く。
       acceptsWithoutCharge('main-empties');
       // ...and content git cannot merge as text measures the same, because
       // attribution never merges anything: it reads main's delta on main's
       // own side.
+      //
+      // 日本語
+      // …git がテキストとしてマージできない内容も同じく計測する。帰属は何もマージしないため: main の差分を main 自身の側で読む。
       const binary = rejectsWeakening(
         'binary-merge',
         'net 1 assertion(s) removed',
@@ -36963,9 +37044,16 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
       // than a fixed side: the SAME refusal with main as the side that
       // moved is main's own weakening, and charging it would reject a
       // round whose only act was `git merge origin/main`.
+      //
+      // 日本語
+      // …置き換えは固定の側ではなく git の自明なマージのルールに従う: 動いたのが main の側である「同じ」拒否は main 自身の弱体化で、それに課金すると、
+      // `git merge origin/main` しかしていないラウンドを拒否してしまう。
       acceptsWithoutCharge('binary-merge-freight');
       // ...and with BOTH sides moved the branch's side stands, so the
       // round is charged for its own removal and not for main's edit too.
+      //
+      // 日本語
+      // …「両側」が動いたらブランチの側が残るので、ラウンドは自身の削除に課金され、main の編集には課金されない。
       const bothMoved = rejectsWeakening(
         'binary-merge-conflict',
         'net 1 assertion(s) removed',
@@ -36975,23 +37063,39 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
       // the round's own edit. Main's delta is measured where main made it,
       // so the round is charged for nothing -- the older model, which read
       // main's contribution off a three-way splice, over-charged here.
+      //
+      // 日本語
+      // 両側が動き、解決は main の版を採ってラウンド自身の編集を捨てた。main の差分は main が作った場所で計測されるので、ラウンドは何も課金されない。
+      // 3-way のつなぎ合わせから main の寄与を読んでいた古いモデルはここで過剰に課金していた。
       acceptsWithoutCharge('binary-resolution-takes-main');
       // Main's own delta is measured where MAIN made it, never spliced
       // with the round's edits: a tip byte-identical to main's file has
       // weakened nothing, however the round got there.
+      //
+      // 日本語
+      // main 自身の差分は main が作った場所で計測し、ラウンドの編集とつなぎ合わせない: main のファイルとバイト単位で同一の先端は、ラウンドがどうたどり着いたにせよ何も弱めていない。
       acceptsWithoutCharge('merge-takes-main-after-own-unskip');
       // Credit is main's delta, not the merge's: a resolution that removed
       // more than main did is charged for the difference...
+      //
+      // 日本語
+      // 帳消しは main の差分であってマージのものではない: main より多く取り除いた解決はその差分を課金される…
       rejectsWeakening(
         'resolution-removes-more-than-main',
         'net 1 assertion(s) removed',
       );
       // ...and one that moved the OPPOSITE way from main credits nothing,
       // so the round answers for exactly what it removed.
+      //
+      // 日本語
+      // …main と「逆」方向に動いた解決は何も帳消しにしないので、ラウンドは取り除いた分にちょうど責任を負う。
       rejectsWeakening('main-removes-merge-adds', 'net 1 assertion(s) removed');
       // Main's ADDITIONS are never clamped by what the merge kept: a round
       // that drops what main landed during the round removed coverage, in
       // every spelling of "drops".
+      //
+      // 日本語
+      // main の「追加」は、マージが何を保ったかで決してクランプされない: ラウンド中に main が反映したものを落とすラウンドは、「落とす」のどんな書き方でもカバレッジを取り除いた。
       rejectsWeakening('merge-drops-mains-add', 'net 1 assertion(s) removed');
       rejectsWeakening(
         'delete-merge-drops-mains-test',
@@ -37003,6 +37107,9 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
       );
       // Main's REMOVALS are credited only as far as they landed: crediting
       // the model here would swallow the round's own removal.
+      //
+      // 日本語
+      // main の「削除」は反映された分だけ帳消しにする: ここでモデルを帳消しにするとラウンド自身の削除を飲み込んでしまう。
       rejectsWeakening(
         'merge-keeps-one-then-round-removes',
         'net 1 assertion(s) removed',
@@ -37015,12 +37122,19 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
       // nothing is subtracted: the round's own removal stands charged. Both
       // lanes, because the model is what the tip took, not what an
       // main's own side produced.
+      //
+      // 日本語
+      // main の側を「捨てた」マージはそこから何も採用していないので、何も差し引かない: ラウンド自身の削除は課金されたまま。両方のレーンで、モデルは先端が
+      // 取ったものであって、main 自身の側が生んだものではないため。
       for (const shape of [
         'strategy-ours-hole',
         'strategy-ours-hole-binary',
         // ...and the credit is clamped by the landed DELTA, not by byte
         // equality with the branch's side: one comment line added while
         // resolving must not restore the phantom.
+        //
+        // 日本語
+        // …帳消しは、ブランチの側とのバイト等値ではなく反映された「差分」でクランプする: 解決中に追加したコメント 1 行で幻を復活させてはならない。
         'ours-hole-plus-comment',
       ]) {
         const discarded = rejectsWeakening(shape, 'net 1 assertion(s) removed');
@@ -37028,34 +37142,53 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
       }
       // The round dropped an assertion, main edited it, and the merge
       // resolution took main's side: the tip carries the assertion.
+      //
+      // 日本語
+      // ラウンドがアサーションを落とし、main がそれを編集し、マージの解決は main の側を採った: 先端はアサーションを持つ。
       acceptsWithoutCharge('merge-restore');
       // A fast-forwarded main weakened the file; the round then renamed a
       // symbol in it.
+      //
+      // 日本語
+      // fast-forward した main がファイルを弱め、その後ラウンドがその中のシンボルを改名した。
       acceptsWithoutCharge('ff-ride-freight');
     },
     120000,
   );
 
+  // 【補足】テスト: マージのどちら側でも、ラウンド自身の作成物には課金すること。
   it("charges the round's own authorship on either side of a merge", () => {
     // A conflict resolution that drops an assertion.
+    // アサーションを落とす競合解決。
     rejectsWeakening('merge-conflict-drop', 'net 1 assertion(s) removed');
     // A weakening committed BEFORE the merge, with a post-merge decoy: the
     // tip-based recount subtracts main's contribution and nothing else.
+    //
+    // 日本語
+    // マージ「前」にコミットした弱体化と、マージ後のおとり: 先端に基づく数え直しは main の寄与だけを差し引き、それ以外は差し引かない。
     rejectsWeakening(
       'premerge-weaken-postmerge-decoy',
       'net 1 assertion(s) removed',
     );
     // After riding main forward, the round restored the pre-round bytes,
     // dropping the assertion main had just landed.
+    //
+    // 日本語
+    // main に乗って前進した後、ラウンドはラウンド前のバイト列を復元し、main が反映したばかりのアサーションを落とした。
     rejectsWeakening('ff-ride-revert', 'net 1 assertion(s) removed');
     // A merge resolution that discards a test main added during the round.
+    // ラウンド中に main が追加したテストを捨てるマージの解決。
     const r = rejectsWeakening('merge-introduced-discard', 'test file deleted');
     expect(r.rejection).toContain('pkg/b.test.ts');
   }, 120000);
 
+  // 【補足】テスト: 後の main のマージがそれを解決しても、ラウンドが行った削除に課金すること。
   it('charges a deletion the round made even when a later merge of main resolved for it', () => {
     // The round deleted the file, main edited it, and the merge kept the
     // deletion: main moved nothing the round can hide behind.
+    //
+    // 日本語
+    // ラウンドがファイルを削除し、main がそれを編集し、マージは削除を保った: main はラウンドが隠れられるものを何も動かしていない。
     rejectsWeakening('delete-then-merge-edit', 'test file deleted');
   });
 
@@ -37064,35 +37197,56 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
     () => {
       // A file the round created, carried across a merge of main that
       // never held it, then deleted: its own.
+      //
+      // 日本語
+      // ラウンドが作ったファイルで、それを一度も持っていない main のマージをまたいで運ばれ、その後削除された: ラウンド自身のもの。
       acceptsWithoutCharge('own-file-merge-delete');
       // ...including when the merge commit TOUCHED that own file: main
       // never held it, so no event may latch it into the baseline.
+      //
+      // 日本語
+      // …マージコミットがその自身のファイルに「触れた」場合も含めて: main は一度も持っていないので、どのイベントもそれをベースラインに固定してはならない。
       acceptsWithoutCharge('own-file-merge-edit-delete');
       // A file an EARLIER round removed is not put back in the baseline by
       // main merely still holding it, in either spelling.
+      //
+      // 日本語
+      // 「以前の」ラウンドが削除したファイルは、main がまだ持っているだけではベースラインに戻らない。どちらの書き方でも。
       acceptsWithoutCharge('deleted-earlier-round-then-merge');
       acceptsWithoutCharge('renamed-earlier-round-then-merge');
       // Main's contribution is counted once across add / delete / re-add,
       // not once per merge that sees it: the events CHAIN, so each is
       // measured against main's side at the previous one.
+      //
+      // 日本語
+      // main の寄与は、それを見るマージごとではなく、追加／削除／再追加をまたいで 1 回だけ数える: イベントは「連鎖」するので、それぞれを前のイベントでの main の側に対して計測する。
       rejectsWeakening(
         'main-adds-deletes-readds',
         'net 1 assertion(s) removed',
       );
       // Main's deletion that the merge did NOT adopt contributes nothing:
       // the round kept its own copy and answers for gutting it.
+      //
+      // 日本語
+      // マージが採用し「なかった」main の削除は何も寄与しない: ラウンドは自分のコピーを保ち、それを空洞化した責任を負う。
       rejectsWeakening(
         'main-deletes-round-keeps-weakened',
         'net 1 assertion(s) removed',
       );
       // ...while main GROWING a path the pre-round ref lacks does put it
       // back in the baseline, whatever an earlier round did to it.
+      //
+      // 日本語
+      // …一方、ラウンド前の ref にないパスを main が「増やす」と、以前のラウンドがそれに何をしていてもベースラインに戻る。
       rejectsWeakening(
         'preround-absent-main-grows-round-guts',
         'net 1 assertion(s) removed',
       );
       // ...and a pre-existing file main never held is still the baseline's,
       // however the merge commit disposes of it.
+      //
+      // 日本語
+      // …main が一度も持っていない既存ファイルは、マージコミットがそれをどう処分してもベースラインのもの。
       const ownDropped = rejectsWeakening(
         'preround-own-file-merge-drops',
         'test file deleted',
@@ -37100,16 +37254,25 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
       expect(ownDropped.rejection).toContain('pkg/n.test.ts');
       // A later merge cannot let the round's own copy stand in for main's
       // side, however many merges have passed since main last held it.
+      //
+      // 日本語
+      // 後のマージは、main が最後にそれを持ってからいくつマージを経ていても、ラウンド自身のコピーを main の側の代わりにできない。
       rejectsWeakening(
         'main-deletes-after-moving-then-merges-again',
         'net 1 assertion(s) removed',
       );
       // Main appending a comment moves no SURFACE, so it does not put a
       // file an earlier round deleted back into the baseline...
+      //
+      // 日本語
+      // main がコメントを追記するのは「面」を動かさないので、以前のラウンドが削除したファイルをベースラインに戻さない…
       acceptsWithoutCharge('preround-absent-main-comments');
       // ...but a file whose surface the instrument cannot read at all is
       // judged by its bytes, or the deletion arm -- the only arm those
       // shapes have -- could never fire again.
+      //
+      // 日本語
+      // …しかし計測器が面をまったく読めないファイルはバイトで判定する。さもないと削除の分岐（その形が持つ唯一の分岐）は二度と発火できなくなる。
       const py = rejectsWeakening(
         'preround-absent-main-grows-python',
         'test file deleted',
@@ -37117,6 +37280,9 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
       expect(py.rejection).toContain('pkg/test_x.py');
       // ...and a path main ADDED is the baseline's however little it
       // measures: the round discarding it is still the round's deletion.
+      //
+      // 日本語
+      // …main が「追加した」パスは、どれほど小さく計測されてもベースラインのもの: それを捨てるラウンドは依然としてラウンドの削除。
       const empty = rejectsWeakening(
         'main-adds-zero-surface-round-drops',
         'test file deleted',
@@ -37125,6 +37291,9 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
       // ...and the fallback keys on what was MEASURED, not on the
       // extension: a `.test.ts` the parser reads nothing from measures
       // exactly like a `.py`.
+      //
+      // 日本語
+      // …フォールバックは拡張子ではなく「計測されたもの」で判定する: パーサが何も読まない `.test.ts` は `.py` と全く同じに計測される。
       const zeroTs = rejectsWeakening(
         'preround-absent-main-grows-zero-surface-ts',
         'test file deleted',
@@ -37132,10 +37301,16 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
       expect(zeroTs.rejection).toContain('pkg/z.test.ts');
       // Main moving only DISABLED registrations is no coverage and reaches
       // no signal, so it does not put the file back in the baseline.
+      //
+      // 日本語
+      // main が「無効な」登録だけを動かすのはカバレッジではなく、どのシグナルにも届かないので、ファイルをベースラインに戻さない。
       acceptsWithoutCharge('preround-absent-main-adds-skip');
       // ...but a file that is NOTHING BUT disabled registrations is not
       // compared that way at all: the comparison cannot see its only
       // content, so it reaches the bytes and a rewrite counts.
+      //
+      // 日本語
+      // …しかし無効な登録「だけ」でできたファイルはそのようには比較しない: 比較はその唯一の内容を見られないので、バイトまで届き、書き換えが数えられる。
       const skipsOnly = rejectsWeakening(
         'preround-absent-main-rewrites-skips-only',
         'test file deleted',
@@ -37144,6 +37319,9 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
       // Each field the comparison reads is load-bearing on its own: the
       // live assertion total, the declared total behind a guard, and the
       // enabled-title multiset.
+      //
+      // 日本語
+      // 比較が読む各フィールドはそれぞれ単独で要: 生きたアサーションの合計、ガードの後ろの宣言された合計、有効なタイトルの多重集合。
       for (const [shape, path] of [
         ['preround-absent-main-guards', 'pkg/g.test.ts'],
         ['preround-absent-main-drops-behind-guard', 'pkg/d.test.ts'],
@@ -37154,9 +37332,15 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
       }
       // Two equally valid merge bases holding the SAME blob cannot change
       // the verdict, so the file is measured...
+      //
+      // 日本語
+      // 「同じ」blob を持つ同等に有効な 2 つのマージベースは判定を変えられないので、ファイルは計測される…
       acceptsWithoutCharge('crisscross-bases-agree');
       // ...and two that disagree about it are refused rather than resolved
       // by a tie-break git does not promise.
+      //
+      // 日本語
+      // …それについて食い違う 2 つは、git が保証しない決着で解決するのではなく拒否する。
       const crossed = runGate({ weaken: 'crisscross-bases-disagree' });
       expect(crossed.status).toBe(1);
       expect(crossed.rejection).toContain('test surface could not be measured');
@@ -37164,6 +37348,9 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
       // ...including when they disagree about whether the file EXISTS,
       // which an identity that could not tell "no blob" from "absent"
       // would read as agreement.
+      //
+      // 日本語
+      // …ファイルが「存在するか」で食い違う場合も含む。「blob なし」と「不在」を区別できない識別だと、それを一致と読んでしまう。
       const crossedPresence = runGate({
         weaken: 'crisscross-bases-disagree-presence',
       });
@@ -37174,6 +37361,9 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
       expect(crossedPresence.rejection).toContain('pkg/a.test.ts');
       // ...but a path MAIN also added during the round is the baseline's,
       // and dropping it after the merge is the round's deletion.
+      //
+      // 日本語
+      // …しかし main もラウンド中に追加したパスはベースラインのもので、マージ後にそれを落とすのはラウンドの削除。
       const addAdd = rejectsWeakening(
         'addadd-takes-main-then-drops',
         'test file deleted',
@@ -37181,21 +37371,36 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
       expect(addAdd.rejection).toContain('pkg/x.test.ts');
       // Main emptied the file, and the merge landed it: main's delta is
       // main's.
+      //
+      // 日本語
+      // main がファイルを空にし、マージがそれを反映した: main の差分は main のもの。
       acceptsWithoutCharge('merge-main-empties');
       // Main replaced the file with a DIRECTORY of the same name: a tree
       // at that path is not the file on either side, so the round that
       // merely merged it is not charged for main's change.
+      //
+      // 日本語
+      // main がファイルを同名の「ディレクトリ」に置き換えた: そのパスのツリーはどちらの側でもファイルではないので、マージしただけのラウンドは main の変更について課金されない。
       acceptsWithoutCharge('main-directory-swap');
       // Main's own rename is main's: it leaves the round's view without
       // charging the round.
+      //
+      // 日本語
+      // main 自身の改名は main のもの: ラウンドに課金せずにラウンドの視野から外れる。
       acceptsWithoutCharge('main-renames');
       // The round deleted the file and the merge resolution kept main's
       // version: main's own delta from the merge base is main's, and the
       // round's deletion did not survive into the tip.
+      //
+      // 日本語
+      // ラウンドがファイルを削除し、マージの解決は main の版を保った: マージベースからの main 自身の差分は main のもので、ラウンドの削除は先端まで残らなかった。
       acceptsWithoutCharge('delete-then-merge-restores');
       acceptsWithoutCharge('delete-then-merge-adds');
       // Main's side arriving as the third parent of an octopus merge is
       // still main's side.
+      //
+      // 日本語
+      // octopus マージの 3 つ目の親として届いた main の側も、依然として main の側。
       acceptsWithoutCharge('octopus-freight');
     },
     120000,
@@ -37208,10 +37413,15 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
       // old path is charged, the new one is a new file, and one ack entry
       // naming the old path answers it — whatever shrank inside the
       // destination rides into the report as that entry's reason.
+      //
+      // 日本語
+      // ラウンド自身の改名をまたいで名前を追うのは対象外: 古いパスが課金され、新しいものは新しいファイルで、古いパスを名指しする ack 項目 1 つで答えられる。
+      // 移動先の中で縮んだものは、その項目の理由としてレポートに載る。
       const r = rejectsWeakening('rename-weaken', 'test file deleted');
       expect(r.rejection).toContain('pkg/a.test.ts');
       expect(r.rejection).not.toContain('pkg/b.test.ts');
       // A pure rename is charged the same way, and costs the same one entry.
+      // 純粋な改名も同じように課金され、同じく 1 項目で済む。
       const pure = rejectsWeakening('rename-only', 'test file deleted');
       expect(pure.rejection).toContain('pkg/a.test.ts');
       const acked = runGate({
@@ -37226,6 +37436,9 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
       // Main's own moves under either name are still main's: a file main
       // renamed away leaves the round's view uncharged, and a round that
       // keeps its own copy is charged only for what it removed there.
+      //
+      // 日本語
+      // どちらの名前の下でも main 自身の移動は main のもの: main が改名して移したファイルはラウンドの視野から課金なしで外れ、自分のコピーを保つラウンドはそこで取り除いた分だけ課金される。
       const bothPaths = rejectsWeakening(
         'main-renames-round-keeps-both',
         'net 2 assertion(s) removed',
@@ -37234,33 +37447,49 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
     },
   );
 
+  // 【補足】テスト: ラウンド内の親のないコミットを、ラウンド自身の作成物として計測すること。
   it("measures a parentless commit in the round as the round's own authorship", () => {
     // An orphan root grafted in as the first parent of the tip is not a
     // history the walk cannot read: it is authorship, measured against
     // the empty tree, and the tip's shrinkage is charged.
+    //
+    // 日本語
+    // 先端の最初の親として接ぎ木された孤立したルートは、走査で読めない履歴ではない: 作成物であり、空のツリーに対して計測され、先端の縮小が課金される。
     const r = rejectsWeakening('orphan-merge', 'net 1 assertion(s) removed');
     expect(r.stdout).not.toContain('UNAVAILABLE');
   });
 
+  // 【補足】テスト: 隣に何が仕込まれても、配置したパーサを CommonJS として読み込むこと。
   it('loads the staged parser as CommonJS whatever is planted beside it', () => {
     // A package.json with {"type":"module"} next to a `.js` parser would
     // make Node load it as ESM and the counter crash into UNAVAILABLE; the
     // `.cjs` staging is immune, so the round is still charged.
+    //
+    // 日本語
+    // `.js` のパーサの隣に {"type":"module"} の package.json があると Node はそれを ESM として読み込み、カウンタはクラッシュして UNAVAILABLE になる。
+    // `.cjs` での配置はそれに影響されないので、ラウンドは引き続き課金される。
     const r = rejectsWeakening('assert', 'net 1 assertion(s) removed', {
       parserTypePlant: true,
     });
     expect(r.stdout).not.toContain('UNAVAILABLE');
   });
 
+  // 【補足】テスト: 配置後に変更された計測器を拒否すること。
   it('refuses an instrument that changed after staging', () => {
     // The digests recorded at staging travel in expression context; a
     // counter or parser that differs on disk when the gate runs is
     // tampering, never a measurement.
+    //
+    // 日本語
+    // 配置時に記録したダイジェストは式のコンテキストで運ばれる。ゲート実行時にディスク上で異なるカウンタやパーサは改ざんであり、決して計測ではない。
     for (const [knob, reason] of [
       [{ tamperCounter: true }, 'modified after staging'],
       [{ tamperParser: true }, 'modified after staging'],
       // Digested at staging but gone now is tampering too, never a
       // measurement that quietly went UNAVAILABLE.
+      //
+      // 日本語
+      // 配置時にダイジェストを取ったが今は消えているものも改ざんで、黙って UNAVAILABLE になった計測では決してない。
       [{ dropCounter: true }, 'removed after staging'],
       [{ dropParser: true }, 'removed after staging'],
     ]) {
@@ -37274,10 +37503,14 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
 
   // An unreadable mode only binds where permission bits do: not for root
   // with its DAC capabilities.
+  //
+  // 日本語
+  // 読み取り不可のモードは権限ビットが効く場所でしか効かない: DAC 権限を持つ root には効かない。
   it.skipIf(!arePermissionBitsEnforced())(
     'refuses an instrument made unreadable after staging',
     () => {
       // One that can no longer be read is tampering too.
+      // もう読めないものも改ざん。
       const r = runGate({ weaken: 'assert', unreadableCounter: true });
       expect(r.status).toBe(1);
       expect(r.outputs).toContain('outcome=failed');
@@ -37291,16 +37524,28 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
     () => {
       // Files under a test directory that are not tests by name are not
       // enumerated: a README or a render helper is not a test deletion.
+      //
+      // 日本語
+      // テストディレクトリ配下で名前がテストでないファイルは列挙しない: README や描画ヘルパーはテストの削除ではない。
       const r = acceptsWithoutCharge('non-test-file-delete');
       expect(r.stdout).not.toContain('test file deleted');
       // A non-JS test file measures a zero surface: edits are not judged,
       // only deletions are.
+      //
+      // 日本語
+      // JS 以外のテストファイルは面 0 と計測される: 編集は判定せず、削除だけを判定する。
       acceptsWithoutCharge('python-edit');
       // Snapshots are out of scope: an obsolete one removed by `vitest -u`
       // is routine bookkeeping.
+      //
+      // 日本語
+      // スナップショットは対象外: `vitest -u` で古いものが削除されるのは日常的な管理作業。
       acceptsWithoutCharge('snapshot-delete');
       // A typechange in the GROWING direction — a symlink the round
       // replaces with a real test file — is not a deletion.
+      //
+      // 日本語
+      // 「増える」方向の型の変更（ラウンドが本物のテストファイルに置き換えるシンボリックリンク）は削除ではない。
       acceptsWithoutCharge('symlink-restored');
     },
   );
@@ -37311,6 +37556,9 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
       // Pinned as the documented boundary of the instrument, not as a
       // guarantee: assertions wrapped in dead code still DECLARE the same
       // surface. The package test run and the bite check judge execution.
+      //
+      // 日本語
+      // 保証ではなく、計測器の文書化された境界としてピン留めする: デッドコードに包まれたアサーションも同じ面を「宣言」する。実行を判断するのはパッケージのテスト実行とバイトチェック。
       acceptsWithoutCharge('dead-code');
     },
   );
@@ -37321,6 +37569,9 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
       // Without the staged counter (or parser) the measured signals are
       // skipped, and the gate says so; a whole-file deletion or typechange
       // is proven by the pre-round -> tip pair alone.
+      //
+      // 日本語
+      // 配置したカウンタ（またはパーサ）がなければ計測シグナルはスキップされ、ゲートはそう述べる。ファイル全体の削除や型の変更はラウンド前 -> 先端の組だけで証明できる。
       for (const knob of [{ noCounter: true }, { noParser: true }]) {
         const open = runGate({ weaken: 'assert', ...knob });
         expect(open.status).toBe(0);
@@ -37336,6 +37587,9 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
       expect(linked.rejection).toContain('test file deleted');
       // Without the walk nothing proves main made a deletion, so every
       // one is surfaced and acknowledged like any other.
+      //
+      // 日本語
+      // 走査がなければ main が削除したことを証明するものがないので、すべてが表面化され、他と同様に承認が必要になる。
       const freight = runGate({
         weaken: 'merge-delete-freight',
         noCounter: true,
@@ -37344,6 +37598,9 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
       expect(freight.rejection).toContain('test file deleted');
       // An enumeration producer git refuses fails CLOSED: the absence of
       // deletions cannot be certified from nothing.
+      //
+      // 日本語
+      // git が拒否する列挙の生成側は閉じる側に倒れる: 削除がないことは何もないところから証明できない。
       const refused = runGate({ weaken: 'delete', gitDiffFails: true });
       expect(refused.status).toBe(1);
       expect(refused.outputs).toContain('retryable=true');
@@ -37351,6 +37608,7 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
     },
   );
 
+  // 【補足】テスト: カウンタとそのパーサを信頼できるベースから配置し、ダイジェストを取って検証すること。
   it('stages the counter and its parser from the trusted base, digested and verified', () => {
     // Staged in a step of its own AFTER npm ci installed the trusted
     // lockfile (integrity-checked) and BEFORE the branch checkout: the
@@ -37359,6 +37617,11 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
     // (rm -rf first, tolerant cp); a counter without its parser fails the
     // step; both digests travel in expression context to the gate, which
     // verifies them before the counter executes.
+    //
+    // 日本語
+    // npm ci が信頼できる lockfile をインストールした（完全性チェック済み）「後」、ブランチの checkout の「前」の専用ステップで配置する: カウンタは信頼できる
+    // checkout から、パーサは npm ci がインストールした typescript の `.cjs` コピーとして。ベースにないことはディスク上にないことを意味する（先に rm -rf、
+    // 許容的な cp）。パーサのないカウンタはステップを失敗させる。両方のダイジェストは式のコンテキストでゲートに運ばれ、ゲートはカウンタを実行する前にそれを検証する。
     const stageAt = workflow.indexOf(
       "- name: 'Stage trusted test-surface instrument'",
     );
@@ -37385,6 +37648,11 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
     // the gate as trusted content. rm -rf, not -f: the leftover can be a
     // DIRECTORY, and rm -f's non-zero exit would abort this -e step before
     // the tolerant cp — killing every later round on the host.
+    //
+    // 日本語
+    // ベースにないことはディスク上にないことを意味しなければならない: 許容的な cp はマージ前の全ラウンドで「失敗する」ので、この常駐ホストで同じ UID の実行が
+    // 配置パスに仕込んだ残骸がそれを越えて残り、信頼できる内容としてゲートに届いてはならない。-f ではなく rm -rf: 残骸はディレクトリであり得て、rm -f の
+    // 非 0 終了は許容的な cp の前にこの -e ステップを中断し、ホストの以降のラウンドをすべて殺してしまう。
     expect(
       stageStep.indexOf('rm -rf "${RUNNER_TEMP}/count-test-surface.mjs"'),
     ).toBeLessThan(
@@ -37395,6 +37663,10 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
     // both shapes. The step must survive, leave nothing behind at either
     // staged path, and emit no digest — the gate's own absence guard then
     // fails open (WEAKEN_MEASURED=false), covered by `noCounter` above.
+    //
+    // 日本語
+    // テキストだけでなく証拠: スクリプトのないツリー（マージベースの形）に両方の形の残骸を仕込んで、このステップをそのまま実行する。ステップは生き残り、
+    // どちらの配置パスにも何も残さず、ダイジェストを出してはならない。その後ゲート自身の不在ガードが開く側に倒れる（WEAKEN_MEASURED=false）。上の `noCounter` でカバー。
     const surfaceProbeDir = mkdtempSync(join(tmpdir(), 'ws-stage-probe-'));
     const surfaceRunnerTemp = mkdtempSync(join(tmpdir(), 'ws-stage-temp-'));
     try {
@@ -37411,6 +37683,10 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
       // probe therefore runs it the same way, or the guards it exists to
       // witness ("rm -f's non-zero exit would abort this -e step") are not
       // being witnessed at all.
+      //
+      // 日本語
+      // GitHub は `run:` ブロックを `bash --noprofile --norc -e -o pipefail` で動かし、このステップは無条件: 中のどのコマンドが失敗しても、全ラウンドの
+      // review-address ジョブ全体を殺す。そのため探りも同じ方法で動かす。さもないと、それが証明するためのガード（「rm -f の非 0 終了はこの -e ステップを中断する」）がまったく証明されない。
       const runStage = () =>
         spawnSync(
           'bash',
@@ -37481,6 +37757,12 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
       // ships gsha256sum) would fail the spawn for a reason the runner can
       // never hit. The witness is the string pins PLUS the redacted-arm
       // probes above on such a host.
+      //
+      // 日本語
+      // …そしてこれが入った後に「本番」で動く分岐: カウンタがあり、パーサは npm ci が置く場所にある。テキストのピン留めでは順序や、その `if` の中で新たに
+      // 失敗するコマンドが見えず、このステップは無条件なので、そこでの破損は全ラウンドを殺す。それを動かす。ただしステップのダイジェスト行が前提とする
+      // GNU coreutils を持つホストで: それらは sha256sum を素で呼び、それのない macOS ホスト（Homebrew は gsha256sum を提供）ではランナーでは決して起きない
+      // 理由で spawn が失敗する。そのようなホストでの証拠は、文字列のピン留めと上の伏せた分岐の探り。
       if (hasSha256sum) {
         writeFileSync(
           join(surfaceProbeDir, '.github', 'scripts', 'count-test-surface.mjs'),
@@ -37527,6 +37809,9 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
         ).toBe(plantedParser);
         // The digests the gate verifies against are of the bytes that were
         // actually staged, and BOTH reach expression context.
+        //
+        // 日本語
+        // ゲートが照合するダイジェストは実際に配置されたバイト列のもので、「両方」が式のコンテキストに届く。
         const digestOf = (file) =>
           createHash('sha256').update(readFileSync(file)).digest('hex');
         const emitted = readFileSync(surfaceOutput, 'utf8');
@@ -37547,6 +37832,9 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
     }
     // The parser copy is NOT tolerant: a counter without its parser is a
     // staging failure, not a round that quietly measures nothing.
+    //
+    // 日本語
+    // パーサのコピーは許容的ではない: パーサのないカウンタは配置の失敗であって、黙って何も計測しないラウンドではない。
     expect(stageStep).toContain(
       'cp node_modules/typescript/lib/typescript.js "${RUNNER_TEMP}/weaken-parser/typescript.cjs"\n',
     );
@@ -37591,6 +37879,10 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
     // weaken_emit's fifth field. A dropped arm falls back to the merge
     // base silently and the wrong-attribution bug returns — pin the
     // producer/consumer pair together.
+    //
+    // 日本語
+    // 反映されたクランプのベースラインは、マージ時点のブランチ自身の側（R27-20）: マニフェストはそれを `branch` として持ち、weaken_emit の 5 番目のフィールドとして
+    // 出力される。分岐が欠けると黙ってマージベースにフォールバックし、誤った帰属のバグが戻る。生成側と利用側の組を一緒にピン留めする。
     expect(reviewVerificationRunner).toContain(
       "printf '%s\\n%s\\n%s\\n%s\\n%s\\n'",
     );
@@ -37602,6 +37894,10 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
     // tail window for the file list — a long list is cut from the front
     // there, and the agent would ack a list it never saw. The complete
     // measured list rides in its own workdir file.
+    //
+    // 日本語
+    // R32-2: ack の対処法は、ファイル一覧について拒否文書の末尾の窓に頼ってはならない。そこでは長い一覧が先頭から切られ、エージェントは見たことのない一覧を
+    // 承認してしまう。計測した完全な一覧は独自の workdir ファイルで運ぶ。
     expect(reviewVerificationRunner).toContain(
       '> "${WORKDIR}/weaken-missing.txt"',
     );
@@ -37611,11 +37907,16 @@ describe('review verification gate: baseline A/B on deterministic rejection', ()
   });
 });
 
+// 【補足】テスト群: count-test-surface（テストファイルの宣言されたテスト面を数える計測器）。
 describe('count-test-surface: the declared test surface of a test file', () => {
   // The instrument the test-weakening gate rests on. `count` is exercised
   // in-process on a table of shapes (each row names what the parser must
   // see through), and the CLI contract once through a real spawn; the
   // attribution algebra of `measure` is exercised on blob files directly.
+  //
+  // 日本語
+  // テスト弱体化ゲートが依存する計測器。`count` は形の表（各行はパーサが見通すべきものを名指しする）でプロセス内で動かし、CLI の契約は本物の spawn で
+  // 1 回動かす。`measure` の帰属の代数は blob ファイルで直接動かす。
   const surface = (source, path = 'a.test.ts') => {
     const r = countTestSurface(source.join('\n'), path);
     return { a: r.assertions, e: r.enabled, d: r.disabled };
@@ -37802,6 +38103,10 @@ describe('count-test-surface: the declared test surface of a test file', () => {
         // header delegates the condition to the runner (R27-21: HEAD's
         // own contract.test.ts measured {assertions: 0} from exactly
         // this shape).
+        //
+        // 日本語
+        // 環境ガードの慣用句: 「条件付きの」return は何も黙らせない。ランナーはまだアサーションに到達し得るし、ヘッダーは条件をランナーに委ねる（R27-21: HEAD
+        // 自身の contract.test.ts がまさにこの形から {assertions: 0} と計測されていた）。
         "it('a', () => {",
         '  if (!process.env.X) {',
         '    return;',
@@ -37811,6 +38116,9 @@ describe('count-test-surface: the declared test surface of a test file', () => {
         "it('b', () => { expect(x).toBe(1); return; });",
         // …while an UNCONDITIONAL one still reports the test PASSED
         // having asserted nothing, whatever constant it carries.
+        //
+        // 日本語
+        // …一方「無条件の」return は、どんな定数を持っていても、何も検証せずにテストが成功したと報告させる。
         "it('c', () => { return; expect(x).toBe(1); });",
         "it('d', () => { return 1; expect(x).toBe(1); });",
         "it('e', () => { const h = (m) => { if (m) { return; } }; expect(x).toBe(1); });",
@@ -37867,6 +38175,7 @@ describe('count-test-surface: the declared test surface of a test file', () => {
         "it.skipIf(true!)('f', fn);",
         "it.skipIf(true satisfies boolean)('g', fn);",
         // A wrapper around a runtime value stays a condition.
+        // 実行時の値を包むラッパーは条件のまま。
         "it.skipIf(process.env.CI as boolean)('h', fn);",
       ],
       {
@@ -37894,6 +38203,9 @@ describe('count-test-surface: the declared test surface of a test file', () => {
         "it('f', { skip: 1 === 1 }, fn);",
         // Placeholder folds and bigint arithmetic stay opaque to
         // comparison: `{} === {}` is false at runtime, `1n === 1` too.
+        //
+        // 日本語
+        // プレースホルダーの畳み込みと bigint の算術は比較に対して不透明のまま: 実行時に `{} === {}` は false、`1n === 1` も false。
         "it.skipIf({} === {})('g', fn);",
         "it.skipIf(1n === 1)('h', fn);",
         "it['' || 'skip']('i', fn);",
@@ -37931,6 +38243,9 @@ describe('count-test-surface: the declared test surface of a test file', () => {
         // R27-27: the silencer no longer keys on the return's VALUE —
         // sync and async spellings of the same conditional guard read
         // alike, and both keep the sheltered assertions.
+        //
+        // 日本語
+        // R27-27: 黙らせ判定はもう return の「値」で判定しない。同じ条件付きガードの同期版と非同期版は同様に読まれ、どちらも守られたアサーションを保つ。
         "it('a', () => { if (x) { return undefined; } expect(x).toBe(1); });",
         "it('b', () => { if (x) return null; expect(x).toBe(1); });",
         "it('c', () => { if (x) return void 0; expect(x).toBe(1); });",
@@ -37939,6 +38254,9 @@ describe('count-test-surface: the declared test surface of a test file', () => {
         "it('f', async () => { if (x) return await go(); expect(x).toBe(1); });",
         // ...as is one that follows every assertion, or one inside a
         // nested function the test merely defines.
+        //
+        // 日本語
+        // …すべてのアサーションの後にあるもの、またはテストが定義するだけの入れ子の関数内のものも同様。
         "it('g', () => { expect(x).toBe(1); return; });",
         "it('h', () => { const h = () => { return; }; expect(x).toBe(1); });",
       ],
@@ -37976,6 +38294,9 @@ describe('count-test-surface: the declared test surface of a test file', () => {
         'const helper = (ctx) => ctx.skip();',
         // A callback handed to something that is NOT a collector hook says
         // nothing about whether the file's tests run — at file scope...
+        //
+        // 日本語
+        // 収集フックでない何かに渡されたコールバックは、ファイルのテストが動くかどうかについて何も言わない。ファイルスコープで…
         'const cases = table.map((n) => makeCase(n, (ctx) => ctx.skip()));',
         "it('a', () => { expect(x).toBe(1); });",
       ],
@@ -37996,6 +38317,9 @@ describe('count-test-surface: the declared test surface of a test file', () => {
       [
         // `'toString' in {}` is true through the prototype chain: a helper
         // named after any Object.prototype member must stay a helper.
+        //
+        // 日本語
+        // `'toString' in {}` はプロトタイプチェーンを通じて真: Object.prototype のメンバーの名前を持つヘルパーはヘルパーのままでなければならない。
         'const toString = (cb) => cb();',
         "it('a', () => { expect(one()).toBe(1); });",
         'toString(() => { expect(two()).toBe(2); });',
@@ -38009,12 +38333,16 @@ describe('count-test-surface: the declared test surface of a test file', () => {
         // A CONDITIONAL return silences nothing whatever it yields
         // (R27-21) — the constant folding is exercised on the collector
         // spellings below, where it decides enabled state.
+        //
+        // 日本語
+        // 「条件付きの」return は何を返しても何も黙らせない（R27-21）。定数の畳み込みは下の収集の書き方で動かし、そこで有効状態を決める。
         "it('a', () => { if (!r) return -1; expect(x).toBe(1); });",
         "it('b', () => { if (!r) return {}; expect(x).toBe(1); });",
         "it('c', () => { if (!r) return []; expect(x).toBe(1); });",
         "it('d', () => { if (!r) return 1n; expect(x).toBe(1); });",
         "it('e', () => { if (!r) return NaN; expect(x).toBe(1); });",
         // A value the runner may AWAIT is ordinary control flow.
+        // ランナーが await し得る値は通常の制御フロー。
         "it('f', () => { if (!r) return go(); expect(x).toBe(1); });",
         "it.skipIf(-1)('g', fn);",
         "it.runIf(-0)('h', fn);",
@@ -38028,10 +38356,14 @@ describe('count-test-surface: the declared test surface of a test file', () => {
         // The wrappers and template spellings fold as constants, but a
         // CONDITIONAL return silences nothing either way (R27-21) — the
         // fold decides the UNCONDITIONAL arms elsewhere in this table.
+        //
+        // 日本語
+        // ラッパーとテンプレートの書き方は定数として畳み込まれるが、「条件付きの」return はどちらにしても何も黙らせない（R27-21）。畳み込みはこの表の別の場所の「無条件」の分岐を決める。
         "it('a', () => { if (!r) return undefined as void; expect(x).toBe(1); });",
         "it('b', () => { if (!r) return `full suite only: ${process.env.QWEN_FULL}`; expect(x).toBe(1); });",
         "it('c', () => { if (!r) return `reason`; expect(x).toBe(1); });",
         // A possibly-thenable return stays ordinary control flow.
+        // thenable かもしれない return は通常の制御フローのまま。
         "it('d', () => { if (!r) return go(); expect(x).toBe(1); });",
         "it('e', () => { return expect(p).resolves.toBe(1); });",
       ],
@@ -38113,6 +38445,9 @@ describe('count-test-surface: the declared test surface of a test file', () => {
         // The catch fires exactly when the assertion fails: the test can
         // never report a failure, so the registration is disabled — the
         // setup-failure guard this is one token away from.
+        //
+        // 日本語
+        // catch はアサーションが失敗したときにちょうど発火する: テストは決して失敗を報告できないので、登録は無効。これとトークン 1 つ違いのセットアップ失敗ガード。
         "it('a', (ctx) => { try { expect(x).toBe(1); } catch { ctx.skip(); } });",
         "it('b', (ctx) => { if (true) ctx.skip(); expect(x).toBe(1); });",
         "it('c', (ctx) => { if (1 === 1) { ctx.skip(); } expect(x).toBe(1); });",
@@ -38125,6 +38460,9 @@ describe('count-test-surface: the declared test surface of a test file', () => {
         // Arm-aware (R27-1's other direction): the arm a constant takes
         // is unconditional, the arm it skips is dead code that disables
         // nothing — and an undecidable condition stays the runner's.
+        //
+        // 日本語
+        // 分岐を考慮する（R27-1 の逆方向）: 定数がとる分岐は無条件、飛ばす分岐は何も無効にしないデッドコード。判定できない条件はランナーのもの。
         "it('a', (ctx) => { if (false) { ctx.skip(); } });",
         "it('b', (ctx) => { if (false) {} else { ctx.skip(); } });",
         "it('c', (ctx) => { true && ctx.skip(); });",
@@ -38140,6 +38478,9 @@ describe('count-test-surface: the declared test surface of a test file', () => {
       [
         // Every operator arm is pinned DISCRIMINATIVELY: dropping one
         // flips its row between disabled and enabled.
+        //
+        // 日本語
+        // すべての演算子の分岐を「判別可能に」ピン留めする: 1 つを落とすとその行が無効と有効の間で反転する。
         "it.skipIf(6 * 7 === 42)('a', fn);",
         "it.runIf(10 % 3)('b', fn);",
         "it('c', { skip: 2 ** 10 > 1000 }, fn);",
@@ -38147,6 +38488,7 @@ describe('count-test-surface: the declared test surface of a test file', () => {
         "it.skipIf(8 - 7)('d2', fn);",
         "it.skipIf(10 % 3)('x', fn);",
         // A placeholder or a bigint never enters the fold.
+        // プレースホルダーや bigint は畳み込みに入らない。
         "it.skipIf([] * 2)('e', fn);",
         "it.skipIf(2n * 2n > 1n)('f', fn);",
       ],
@@ -38163,6 +38505,9 @@ describe('count-test-surface: the declared test surface of a test file', () => {
         // R30-2: `test.describe` is a suite (its disabled state
         // propagates), `test.beforeEach` is a hook, and the utility
         // members register no phantom test.
+        //
+        // 日本語
+        // R30-2: `test.describe` はスイート（無効状態は伝播する）、`test.beforeEach` はフックで、ユーティリティのメンバーは幻のテストを登録しない。
         "test.describe('a', () => { it('x', () => { expect(one()).toBe(1); }); });",
         "test.describe.skip('b', () => { it('y', fn); });",
         'test.beforeEach(() => { expect(setup()).toBe(true); });',
@@ -38176,6 +38521,9 @@ describe('count-test-surface: the declared test surface of a test file', () => {
       [
         // R32-1: the object fold carries truthiness, not a value —
         // `-[]` is -0 (falsy) at runtime, never the placeholder's -1.
+        //
+        // 日本語
+        // R32-1: オブジェクトの畳み込みは値ではなく真偽性を運ぶ。実行時に `-[]` は -0（偽）で、プレースホルダーの -1 では決してない。
         "it.skipIf(+{})('a', fn);",
         "it.runIf(-[])('b', fn);",
         "it('c', { skip: +[] }, fn);",
@@ -38241,6 +38589,7 @@ describe('count-test-surface: the declared test surface of a test file', () => {
         "(describe as any).skip('e', () => { it('f', () => { expect(1).toBe(1); }); });",
       ],
       // test:d stays enabled — its body only ASSERTS through a wrapper.
+      // test:d は有効のまま。その本体はラッパーを通じて検証している「だけ」。
       { a: 1, e: 1, d: ['test:a', 'test:b', 'test:c', 'describe:e', 'test:f'] },
     ],
     [
@@ -38270,11 +38619,16 @@ describe('count-test-surface: the declared test surface of a test file', () => {
     expect(surface(source, path)).toEqual(expected);
   });
 
+  // 【補足】テスト: 名前で束縛された登録コールバックを、インラインの書き方と全く同じように解決すること。
   it('resolves a registration callback bound by name, exactly like the inline spelling', () => {
     // The runner receives the SAME function whether the registration
     // hands it over inline or by name, so the two spellings must measure
     // alike: the body's skip reaches the registration, its assertions
     // leave the surface, and a disabled describe's body propagates.
+    //
+    // 日本語
+    // 登録がインラインで渡しても名前で渡しても、ランナーは「同じ」関数を受け取るので、2 つの書き方は同じに計測されなければならない: 本体の skip は登録に届き、
+    // そのアサーションは面から外れ、無効な describe の本体は伝播する。
     expect(
       countTestSurface(
         [
@@ -38304,6 +38658,7 @@ describe('count-test-surface: the declared test surface of a test file', () => {
       ),
     ).toMatchObject({ enabledTitles: [], enabled: 0, assertions: 0 });
     // The inline spellings these must agree with.
+    // これらが一致すべきインラインの書き方。
     expect(
       countTestSurface(
         "it('x', (ctx) => { ctx.skip(); expect(1).toBe(1); });",
@@ -38323,12 +38678,17 @@ describe('count-test-surface: the declared test surface of a test file', () => {
     ).toMatchObject({ enabledTitles: [], enabled: 0, assertions: 0 });
   });
 
+  // 【補足】テスト: ゲートが選ぶすべての方言を計測すること（.ts だけではない）。
   it('measures every dialect the gate selects, not only .ts', () => {
     // The pathspec selects `*.test.*` and `*.spec.*` whatever the
     // extension, and the repository tracks hundreds of `*.test.js` files.
     // A dialect missing from the parser's table measures ZERO — which the
     // gate reads as a file with no surface to weaken, so gutting one is
     // free. Every extension the table claims must therefore be exercised.
+    //
+    // 日本語
+    // パス指定は拡張子に関係なく `*.test.*` と `*.spec.*` を選び、リポジトリは何百もの `*.test.js` ファイルを追跡している。パーサの表にない方言は 0 と計測され、
+    // ゲートはそれを弱める面のないファイルと読むので、それを空洞化しても無料になる。したがって表が主張するすべての拡張子を動かさなければならない。
     const body = [
       "it('a', () => {",
       '  expect(one()).toBe(1);',
@@ -38357,6 +38717,7 @@ describe('count-test-surface: the declared test surface of a test file', () => {
     }
   });
 
+  // 【補足】テスト: JS 以外のテストファイルは面 0 と計測すること。
   it('measures a zero surface for a non-JS test file', () => {
     expect(
       countTestSurface('def test_x():\n    assert 1\n', 'test_x.py'),
@@ -38370,6 +38731,7 @@ describe('count-test-surface: the declared test surface of a test file', () => {
     });
   });
 
+  // 【補足】テスト: ゲートが使う CLI で count と measure のモードを提供すること。
   it('serves the count and measure modes over the CLI the gate uses', () => {
     const counter = resolve('.github/scripts/count-test-surface.mjs');
     const counted = spawnSync('node', [counter, 'count', 'pkg/a.test.ts'], {
@@ -38388,6 +38750,11 @@ describe('count-test-surface: the declared test surface of a test file', () => {
     // main-module guard comparing argv to the module URL literally would
     // read as "imported", print nothing, and the gate would report every
     // file unmeasurable.
+    //
+    // 日本語
+    // ゲートは RUNNER_TEMP 配下の「配置した」コピーからカウンタを動かし、macOS ではそれは /var -> /private/var を通じて到達する。パスがどう書かれていても、
+    // このファイルがプログラムであれば CLI は発火しなければならない。argv をモジュール URL と文字どおり比較する main モジュールのガードだと「import された」と読み、
+    // 何も出力せず、ゲートはすべてのファイルを計測不能と報告してしまう。
     const linkDir = mkdtempSync(join(tmpdir(), 'surface-link-'));
     try {
       const linked = join(linkDir, 'count-test-surface.mjs');
@@ -38404,6 +38771,10 @@ describe('count-test-surface: the declared test surface of a test file', () => {
     // ...and IMPORTING it must not run the CLI against the importer's argv:
     // a positional the importing program owns would otherwise land in the
     // unknown-mode arm and take that process down with exit 2.
+    //
+    // 日本語
+    // …そしてそれを「import」しても、import した側の argv に対して CLI を動かしてはならない: import したプログラムが持つ位置引数が未知モードの分岐に入り、
+    // そのプロセスを exit 2 で落としてしまう。
     const imported = spawnSync(
       'node',
       [
@@ -38457,6 +38828,7 @@ describe('count-test-surface: the declared test surface of a test file', () => {
     }
   });
 
+  // 【補足】テスト: イベントをまたいで main の寄与を、しかもそれだけを差し引くこと。
   it("subtracts main's contribution across events, and only that", () => {
     const dir = mkdtempSync(join(tmpdir(), 'surface-'));
     try {
@@ -38479,19 +38851,27 @@ describe('count-test-surface: the declared test surface of a test file', () => {
       const m = (o) => measureTestSurface({ path: 'pkg/a.test.ts', ...o });
       // Main removed the assertion (the event carries it); the round only
       // merged: nothing to charge.
+      //
+      // 日本語
+      // main がアサーションを取り除いた（イベントがそれを運ぶ）。ラウンドはマージしただけ: 課金するものはない。
       expect(
         m({ tip: one, pre: two, events: [{ before: two, after: one }] }),
       ).toMatchObject({ assertions: 0, baselinePresent: true });
       // Main added the file; the round dropped it: the baseline holds the
       // file and the round removed its whole surface.
+      //
+      // 日本語
+      // main がファイルを追加し、ラウンドがそれを落とした: ベースラインはファイルを持ち、ラウンドはその面全体を取り除いた。
       expect(
         m({ tip: null, pre: null, events: [{ before: null, after: two }] }),
       ).toMatchObject({ assertions: -2, baselinePresent: true });
       // Main deleted the file; the round adopted it: no baseline to weaken.
+      // main がファイルを削除し、ラウンドがそれを採用した: 弱めるベースラインがない。
       expect(
         m({ tip: null, pre: two, events: [{ before: two, after: null }] }),
       ).toMatchObject({ assertions: 0, baselinePresent: false });
       // The round disabled `a`; main's later event did not touch its state.
+      // ラウンドが `a` を無効化した。main の後のイベントはその状態に触れなかった。
       expect(
         m({
           tip: oneSkipped,
@@ -38500,6 +38880,7 @@ describe('count-test-surface: the declared test surface of a test file', () => {
         }),
       ).toMatchObject({ enabled: -1, newlyDisabled: ['test:a'] });
       // Main itself disabled `a` across the event: not the round's doing.
+      // main 自身がイベントをまたいで `a` を無効化した: ラウンドの仕業ではない。
       expect(
         m({
           tip: oneSkipped,
@@ -38508,12 +38889,16 @@ describe('count-test-surface: the declared test surface of a test file', () => {
         }),
       ).toMatchObject({ enabled: 0, newlyDisabled: [] });
       // A todo registration that is new at the tip is the round's own.
+      // 先端で新しい todo の登録はラウンド自身のもの。
       expect(m({ tip: twoPlusB, pre: two, events: [] })).toMatchObject({
         enabled: 0,
         newlyDisabled: [],
       });
       // Main disabled `a` and re-enabled it later: the shield does not
       // outlive the re-enable, so the round disabling `a` is charged.
+      //
+      // 日本語
+      // main が `a` を無効化し、後で再び有効化した: 庇いは再有効化より長生きしないので、`a` を無効化するラウンドは課金される。
       const aSkipped = blob('a-skipped', [
         "it.skip('a', () => { expect(x).toBe(1); expect(y).toBe(2); });",
       ]);
@@ -38534,6 +38919,9 @@ describe('count-test-surface: the declared test surface of a test file', () => {
       // A registration the round added before a merge of main is carried
       // across the event on both sides: it never joins the baseline, so
       // disabling it later is the round's own business.
+      //
+      // 日本語
+      // main のマージ前にラウンドが追加した登録は、イベントをまたいで両側に運ばれる: ベースラインに入ることはないので、後でそれを無効化するのはラウンド自身の問題。
       const twoB = blob('two-b-enabled', [
         "it('a', () => { expect(x).toBe(1); expect(y).toBe(2); });",
         "it('b', () => { expect(z).toBe(3); });",
@@ -38555,6 +38943,7 @@ describe('count-test-surface: the declared test surface of a test file', () => {
         }),
       ).toMatchObject({ newlyDisabled: [], enabled: 0 });
       // ...while a `b` that main itself landed is baseline.
+      // …一方 main 自身が反映した `b` はベースライン。
       expect(
         m({
           tip: twoBSkipped,
@@ -38565,6 +38954,9 @@ describe('count-test-surface: the declared test surface of a test file', () => {
       // Duplicate titles are multisets: disabling one of two `a`s is
       // charged once; adding a third, disabled `a` beside two enabled
       // ones charges nothing.
+      //
+      // 日本語
+      // 重複するタイトルは多重集合: 2 つの `a` のうち 1 つを無効化すると 1 回課金され、有効な 2 つの隣に無効な 3 つ目の `a` を追加しても何も課金されない。
       const twoAs = blob('two-as', [
         "it('a', () => { expect(x).toBe(1); });",
         "it('a', () => { expect(y).toBe(2); });",
@@ -38588,6 +38980,10 @@ describe('count-test-surface: the declared test surface of a test file', () => {
       // existing assertions measures as their removal, while a brand-new
       // test carrying its own guard costs nothing and no throwaway
       // registration can pay for one.
+      //
+      // 日本語
+      // ラウンドが既存のアサーションの前に仕込む「無条件の」早期 return はそれらの削除として計測される。一方、自身のガードを持つ真新しいテストはコストがなく、
+      // 使い捨ての登録で埋め合わせることもできない。
       const oneNoGuard = blob('one-no-guard', [
         "it('a', () => { expect(x).toBe(1); });",
       ]);
@@ -38608,6 +39004,9 @@ describe('count-test-surface: the declared test surface of a test file', () => {
       // …while the CONDITIONAL spelling is the environment-guard idiom:
       // sheltered assertions stay measured, so planting one reads as no
       // movement in either direction (R27-21/R27-27).
+      //
+      // 日本語
+      // …一方「条件付きの」書き方は環境ガードの慣用句: 守られたアサーションは計測されたままなので、それを仕込んでもどちらの方向にも変化なしと読まれる（R27-21/R27-27）。
       const oneCondGuarded = blob('one-cond-guarded', [
         "it('a', () => { if (!s) { return; } expect(x).toBe(1); });",
       ]);
@@ -38620,6 +39019,9 @@ describe('count-test-surface: the declared test surface of a test file', () => {
       // ...and an assertion the baseline already carried behind a guard
       // is not free to delete: the conditional guard keeps it measured,
       // so deleting it still charges its removal.
+      //
+      // 日本語
+      // …ベースラインがすでにガードの後ろに持っていたアサーションは自由に削除できない: 条件付きガードはそれを計測されたまま保つので、削除すると引き続きその削除に課金される。
       const guardedTwo = blob('guarded-two', [
         "it('a', () => { if (!s) { return; } expect(x).toBe(1); expect(y).toBe(2); });",
       ]);
@@ -38635,6 +39037,11 @@ describe('count-test-surface: the declared test surface of a test file', () => {
       // own, the merge kept the branch's side whole, and main's credit
       // is zero (the old before-baseline read the round's own removal as
       // main's landed one and the file reported no movement).
+      //
+      // 日本語
+      // R27-20: 反映された差分はマージ時点のブランチの側に対して計測する。さもないと main の削除を「捨てた」解決でもそれを帳消しにしてしまう。main は 3 つ取り除き、
+      // ラウンドは自分の 2 つを取り除き、マージはブランチの側を丸ごと保ったので、main の帳消しは 0（古い「前の」ベースラインはラウンド自身の削除を main の
+      // 反映したものと読み、ファイルは変化なしと報告していた）。
       const baseFive = blob('base-five', [
         "it('a', () => { expect(x).toBe(1); expect(y).toBe(2); expect(z).toBe(3); expect(u).toBe(4); expect(v).toBe(5); });",
       ]);
@@ -38660,6 +39067,9 @@ describe('count-test-surface: the declared test surface of a test file', () => {
       ).toMatchObject({ assertions: -2 });
       // An event that moved nothing — both sides absent, or byte-identical
       // — neither shields nor decides whether the baseline holds the file.
+      //
+      // 日本語
+      // 何も動かさなかったイベント（両側とも不在、またはバイト単位で同一）は、庇うこともベースラインがファイルを持つかどうかを決めることもない。
       expect(
         m({ tip: null, pre: two, events: [{ before: null, after: null }] }),
       ).toMatchObject({ baselinePresent: true });
@@ -38672,6 +39082,7 @@ describe('count-test-surface: the declared test surface of a test file', () => {
   });
 });
 
+// 【補足】テスト群: review-address の退行（regression）の計上（af-157）。
 describe('review-address: regression accounting (af-157)', () => {
   // The loop had no notion of a regression at all: the consecutive-failure
   // brake counts "rounds that pushed nothing", so a round that pushed a fix
@@ -38680,21 +39091,32 @@ describe('review-address: regression accounting (af-157)', () => {
   // and defers full regression to the PR's own CI, whose verdict does not
   // exist until long after the job ended. So the charge is measured on the
   // NEXT round, from markers, and these tests run the real block.
+  //
+  // 日本語
+  // ループには退行という概念がまったくなかった: 連続失敗のブレーキは「何も push しなかったラウンド」を数えるので、修正を push して CI を赤くしたラウンドは
+  // 「成功」と数えられカウンタをリセットしていた。ゲートはこれを塞げない。触れたワークスペースの `--changed` テストを動かし、完全な退行検査は PR 自身の CI に
+  // 委ねるが、その判定はジョブが終わってずっと後まで存在しない。そのため課金は「次の」ラウンドでマーカーから計測し、これらのテストは本物のブロックを動かす。
   const script = prepareBranchAndFeedbackStep
     .match(
       /# ---- regression accounting[\s\S]*?echo "regressed_round=\$\{REGRESSED_ROUND\}" >> "\$\{GITHUB_OUTPUT\}"\n/,
     )?.[0]
     ?.replace(/^ {10}/gm, '');
+  // 【補足】テスト: テスト対象のブロックを抽出できること。
   it('extracts the block it tests', () => {
     expect(script).toBeTruthy();
   });
 
+  // 【補足】テスト: ループが所有するすべてのレーンを、head 状態の分類器から名前で除外すること。
   it('excludes every loop-owned lane from the head-state classifiers, by name', () => {
     // R27-23: a lane the loop owns but the exclusion omits attaches its
     // check runs to the same PR head, so the charge classifier reads the
     // loop's OWN red as the round's regression (and the wake classifiers
     // wake on it). The list lives in ONE env entry every classifier
     // references — a hand-copied list per site drifts.
+    //
+    // 日本語
+    // R27-23: ループが所有するが除外から漏れたレーンは、同じ PR の head にチェック実行を付けるので、課金の分類器はループ「自身」の赤をラウンドの退行と読む
+    // （起床の分類器もそれで起きる）。リストはすべての分類器が参照する「1 つの」env 項目にある。箇所ごとに手でコピーしたリストはずれる。
     const expected = [
       'Qwen Autofix',
       '🧐 Qwen Pull Request Review',
@@ -38712,6 +39134,9 @@ describe('review-address: regression accounting (af-157)', () => {
     expect([...lanes].sort()).toEqual([...expected].sort());
     // …every listed name is a real workflow's `name:` line, or a rename
     // leaves the exclusion matching nothing while the suite is green.
+    //
+    // 日本語
+    // …列挙したすべての名前は実在するワークフローの `name:` 行でなければならない。さもないと改名で、スイートが緑のまま除外が何にも一致しなくなる。
     const workflowNames = readdirSync('.github/workflows')
       .filter((f) => f.endsWith('.yml') || f.endsWith('.yaml'))
       .map(
@@ -38727,6 +39152,9 @@ describe('review-address: regression accounting (af-157)', () => {
     // …and every head-state classifier references the shared list —
     // charge (review-address) and both wake sites (review-address,
     // review-scan) — with no literal copy surviving beside it.
+    //
+    // 日本語
+    // …そしてすべての head 状態の分類器が共有リストを参照する。課金（review-address）と両方の起床箇所（review-address、review-scan）で、隣にリテラルのコピーは残らない。
     const uses = workflow.match(/IN\(\$looplanes\[\]\)/g) ?? [];
     expect(uses.length).toBe(3);
     expect(workflow).not.toMatch(/IN\("Qwen Autofix"/);
@@ -38740,11 +39168,15 @@ describe('review-address: regression accounting (af-157)', () => {
     comments = [],
     checkedOutHead = HEAD,
     // The commit the rollup describes (headRefOid read with the rollup).
+    // rollup が記述するコミット（rollup と一緒に読んだ headRefOid）。
     checksHead = HEAD,
     window = 'w1',
     // The live re-arm key prepare computed: defaults to the run's window
     // (the ordinary case); a supersede-exempt conflict round can still run
     // under a stale matrix window.
+    //
+    // 日本語
+    // prepare が計算した現在の再始動キー: 既定は実行の窓（通常のケース）。置き換え免除の conflict ラウンドは古いマトリクスの窓の下で動き得る。
     liveKey = window,
   }) => {
     const dir = mkdtempSync(join(tmpdir(), 'af148-'));
@@ -38799,12 +39231,16 @@ describe('review-address: regression accounting (af-157)', () => {
     },
   ];
 
+  // 【補足】テスト: マーカーが記録する head の状態を分類すること。
   it('classifies the head state the marker records', () => {
     expect(run({ checks: GREEN }).state).toBe('green');
     expect(run({ checks: RED }).state).toBe('red');
     // A check still RUNNING is not green: a round pushing while CI is
     // mid-flight must never be able to claim the head was clean, or a
     // pre-existing failure that had not landed yet gets charged to it.
+    //
+    // 日本語
+    // まだ「実行中」のチェックは緑ではない: CI が実行途中のときに push するラウンドが、head がきれいだったと主張できてはならない。さもないとまだ着地していない既存の失敗がそれに課金される。
     expect(
       run({
         checks: [{ name: 'Test', status: 'IN_PROGRESS', conclusion: null }],
@@ -38818,11 +39254,16 @@ describe('review-address: regression accounting (af-157)', () => {
       }).state,
     ).toBe('pending');
     // No checks at all is unknown, never green.
+    // チェックがまったくないのは不明で、決して緑ではない。
     expect(run({ checks: [] }).state).toBe('none');
     // The loop's OWN dispatch-pending commit status is a StatusContext with
     // no workflowName: excluded by its exact context value, so a head
     // carrying nothing but the loop's stamp is still unknown, while a
     // third-party status (dco above) keeps counting.
+    //
+    // 日本語
+    // ループ「自身」の dispatch-pending のコミットステータスは workflowName のない StatusContext: 正確なコンテキスト値で除外されるので、ループの印しか
+    // 持たない head はやはり不明で、第三者のステータス（上の dco）は数え続ける。
     expect(
       run({
         checks: [
@@ -38848,6 +39289,9 @@ describe('review-address: regression accounting (af-157)', () => {
     ).toBe('green');
     // A check with no verdict — a required context that never reported, a
     // stale one, a run that never started — is pending, never green.
+    //
+    // 日本語
+    // 判定のないチェック（報告しなかった必須コンテキスト、古いもの、開始しなかった実行）は保留であって、決して緑ではない。
     for (const check of [
       { __typename: 'StatusContext', context: 'required', state: 'EXPECTED' },
       { name: 'a', status: 'COMPLETED', conclusion: 'STALE' },
@@ -38860,6 +39304,10 @@ describe('review-address: regression accounting (af-157)', () => {
     // it never enumerated — reads as pending, so it can never mint the
     // charge-enabling premise on its own. The recognised passing states
     // stay green, or the mechanism would never charge anything.
+    //
+    // 日本語
+    // 緑は許可リストであって、決して素通りではない: この分類器が認識しない結論（GitHub が後で追加する状態、列挙していない状態）は保留と読むので、それ単独で
+    // 課金を可能にする前提を作ることはない。認識した成功状態は緑のまま。さもないと仕組みは何も課金しない。
     for (const conclusion of ['SUCCESS', 'NEUTRAL', 'SKIPPED']) {
       expect(
         run({ checks: [{ name: 'a', status: 'COMPLETED', conclusion }] }).state,
@@ -38870,6 +39318,10 @@ describe('review-address: regression accounting (af-157)', () => {
     // REQUESTED is in the enumeration too, and it is the member a denylist
     // written from memory forgets — which is why this axis is an allowlist
     // (`status == COMPLETED`) rather than a list of in-flight states.
+    //
+    // 日本語
+    // まだ実行中のチェックは、以前の試行の結論を持っていても保留: head についての判定はまだ出ていない。REQUESTED も列挙に含まれ、記憶から書いた拒否リストが
+    // 忘れるのはこのメンバー。だからこの軸は実行中の状態の一覧ではなく許可リスト（`status == COMPLETED`）になっている。
     for (const status of [
       'QUEUED',
       'IN_PROGRESS',
@@ -38894,12 +39346,19 @@ describe('review-address: regression accounting (af-157)', () => {
     }
     // The rollup is read live, after the checkout: a rollup describing any
     // other commit says nothing about the checked-out head.
+    //
+    // 日本語
+    // rollup は checkout の後に最新のものを読む: 他のコミットを記述する rollup は、チェックアウトした head について何も言わない。
     expect(run({ checks: GREEN, checksHead: OTHER }).state).toBe('none');
     expect(run({ checks: RED, checksHead: OTHER }).state).toBe('none');
     // CANCELLED is not a failure here, matching the scan's own N_RED_NOW
     // filter — but not-red is not green: a cancelled run produced no
     // verdict, so it classifies pending like every verdict-less state and
     // can never mint the charge-enabling premise.
+    //
+    // 日本語
+    // ここでは CANCELLED は失敗ではない。スキャン自身の N_RED_NOW フィルタと一致させる。しかし赤でないことは緑ではない: キャンセルされた実行は判定を生まなかった
+    // ので、判定のない他の状態と同様に保留と分類され、課金を可能にする前提を作ることはない。
     expect(
       run({
         checks: [{ name: 'a', status: 'COMPLETED', conclusion: 'CANCELLED' }],
@@ -38922,6 +39381,12 @@ describe('review-address: regression accounting (af-157)', () => {
     // carve-out survives at the FEEDBACK sites (N_FAILED_CHECKS /
     // N_RED_NOW). All FIVE own-lane workflow names are exercised — a name
     // dropped from the jq filter would read as a PR-side regression here.
+    //
+    // 日本語
+    // ループ「自身」のレーンが赤くなるのはループの問題で、PR の問題ではない。課金の判定は自レーンのワークフローをすべて除外する（正規の 5 名前フィルタ）。
+    // review-address の例外もない: 失敗した以前の address ラウンドは次のラウンドへのフィードバックであって、push したコードが持ち込んだ退行ではなく、実行中の
+    // 自分のチェックは、そのスイートが PR の head に付くトリガーでの観測上の雑音。例外が残るのは「フィードバック」箇所（N_FAILED_CHECKS / N_RED_NOW）。
+    // 自レーンのワークフロー名 5 つ「すべて」を動かす: jq フィルタから名前が落ちると、ここで PR 側の退行と読まれる。
     for (const loopWorkflow of [
       'Qwen Autofix',
       '🧐 Qwen Pull Request Review',
@@ -38944,6 +39409,9 @@ describe('review-address: regression accounting (af-157)', () => {
       ).toBe('green');
       // An own lane ALONE is no signal at all: excluded by the filter, it
       // leaves an empty set — unknown, never the red a charge needs.
+      //
+      // 日本語
+      // 自レーン「単独」は何のシグナルでもない: フィルタで除外されて空集合が残る。不明であって、課金に必要な赤では決してない。
       expect(
         run({
           checks: [
@@ -38958,6 +39426,7 @@ describe('review-address: regression accounting (af-157)', () => {
       ).toBe('none');
     }
     // The round's own in-flight check must not hold the verdict pending.
+    // ラウンド自身の実行中のチェックが判定を保留に保ってはならない。
     expect(
       run({
         checks: [
@@ -38973,21 +39442,30 @@ describe('review-address: regression accounting (af-157)', () => {
     ).toBe('green');
   });
 
+  // 【補足】テスト: 4 つの事実がすべて成り立つときだけ、前のラウンドに課金すること。
   it('charges the prior round only when all four facts hold', () => {
     // The whole point: green head in, red head out, nothing else moved.
+    // 要点のすべて: 緑の head で入り、赤い head で出て、他は何も動いていない。
     expect(run({ checks: RED, comments: pushMarker({}) }).regressed).toBe('3');
     // The head MOVED — a human push or a base update owns the red, not the
     // bot's round.
+    //
+    // 日本語
+    // head が「動いた」: 人間の push かベース更新がその赤の持ち主で、bot のラウンドではない。
     expect(
       run({ checks: RED, comments: pushMarker({ head: OTHER }) }).regressed,
     ).toBe('');
     // ...and the equality binds the rollup too: a red rollup for a commit
     // pushed after the checkout is not the checked-out head's red.
+    //
+    // 日本語
+    // …等値は rollup も縛る: checkout の後に push されたコミットの赤い rollup は、チェックアウトした head の赤ではない。
     expect(
       run({ checks: RED, checksHead: OTHER, comments: pushMarker({}) })
         .regressed,
     ).toBe('');
     // The round pushed onto an already-red head: it did not create this.
+    // ラウンドはすでに赤い head に push した: これを作ったのではない。
     expect(
       run({ checks: RED, comments: pushMarker({ pre: 'red' }) }).regressed,
     ).toBe('');
@@ -38998,6 +39476,7 @@ describe('review-address: regression accounting (af-157)', () => {
       run({ checks: RED, comments: pushMarker({ pre: 'none' }) }).regressed,
     ).toBe('');
     // A re-arm moved the window: the old round is not this window's charge.
+    // 再始動が窓を動かした: 古いラウンドはこの窓の課金対象ではない。
     expect(
       run({ checks: RED, comments: pushMarker({ key: 'w0' }) }).regressed,
     ).toBe('');
@@ -39005,6 +39484,10 @@ describe('review-address: regression accounting (af-157)', () => {
     // supersede-exempt conflict round after a re-arm), the charge stays
     // with the live window: the brake walks headlines under the live key,
     // so a charge keyed to the dead window would never land there.
+    //
+    // 日本語
+    // …そしてこの実行自身のマトリクスの窓が古いもの（再始動後の置き換え免除の conflict ラウンド）であるとき、課金は現在の窓に留まる: ブレーキは現在のキーの下の
+    // 見出しを走査するので、無効な窓をキーにした課金はそこに決して着地しない。
     expect(
       run({
         checks: RED,
@@ -39014,9 +39497,13 @@ describe('review-address: regression accounting (af-157)', () => {
       }).regressed,
     ).toBe('');
     // Head is green now — nothing to charge.
+    // head は今は緑。課金するものはない。
     expect(run({ checks: GREEN, comments: pushMarker({}) }).regressed).toBe('');
     // A failed own address run beside a green suite is feedback, not a
     // regression: the charge path never bills the prior round for it.
+    //
+    // 日本語
+    // 緑のスイートの隣の失敗した自分の address 実行はフィードバックであって退行ではない: 課金経路は前のラウンドにそれを請求しない。
     expect(
       run({
         checks: [
@@ -39032,6 +39519,7 @@ describe('review-address: regression accounting (af-157)', () => {
       }).regressed,
     ).toBe('');
     // Same for a red auxiliary lane of the fleet.
+    // フリートの補助レーンの赤も同様。
     expect(
       run({
         checks: [
@@ -39048,8 +39536,12 @@ describe('review-address: regression accounting (af-157)', () => {
     ).toBe('');
     // No push marker at all (a no-op round pushed nothing that could
     // regress): fail open.
+    //
+    // 日本語
+    // push マーカーがまったくない（何もしないラウンドは退行し得るものを何も push しなかった）: 開く側に倒す。
     expect(run({ checks: RED, comments: [] }).regressed).toBe('');
     // A marker forged by anyone other than the bot is not evidence.
+    // bot 以外が偽造したマーカーは証拠ではない。
     expect(
       run({
         checks: RED,
@@ -39061,6 +39553,7 @@ describe('review-address: regression accounting (af-157)', () => {
     ).toBe('');
   });
 
+  // 【補足】テスト: 最初ではなく「最新の」push マーカーを読むこと。
   it('reads the NEWEST push marker, not the first', () => {
     const [older] = pushMarker({ round: 2, head: OTHER });
     const [newer] = pushMarker({ round: 5, head: HEAD });
@@ -39075,20 +39568,31 @@ describe('review-address: regression accounting (af-157)', () => {
     ).toBe('5');
   });
 
+  // 【補足】テスト: push マーカーは push したレポートにだけ付け、他には付けないこと。
   it('stamps the push marker on the pushed report and nowhere else', () => {
     // Only an ACTED round can regress, so only the pushed report carries
     // autofix-push — and it names the PUSHED sha, not REPORT_HEAD (which
     // deliberately records the PRE-round head for the redcheck marker).
+    //
+    // 日本語
+    // 退行し得るのは「行動した」ラウンドだけなので、autofix-push を持つのは push したレポートだけ。それは REPORT_HEAD（redcheck マーカーのために意図的に
+    // ラウンド「前」の head を記録する）ではなく、push した sha を名指しする。
     expect(pushAndReportScript).toContain(
       '<!-- autofix-push round=${NEXT_ROUND} head=${PUSHED_HEAD} pre=${PUSH_PRE} key=${WINDOW:-none} -->',
     );
     // The field carries the CLASSIFIER's verdict, not a literal: replacing
     // this one line with `PUSH_PRE=green` would leave the whole mechanism
     // shaped exactly as it is while charging every red head to the round.
+    //
+    // 日本語
+    // フィールドはリテラルではなく「分類器」の判定を運ぶ: この 1 行を `PUSH_PRE=green` に置き換えると、仕組み全体の形はそのままに、すべての赤い head をラウンドに課金してしまう。
     expect(pushAndReportScript).toContain('PUSH_PRE="${CHECK_STATE:-none}"');
     // A salvage-merged branch move or a base-conflict merge means the pushed
     // head did not start from the head prepare classified: the premise is
     // stamped unknown.
+    //
+    // 日本語
+    // サルベージでマージしたブランチの移動やベース競合のマージは、push した head が prepare が分類した head から始まらなかったことを意味する: 前提は不明と刻まれる。
     expect(pushAndReportScript).toContain(
       "[[ \"${PUSH_RACE_MERGED}\" == 'true' ]] && PUSH_PRE='none'",
     );
@@ -39098,12 +39602,19 @@ describe('review-address: regression accounting (af-157)', () => {
     // ...and so does any merge commit the push carries past the head
     // prepare classified (a clean in-round merge of main trips neither arm
     // above): the pushed head then holds content prepare never classified.
+    //
+    // 日本語
+    // …push が prepare の分類した head を越えて運ぶマージコミットも同様（ラウンド内の main のきれいなマージは上のどちらの分岐にも引っかからない）: そのとき
+    // push した head は prepare が分類していない内容を持つ。
     expect(pushAndReportScript).toContain(
       '[[ -n "$(git rev-list --merges "${REPORT_HEAD}..${PUSHED_HEAD}" 2>/dev/null)" ]] && PUSH_PRE=\'none\'',
     );
     // When the push landed but the report post failed, a marker-only
     // comment still carries the push record — the only record a later
     // round can charge a regression against.
+    //
+    // 日本語
+    // push は反映されたがレポートの投稿が失敗したとき、マーカーだけのコメントが push の記録を運ぶ。後のラウンドが退行を課金できる唯一の記録。
     expect(pushAndReportScript).toContain(
       'gh pr comment "${PR}" --repo "${REPO}" --body-file "${WORKDIR}/push-marker.md"',
     );
@@ -39114,6 +39625,12 @@ describe('review-address: regression accounting (af-157)', () => {
     // superseded by the next push. Both markers are emitted under their
     // own presence guard, so neither rides a round that has none.
     // The REPORT-post give-up arm, not the push-retry give-up above it.
+    //
+    // 日本語
+    // …フォールバックは結果ではなく、ラウンドが「作成した」af-157 の状態で制御する: 何もしないラウンドは何も push しないが、それが観測した「前の」ラウンドに
+    // ついての退行は、レポートが失われれば同じく回復できない。読んだマーカーは次の push で置き換えられるため。両マーカーはそれぞれ存在ガードの下で出力される
+    // ので、どちらも持たないラウンドに乗ることはない。
+    // 上の push 再試行の諦め分岐ではなく、レポート投稿の諦め分岐。
     const giveUpArm = pushAndReportScript.slice(
       pushAndReportScript.indexOf(
         'report post failed ${attempt} times for PR #${PR}; giving up',
@@ -39133,6 +39650,9 @@ describe('review-address: regression accounting (af-157)', () => {
     );
     // Each marker under its own presence guard, so neither rides a round
     // that has none.
+    //
+    // 日本語
+    // 各マーカーはそれぞれ存在ガードの下にあるので、どちらも持たないラウンドに乗ることはない。
     expect(
       giveUpArm.indexOf('if [[ -n "${PUSHED_HEAD:-}" ]]; then'),
     ).toBeLessThan(giveUpArm.indexOf('autofix-push round='));
@@ -39143,6 +39663,10 @@ describe('review-address: regression accounting (af-157)', () => {
     // — round numbering reads autofix-eval only, so a fallback-posted
     // round that consumes no number makes the NEXT round reuse it, and
     // the brake's regression walk then charges two rounds as one.
+    //
+    // 日本語
+    // R31-2: フォールバックのメモは両分岐で評価マーカーも運ぶ。ラウンド番号は autofix-eval だけを読むので、番号を消費しないフォールバック投稿のラウンドは
+    // 「次の」ラウンドにそれを再利用させ、ブレーキの退行の走査は 2 つのラウンドを 1 つとして課金してしまう。
     expect(giveUpArm).toContain(
       '<!-- autofix-eval ts=${NEWEST} acted=true round=${NEXT_ROUND} win=${WINDOW:-none} run=${GITHUB_RUN_ID} -->',
     );
@@ -39151,6 +39675,9 @@ describe('review-address: regression accounting (af-157)', () => {
     );
     // The emitter's headline shape and the brake's reader agree on where
     // the round number sits.
+    //
+    // 日本語
+    // 出力側の見出しの形とブレーキの読み手は、ラウンド番号の位置について一致する。
     expect(pushAndReportScript).toContain(
       'Addressed the latest review feedback (round ${NEXT_ROUND}/${MAX_ROUNDS})',
     );
@@ -39163,6 +39690,9 @@ describe('review-address: regression accounting (af-157)', () => {
     expect(pushAndReportScript).toContain('PUSHED_HEAD="$(git rev-parse HEAD');
     // headRefOid rides the same read as the rollup, so the classifier can
     // bind its verdict to the commit the rollup describes.
+    //
+    // 日本語
+    // headRefOid は rollup と同じ読み取りに乗るので、分類器は判定を rollup が記述するコミットに結び付けられる。
     expect(prepareBranchAndFeedbackStep).toContain(
       '--json statusCheckRollup,headRefOid',
     );
@@ -39171,16 +39701,25 @@ describe('review-address: regression accounting (af-157)', () => {
     );
     // Two emitters: the report, and the marker-only fallback for a report
     // that could not be posted.
+    //
+    // 日本語
+    // 出力側は 2 つ: レポートと、投稿できなかったレポートのためのマーカーだけのフォールバック。
     expect(
       (pushAndReportScript.match(/<!-- autofix-push /g) ?? []).length,
     ).toBe(2);
     // The OBSERVATION rides every report shape: a run of failures after a
     // regressing push must not lose the record.
+    //
+    // 日本語
+    // 「観測」はすべてのレポートの形に乗る: 退行した push の後の失敗の連続が、その記録を失ってはならない。
     expect(reviewAddressReportStep).toContain(
       '<!-- autofix-regression round=${REGRESSED_ROUND} key=${WINDOW:-none} -->',
     );
     // The marker-only fallback carries the regression observation too:
     // the report that would have carried it is the one that failed.
+    //
+    // 日本語
+    // マーカーだけのフォールバックも退行の観測を運ぶ: それを運ぶはずだったレポートこそが失敗したもの。
     expect(pushAndReportScript).toMatch(
       /<!-- autofix-push round=\$\{NEXT_ROUND\} head=\$\{PUSHED_HEAD\} pre=\$\{PUSH_PRE\} key=\$\{WINDOW:-none\} -->"\n[\s\S]{0,500}?<!-- autofix-regression round=\$\{REGRESSED_ROUND\} key=\$\{WINDOW:-none\} -->"[\s\S]{0,200}?\} > "\$\{WORKDIR\}\/push-marker\.md"/,
     );
@@ -39190,12 +39729,18 @@ describe('review-address: regression accounting (af-157)', () => {
     ).toBe(3);
     // The visible disclosure rides beside the marker on every report shape
     // — pushed, no-op and failure — not only the pushed one.
+    //
+    // 日本語
+    // 目に見える開示は、push したものだけでなく、push、何もしない、失敗のすべてのレポートの形でマーカーの隣に乗る。
     expect(
       (pushAndReportScript.match(/Regression charged to round/g) ?? []).length,
     ).toBe(2);
     expect(reviewAddressReportStep).toContain('Regression charged to round');
     // Both report steps receive the charge; only the push step (the marker
     // emitter) reads the head state.
+    //
+    // 日本語
+    // 両方の報告ステップが課金を受け取る。head の状態を読むのは push ステップ（マーカーの出力側）だけ。
     expect(
       (
         workflow.match(
@@ -39213,7 +39758,9 @@ describe('review-address: regression accounting (af-157)', () => {
   });
 });
 
+// 【補足】テスト群: レビュー検証ゲートの preexisting（既存失敗）出力が利用されること。
 describe('review verification gate: preexisting output is consumed', () => {
+  // 【補足】テスト: Finalize verification は、結果と同じ試行からフラグを選ぶこと。
   it('Finalize verification selects the flag from the same attempt as the outcome', () => {
     expect(workflow).toContain(
       "FIRST_PREEXISTING: '${{ steps.verify.outputs.preexisting }}'",
@@ -39226,6 +39773,7 @@ describe('review verification gate: preexisting output is consumed', () => {
     );
   });
 
+  // 【補足】テスト: 失敗レポートはそれを読み、compare の結果で節を選ぶこと。
   it('the failure report reads it and picks the clause by the compare', () => {
     expect(workflow).toContain(
       "PREEXISTING: '${{ steps.final_verify.outputs.preexisting }}'",
@@ -39235,9 +39783,14 @@ describe('review verification gate: preexisting output is consumed', () => {
     // main); an EMPTY CMP_R means the compare never ran (a transient API
     // failure) and must not assert either — it says the base state could
     // not be compared.
+    //
+    // 日本語
+    // behind/diverged → ベース更新。「計測した」not-behind → ブランチ自身のラウンド前のコード（最新のブランチは main のマージでは治らない）。
+    // CMP_R が空なら compare は動かなかった（一時的な API 失敗）ので、どちらも主張してはならない。ベースの状態を比較できなかったと述べる。
     expect(workflow).toContain('needs a base update (merge main)');
     expect(workflow).toContain('the base state could not be compared');
     // The YAML embeds the apostrophe via shell quoting, so match around it.
+    // YAML はシェルの引用でアポストロフィを埋め込むので、その周りで照合する。
     expect(workflow).toContain('own pre-round code needs attention');
     expect(workflow).toMatch(
       /if \[\[ "\$\{CMP_R:-\}" == 'behind' \|\| "\$\{CMP_R:-\}" == 'diverged' \]\]; then/,
@@ -39247,14 +39800,22 @@ describe('review verification gate: preexisting output is consumed', () => {
     // fail. Each {0,600} bound keeps the match inside this if/elif/else —
     // a swapped clause puts its anchor on the wrong side of the arm it
     // belongs to, more than 600 chars away.
+    //
+    // 日本語
+    // 存在だけでなく対応: 節の本文を入れ替えたら失敗しなければならない。各 {0,600} の上限で照合をこの if/elif/else 内に留める。入れ替えた節は、固定位置を
+    // 属する分岐の反対側、600 文字より遠くに置くことになる。
     expect(workflow).toMatch(
       /if \[\[ "\$\{CMP_R:-\}" == 'behind' \|\| "\$\{CMP_R:-\}" == 'diverged' \]\]; then[\s\S]{0,600}?needs a base update \(merge main\)[\s\S]{0,600}?elif \[\[ -z "\$\{CMP_R:-\}" \]\]; then[\s\S]{0,600}?could not be compared[\s\S]{0,600}?else[\s\S]{0,600}?own pre-round code needs attention/,
     );
   });
 
+  // 【補足】テスト: 証拠の窓を伸縮させ、文書が描画上限内に収まるようにすること。
   it('the evidence window flexes so the document clears the render cap', () => {
     // The report renders head -c 3900 of the finished document; the script
     // sizes the tail against its preamble so the closing fence survives.
+    //
+    // 日本語
+    // レポートは完成した文書の head -c 3900 を描画する。スクリプトは末尾を前文に対して大きさを決めるので、閉じフェンスが残る。
     expect(workflow).toContain('head -c 3900 "${WORKDIR}/gate-rejection.md"');
     expect(reviewVerificationRunner).toContain(
       'tail_budget=$(( 3300 - ${#preamble} ))',
@@ -39265,6 +39826,7 @@ describe('review verification gate: preexisting output is consumed', () => {
   });
 });
 
+// 【補足】テスト群: run-agent のアイドル監視（idle watchdog）。
 describe('run-agent idle watchdog', () => {
   // Four observed sandbox hangs (#8663 x2, #8761 r3, #8763 r4) printed their
   // last byte at docker container entry and then sat SILENT for the whole
@@ -39273,6 +39835,12 @@ describe('run-agent idle watchdog', () => {
   // sandbox produces nothing; stream-json makes active headless work emit
   // progress before its final result. These tests execute the REAL script
   // with a stub agent whose only difference is whether it keeps talking.
+  //
+  // 日本語
+  // 観測された 4 件のサンドボックスのハング（#8663 x2、#8761 r3、#8763 r4）は、docker コンテナに入った時点で最後のバイトを出力し、その後 2 時間の絶対予算の
+  // 間ずっと「沈黙」していた。ランナーは 4 つ、イメージのバージョンは 2 つなので、監視は環境ではなくランナースクリプトに置く。詰まったサンドボックスは
+  // 何も出力しない。stream-json により、動作中のヘッドレス作業は最終結果の前に進捗を出す。これらのテストは、出力し続けるかどうかだけが異なるスタブの
+  // エージェントで「本物の」スクリプトを実行する。
   const runAgent = ({ stub, idleMs, timeoutMs = 60_000 }) => {
     const dir = mkdtempSync(join(tmpdir(), 'agent-idle-'));
     try {
@@ -39326,8 +39894,10 @@ describe('run-agent idle watchdog', () => {
     }
   };
 
+  // 【補足】テスト: 沈黙したエージェントをアイドルの窓で kill し、アイドルの上限を名指しすること。
   it('kills a silent agent at the idle window, naming the idle limit', () => {
     // The hang shape: one line at startup, then nothing, ever.
+    // ハングの形: 起動時に 1 行、その後は二度と何もない。
     const r = runAgent({
       stub: '#!/bin/bash\necho "entering sandbox"\nsleep 600\n',
       idleMs: 1200,
@@ -39336,22 +39906,35 @@ describe('run-agent idle watchdog', () => {
     expect(r.failure).toContain('idle-timeout (no output for 1200ms');
     // NOT the absolute-budget wording: the comment must say which limit
     // fired, or the operator tunes the wrong knob.
+    //
+    // 日本語
+    // 絶対予算の文言ではない: コメントはどの上限が発火したかを述べなければならない。さもないと運用者は誤ったつまみを調整する。
     expect(r.failure).not.toContain('timeout (60000ms)');
     // The sentinel routes the round to RETRY; deleting `timedOut = true`
     // from the idle branch must fail here (the absolute-timeout test pins
     // the same sentinel for its own path).
+    //
+    // 日本語
+    // 番兵がラウンドを再試行に回す。アイドル分岐から `timedOut = true` を消すとここで失敗しなければならない（絶対タイムアウトのテストは自身の経路について同じ番兵をピン留めする）。
     expect(r.timeoutSentinel).toContain('idle-timeout (no output for 1200ms');
   });
 
+  // 【補足】テスト: エージェントがプロトコルイベントを出している間は、どれほど遅くても発火しないこと。
   it('never fires while the agent emits protocol events, however slowly', () => {
     // Output every 400ms with a 1500ms idle window: an absolute-timer
     // regression disguised as an idle watchdog would kill this run.
+    //
+    // 日本語
+    // アイドルの窓 1500ms に対して 400ms ごとに出力: アイドル監視に見せかけた絶対タイマーへの退行はこの実行を kill してしまう。
     const r = runAgent({
       stub: [
         '#!/bin/bash',
         'for i in $(seq 1 8); do echo "{\\"type\\":\\"progress\\",\\"step\\":$i}"; sleep 0.4; done',
         // The mode's output contract: a real run ends by writing its
         // summary, and the script fails a run that produced neither output.
+        //
+        // 日本語
+        // モードの出力契約: 本物の実行は要約を書いて終わり、スクリプトはどちらの出力も生まなかった実行を失敗させる。
         'echo summary > "${AGENT_WORKDIR}/address-summary.md"',
         'exit 0',
       ].join('\n'),
@@ -39361,10 +39944,14 @@ describe('run-agent idle watchdog', () => {
     expect(r.failure).toBe('');
   });
 
+  // 【補足】テスト: エージェントが stderr にだけ出力している間も発火しないこと。
   it('never fires while the agent talks on stderr only', () => {
     // The sandbox launcher emits ContainerName on stderr, and a cold
     // runner's image pull or docker progress is a realistic stderr-only
     // span with quiet stdout — the liveness contract covers both streams.
+    //
+    // 日本語
+    // サンドボックスの起動側は stderr に ContainerName を出し、コールドなランナーのイメージ pull や docker の進捗は、stdout が静かで stderr だけという現実的な区間になる。生存の契約は両方のストリームをカバーする。
     const r = runAgent({
       stub: [
         '#!/bin/bash',
@@ -39379,6 +39966,7 @@ describe('run-agent idle watchdog', () => {
     expect(r.failure).toBe('');
   });
 
+  // 【補足】テスト: 終端のない stdout のバイトストリームを進捗として扱わないこと。
   it('does not treat an unterminated stdout byte stream as progress', () => {
     const r = runAgent({
       stub: [
@@ -39396,6 +39984,7 @@ describe('run-agent idle watchdog', () => {
     expect(r.failure).not.toContain('timeout (2400ms)');
   });
 
+  // 【補足】テスト: ストリームされる部分的な進捗を要求し、動作中のヘッドレス作業が監視を更新するようにすること。
   it('requests streamed partial progress so active headless work refreshes the watchdog', () => {
     const r = runAgent({
       stub: [
@@ -39414,6 +40003,7 @@ describe('run-agent idle watchdog', () => {
     expect(r.failure).toBe('');
   });
 
+  // 【補足】テスト: 部分イベントを成果物に残しつつ、ステップ出力をあふれさせないこと。
   it('keeps partial events in the artifact without flooding step output', () => {
     const payload = 'x'.repeat(10_000);
     const streamEvent = JSON.stringify({
@@ -39435,6 +40025,7 @@ describe('run-agent idle watchdog', () => {
     expect(r.agentLog).toContain(payload);
   });
 
+  // 【補足】テスト: 成果物を保持しつつ、終端のない stdout の行を制限すること。
   it('bounds an unterminated stdout line while retaining the artifact', () => {
     const r = runAgent({
       stub: [
@@ -39451,6 +40042,7 @@ describe('run-agent idle watchdog', () => {
     expect(r.agentLog.length).toBe(2_097_152);
   });
 
+  // 【補足】テスト: アイドルタイムアウトの検証値を有限かつ正に保つこと。
   it('keeps idle timeout validation finite and positive', () => {
     expect(readFileSync(autofixRunnerScriptPath, 'utf8')).toContain(`
 const QWEN_IDLE_TIMEOUT_MS =
@@ -39461,6 +40053,7 @@ const QWEN_IDLE_TIMEOUT_MS =
   });
 });
 
+// 【補足】テスト群: 古いサンドボックスコンテナの掃除。
 describe('stale sandbox container cleanup', () => {
   // Two layers. The kill path: run-agent.mjs captures the container name
   // its child's launcher printed and force-removes exactly that container
@@ -39473,6 +40066,14 @@ describe('stale sandbox container cleanup', () => {
   // several registrations on one OS, so a RUNNING container can belong to
   // a concurrent job on another registration: the reap is restricted to
   // provably-dead states.
+  //
+  // 日本語
+  // 2 層構造。kill 経路: run-agent.mjs は子の起動側が出力したコンテナ名を取り込み、予算／アイドルの kill が発火したらまさにそのコンテナを強制削除する。
+  // そこでは所有が明白で、だからこそ下の起動時の回収は稼働中のコンテナに触れてはならない。起動時の回収: ジョブのタイムアウトはホスト側の docker
+  // クライアントしか回収しないので、両方のサンドボックスジョブはサンドボックスが名前を選ぶ前に回収する（観測: 後のレーンの名前カウンタが qwen-code-0.21.8-0
+  // を使用中と判断した）。しかし docker デーモンは「ホスト」ごとで、このプールは 1 つの OS で複数の登録を動かすので、「稼働中」のコンテナは別の登録の
+  // 同時実行ジョブのものであり得る: 回収は確実に死んでいる状態に限定する。
+  // 【補足】テスト: 両方のエージェントジョブが開始時に古い qwen-code コンテナを削除すること。
   it('both agent jobs remove stale qwen-code containers at start', () => {
     const step = "- name: 'Remove stale sandbox containers'";
     expect(workflow.split(step).length - 1).toBe(2);
@@ -39487,6 +40088,10 @@ describe('stale sandbox container cleanup', () => {
       // removal must not kill the round at setup — and an alive-but-wedged
       // daemon must not block the step until the job timeout, so every
       // docker call runs under `timeout`.
+      //
+      // 日本語
+      // bash -eo pipefail の下でのベストエフォートの衛生処理: デーモンの不調、別の登録での回収の競合、削除を拒否するコンテナがセットアップでラウンドを殺しては
+      // ならない。生きているが詰まったデーモンがジョブのタイムアウトまでステップをブロックしてもならないので、すべての docker 呼び出しは `timeout` の下で動く。
       expect(j, jobId).toContain(
         "STALE=\"$(timeout 30 docker ps -aq --filter 'name=qwen-code-' --filter 'status=exited' --filter 'status=dead' 2>/dev/null)\" || STALE=''",
       );
@@ -39494,6 +40099,7 @@ describe('stale sandbox container cleanup', () => {
         'xargs -r -I{} timeout 30 docker rm -f {} > /dev/null 2>&1 || true',
       );
       // Before the sandbox can pick a colliding name.
+      // サンドボックスが衝突する名前を選ぶ前に。
       expect(j.indexOf(step)).toBeLessThan(
         j.indexOf("- name: 'Reset autofix workspace'"),
       );
@@ -39504,6 +40110,10 @@ describe('stale sandbox container cleanup', () => {
   // timer (both fire escalateKill). Pin BOTH branches: a future edit that
   // keeps the container removal on only one of them leaks the other's
   // sandbox while a single-branch test still passes.
+  //
+  // 日本語
+  // kill 経路はアイドル監視と絶対予算タイマーが共有する（どちらも escalateKill を発火する）。「両方」の分岐をピン留めする: 将来の編集でコンテナ削除を
+  // 片方にだけ残すと、片分岐のテストは通ったまま他方のサンドボックスが漏れる。
   const runKillPath = (idleTimeoutMs, timeoutMs) => {
     const dir = mkdtempSync(join(tmpdir(), 'agent-orphan-'));
     try {
@@ -39519,6 +40129,9 @@ describe('stale sandbox container cleanup', () => {
       chmodSync(join(bin, 'docker'), 0o755);
       // The launcher line exactly as packages/cli/src/serve/sandbox.ts
       // prints it, then the wedge shape: one line, then silence.
+      //
+      // 日本語
+      // packages/cli/src/serve/sandbox.ts が出力するのと全く同じ起動側の行、そして詰まりの形: 1 行、その後は沈黙。
       const stub = join(dir, 'qwen');
       writeFileSync(
         stub,
@@ -39566,23 +40179,33 @@ describe('stale sandbox container cleanup', () => {
     }
   };
 
+  // 【補足】テスト: アイドルによる kill は、自分のエージェントが起動した稼働中のサンドボックスだけを削除すること。
   it('an idle kill removes only the running sandbox its own agent launched', () => {
     // The startup reaper stays restricted to exited/dead containers (a
     // running one can belong to a concurrent job on another registration),
     // so the running orphan a kill creates is removed by the kill path
     // itself: run-agent.mjs captures the container name its child's
     // launcher printed and force-removes exactly that one.
+    //
+    // 日本語
+    // 起動時の回収は exited/dead のコンテナに限定したまま（稼働中のものは別の登録の同時実行ジョブのものであり得る）なので、kill が作る稼働中の孤児は
+    // kill 経路自身が削除する: run-agent.mjs は子の起動側が出力したコンテナ名を取り込み、まさにそれだけを強制削除する。
     const r = runKillPath('1200', '60000');
     expect(r.status).not.toBe(0);
     expect(r.failure).toContain('idle-timeout (no output for 1200ms');
     // The ONLY docker call is the owned container's removal.
+    // docker 呼び出しは所有するコンテナの削除「だけ」。
     expect(r.calls.split('\n')).toEqual(['rm -f -- qwen-code-9.9.9-9']);
   });
 
+  // 【補足】テスト: 予算による kill は、自分のエージェントが起動した稼働中のサンドボックスだけを削除すること。
   it('a budget kill removes only the running sandbox its own agent launched', () => {
     // The idle window sits far above the absolute budget, so the budget
     // timer is the branch that fires here (the idle variant above pins the
     // shared kill path from the other side).
+    //
+    // 日本語
+    // アイドルの窓は絶対予算よりはるかに大きいので、ここで発火するのは予算タイマーの分岐（上のアイドル版が共有の kill 経路を反対側からピン留めする）。
     const r = runKillPath('600000', '1200');
     expect(r.status).not.toBe(0);
     expect(r.failure).toContain('timeout (1200ms)');
@@ -39591,12 +40214,18 @@ describe('stale sandbox container cleanup', () => {
   });
 });
 
+// 【補足】テスト群: review-pr が実行中の間、報告ステップの stale-base を保留すること（#10110）。
 describe('report-step stale-base hold while review-pr is in flight (#10110)', () => {
   // The scan's dispatch gate (#8888) covers every push the SCAN can make,
   // but the report step's stale-base retry calls update-branch hours after
   // that gate last looked — the one loop-owned head move outside the hold.
   // Full rationale → qwen-autofix.md#af-156.
+  //
+  // 日本語
+  // スキャンの dispatch ゲート（#8888）はスキャンが行い得るすべての push をカバーするが、報告ステップの stale-base 再試行は、そのゲートが最後に確認してから
+  // 何時間も後に update-branch を呼ぶ。保留の外にある、ループ所有の唯一の head 移動。詳しい理由 → qwen-autofix.md#af-156。
 
+  // 【補足】テスト: 報告ステップの update-branch の前に、実行中のレビューを探ること。
   it('probes for a live review before the report-step update-branch', () => {
     const probeAt = reviewAddressReportStep.indexOf('REVIEW_LIVE_R=');
     const updateAt = reviewAddressReportStep.indexOf(
@@ -39609,6 +40238,10 @@ describe('report-step stale-base hold while review-pr is in flight (#10110)', ()
     // still parked in the delay window with no check-run yet. The probe is
     // lifecycle-scoped by construction — a command run carries no PR-head
     // check and the runs fallback is event-scoped (af-156).
+    //
+    // 日本語
+    // スキャンのゲートと同じ 2 層の探り: rollup のフィルタ（開始した review-pr チェックがあるか）と、まだチェック実行のない遅延窓に停まっているライフサイクル
+    // 実行のための runs API のフォールバック。探りは構造上ライフサイクルの範囲に限定される。コマンド実行は PR head のチェックを持たず、runs のフォールバックはイベントで範囲を限定する（af-156）。
     expect(reviewAddressReportStep).toContain('<<< "${ROLLUP_R}"');
     expect(reviewAddressReportStep).toContain(
       'actions/workflows/qwen-code-pr-review.yml',
@@ -39618,12 +40251,17 @@ describe('report-step stale-base hold while review-pr is in flight (#10110)', ()
     // R32-1: the deferral is only honest while a next round exists — at
     // the cap the scan's round gate parks the PR before any report step,
     // so the hold yields to the refresh there.
+    //
+    // 日本語
+    // 更新は探りが偽のときだけ動く。開く側に倒す: 探りのエラーで stale-base の回復が止まってはならないので、エラーは「実行中のレビューなし」と読む。
+    // R32-1: 保留が正直なのは次のラウンドが存在する間だけ。上限ではスキャンのラウンドゲートがどの報告ステップよりも前に PR を駐車させるので、そこでは保留は更新に譲る。
     expect(reviewAddressReportStep).toContain(
       'if [[ "${REVIEW_LIVE_R}" == \'true\' && "${MARK_ROUND}" -lt "${MAX_ROUNDS}" ]]; then\n                          STALE_BASE_DEFERRED=true\n                        elif gh api -X PUT',
     );
     expect(designDoc).toContain('At the cap itself (MARK_ROUND ==');
   });
 
+  // 【補足】テスト: 上限のラウンドでは保留せずに更新すること（判断を再実行して確認）。
   it('refreshes instead of deferring on the capped round (replayed decision)', () => {
     // The hold's branch choice, executed: the block from the rollup probe
     // through the update-branch PUT runs verbatim with a stub gh (live
@@ -39631,6 +40269,11 @@ describe('report-step stale-base hold while review-pr is in flight (#10110)', ()
     // defers; AT the cap (MARK_ROUND == MAX_ROUNDS) the same live review
     // must yield to the refresh, because the next scan the deferred
     // headline promises is the one the round gate skips (R32-1).
+    //
+    // 日本語
+    // 保留の分岐の選択を実行する: rollup の探りから update-branch の PUT までのブロックを、スタブの gh（実行中の rollup、PUT を記録）と本物の jq でそのまま
+    // 動かす。上限未満なら実行中のレビューは保留し、上限（MARK_ROUND == MAX_ROUNDS）では同じ実行中のレビューでも更新に譲らなければならない。保留の見出しが
+    // 約束する次のスキャンこそ、ラウンドゲートがスキップするものだから（R32-1）。
     const start = reviewAddressReportStep.indexOf(
       'ROLLUP_R="$(gh pr view "${PR}" --repo "${REPO}" --json statusCheckRollup',
     );
@@ -39702,24 +40345,33 @@ describe('report-step stale-base hold while review-pr is in flight (#10110)', ()
       }
     };
     // Below the cap, a live review defers and the PUT is withheld.
+    // 上限未満では、実行中のレビューは保留し PUT は行わない。
     expect(decide({ markRound: 5, maxRounds: 10, live: true })).toBe(
       'deferred=true retry=false put=false',
     );
     // At the cap the same live review yields: the PUT is issued and the
     // deferred headline (with its "next scan" promise) is never taken.
+    //
+    // 日本語
+    // 上限では同じ実行中のレビューが譲る: PUT が発行され、（「次のスキャン」の約束を持つ）保留の見出しは決してとられない。
     expect(decide({ markRound: 10, maxRounds: 10, live: true })).toBe(
       'deferred=false retry=true put=true',
     );
     // No live review: the refresh runs whatever the round.
+    // 実行中のレビューなし: ラウンドに関係なく更新が動く。
     expect(decide({ markRound: 10, maxRounds: 10, live: false })).toBe(
       'deferred=false retry=true put=true',
     );
   });
 
+  // 【補足】テスト: 再試行分岐の番兵と免除された見出しで保留すること。
   it('defers with the retry branch sentinel and an exempted headline', () => {
     // Deferred keeps the exact semantics of the retry branch minus the
     // update: the 9999 sentinel keeps feedback live so the next round
     // re-runs and ITS report step refreshes the base once the review landed.
+    //
+    // 日本語
+    // 保留は更新を除いて再試行分岐と全く同じ意味を保つ: 9999 の番兵はフィードバックを生かしたままにするので、次のラウンドが再実行され、その報告ステップがレビュー着地後にベースを更新する。
     const deferred = reviewAddressReportStep.match(
       /elif \[\[ "\$\{STALE_BASE_DEFERRED\}" == 'true' \]\]; then[\s\S]*?(?=\n {16}else)/,
     )?.[0];
@@ -39730,11 +40382,15 @@ describe('report-step stale-base hold while review-pr is in flight (#10110)', ()
     // The deferred headline joins the streak-reset needles: a round that
     // failed because it was reviewed at the wrong moment is not evidence
     // about the PR.
+    //
+    // 日本語
+    // 保留の見出しは連続リセットの検索文字列に加わる: 間の悪い時にレビューされたせいで失敗したラウンドは、PR についての証拠ではない。
     expect(reviewAddressReportStep).toContain(
       '|| "${H}" == *"deferred a stale-base refresh"*',
     );
   });
 
+  // 【補足】テスト: rollup のフィルタを再実行して、実行中のレビューを検出すること。
   it('detects a live review through the replayed rollup filter', () => {
     const filter = reviewAddressReportStep.match(
       /REVIEW_LIVE_R="\$\(jq -r '([\s\S]*?)' <<< "\$\{ROLLUP_R\}"/,
@@ -39754,6 +40410,9 @@ describe('report-step stale-base hold while review-pr is in flight (#10110)', ()
     expect(probe([{ ...live, status: 'QUEUED' }])).toBe('true');
     // A finished review does not hold, and neither does a live check that
     // is not the review workflow's review-pr.
+    //
+    // 日本語
+    // 完了したレビューは保留しないし、レビューワークフローの review-pr ではない実行中のチェックも保留しない。
     expect(
       probe([{ ...live, status: 'COMPLETED', conclusion: 'SUCCESS' }]),
     ).toBe('false');
@@ -39762,6 +40421,7 @@ describe('report-step stale-base hold while review-pr is in flight (#10110)', ()
     expect(probe([])).toBe('false');
   });
 
+  // 【補足】テスト: runs のフィルタを再実行して、遅延で停まっているライフサイクル実行を検出すること。
   it('detects a delay-parked lifecycle run through the replayed runs filter', () => {
     const filter = reviewAddressReportStep.match(
       /jq -r --arg pr "\$\{PR\}" --arg head "\$\{LIVE_HEAD_R\}" '([\s\S]*?)' 2> \/dev\/null \|\| echo/,
@@ -39784,6 +40444,7 @@ describe('report-step stale-base hold while review-pr is in flight (#10110)', ()
     };
     expect(probe([parked])).toBe('true');
     // Matches by PR number too (fork heads may not equal the fetched head).
+    // PR 番号でも照合する（fork の head は取得した head と一致しないことがある）。
     expect(
       probe([
         { ...parked, head_sha: 'other', pull_requests: [{ number: 9729 }] },
@@ -39793,18 +40454,27 @@ describe('report-step stale-base hold while review-pr is in flight (#10110)', ()
     // hold. The command-event exclusion is a DELIBERATE scope, not coverage
     // (af-155): the hold does not see command runs, and the design doc must
     // say so instead of claiming a trigger-independent probe.
+    //
+    // 日本語
+    // 完了した実行、ライフサイクル以外のイベント、無関係な実行は保留しない。コマンドイベントの除外は「意図的な」範囲であってカバレッジではない（af-155）:
+    // 保留はコマンド実行を見ないので、設計メモはトリガーに依存しない探りを主張するのではなくそう述べなければならない。
     expect(probe([{ ...parked, status: 'completed' }])).toBe('false');
     expect(probe([{ ...parked, event: 'issue_comment' }])).toBe('false');
     expect(
       probe([{ ...parked, head_sha: 'other', pull_requests: [{ number: 1 }] }]),
     ).toBe('false');
     // An empty fetched head must not wildcard-match every run.
+    // 取得した head が空でも、すべての実行にワイルドカードで一致してはならない。
     expect(probe([{ ...parked, head_sha: '' }], '9729', '')).toBe('false');
   });
 
+  // 【補足】テスト: 保留を設計メモに記述していること。
   it('documents the hold in the design doc', () => {
     // af-155 is the hold's own entry (af-149 predates it: pinning that
     // anchor let the section be removed or renumbered with the suite green).
+    //
+    // 日本語
+    // af-155 は保留自身の項目（af-149 はそれより前: その固定位置をピン留めすると、スイートが緑のままセクションを削除や番号変更できてしまった）。
     expect(designDoc).toContain('<a id="af-155"></a>');
     expect(designDoc).toContain(
       'Hold the stale-base refresh while a review-pr is in flight',
@@ -39812,6 +40482,7 @@ describe('report-step stale-base hold while review-pr is in flight (#10110)', ()
     expect(designDoc).toContain('deferred a stale-base refresh');
   });
 
+  // 【補足】テスト: 保留をトリガー非依存と主張せず、ライフサイクル実行に範囲を限定すること（R13-2）。
   it('scopes the hold to lifecycle runs instead of claiming trigger independence (R13-2)', () => {
     // The probe pair is structurally blind to command-triggered review
     // runs: they execute against the base branch (their review-pr check
@@ -39821,6 +40492,11 @@ describe('report-step stale-base hold while review-pr is in flight (#10110)', ()
     // relies on protection for command runs that does not exist; the
     // mechanism fix (a PR-head-visible signal posted by command runs) is
     // deliberately deferred (af-155).
+    //
+    // 日本語
+    // 探りの組は構造上コマンド起点のレビュー実行が見えない: それらはベースブランチに対して実行され（その review-pr チェックは main のコミットに付き、PR の
+    // rollup には決して付かない）、runs のフォールバックは pull_request_target のイベントに範囲を限定される。文書と保留の見出しは保留の範囲を見えるものに
+    // 限定しなければならず、読み手が存在しないコマンド実行の保護に頼らないようにする。仕組みの修正（コマンド実行が投稿する PR head から見えるシグナル）は意図的に先送りしている（af-155）。
     expect(designDoc).not.toContain('trigger-independent');
     expect(designDoc).toContain('The probe sees');
     expect(designDoc).toContain('LIFECYCLE runs only');
@@ -39833,11 +40509,15 @@ describe('report-step stale-base hold while review-pr is in flight (#10110)', ()
   });
 });
 
+// 【補足】テスト群: ラウンド内のセルフレビュー A/B（af-156）。
 describe('in-round self-review A/B (af-156)', () => {
   const skill = readAutofixSkill();
   const pushAndReport = readFileSync(pushAndReportScriptPath, 'utf8');
   // The review lane's step: the issue lane has a 'Verification gate' of its
   // own earlier in the file, so the end anchor is searched from the start.
+  //
+  // 日本語
+  // レビューレーンのステップ: Issue レーンはファイル内のより前に自前の 'Verification gate' を持つので、終端の固定は先頭から検索する。
   const prepareStart = workflow.indexOf(
     "      - name: 'Prepare branch and feedback'",
   );
@@ -39854,12 +40534,16 @@ describe('in-round self-review A/B (af-156)', () => {
     ),
   );
 
+  // 【補足】テスト: リポジトリ変数からパスを武装し、ランナーに武装・CLI のエントリ・期限を渡すこと。
   it('arms the pass from the repo variable and hands the runner the arm, CLI entry and deadline', () => {
     expect(workflow).toContain(
       `SELF_REVIEW: "\${{ vars.QWEN_AUTOFIX_SELF_REVIEW || 'off' }}"`,
     );
     // Resolved once in prepare; the address cap, the repair skip and the
     // gate record all read that one output.
+    //
+    // 日本語
+    // prepare で 1 回だけ解決する。address の上限、repair のスキップ、ゲートの記録はすべてその 1 つの出力を読む。
     expect(prepareStep).toContain(
       'echo "self_review_arm=${SELF_REVIEW_ARM}" >> "${GITHUB_OUTPUT}"',
     );
@@ -39880,6 +40564,9 @@ describe('in-round self-review A/B (af-156)', () => {
     // An armed round's budget stays under the self-hosted step backstop
     // with the same margin rule the unarmed budget follows; the arm never
     // runs on github-hosted, where the 120m/130m shape holds.
+    //
+    // 日本語
+    // 武装したラウンドの予算は、武装なしの予算と同じ余裕のルールでセルフホストのステップ安全網より下に留まる。武装は github-hosted では決して動かず、そこでは 120m/130m の形が成り立つ。
     const addressCaps = stepCapsOf(addressStep);
     expect(addressStep).toContain('BUDGET_CAP_MS=14400000');
     expect(14400000 / 60000).toBeLessThanOrEqual(addressCaps.selfHosted - 1);
@@ -39889,10 +40576,14 @@ describe('in-round self-review A/B (af-156)', () => {
     );
     // The armed branch takes its budget from SELF_REVIEW_TIMEOUT_MS with
     // the same 240m fallback as the unarmed self-hosted default.
+    //
+    // 日本語
+    // 武装した分岐は SELF_REVIEW_TIMEOUT_MS から予算を取り、武装なしのセルフホスト既定と同じ 240 分のフォールバックを持つ。
     expect(addressStep).toContain(
       'QWEN_TIMEOUT_MS="${SELF_REVIEW_TIMEOUT_MS:-14400000}"',
     );
     // Replay the arm block: the split runs on the PR number alone.
+    // 武装ブロックを再実行する: 分割は PR 番号だけで決まる。
     const armBlock = prepareStep.match(
       /SELF_REVIEW_ARM='off'\n[\s\S]*?esac\n[ \t]*fi\n/,
     )?.[0];
@@ -39913,6 +40604,9 @@ describe('in-round self-review A/B (af-156)', () => {
       ).trim();
     // GitHub-hosted jobs are capped at 360 minutes whatever timeout-minutes
     // says; the armed worst case only fits on the self-hosted pool.
+    //
+    // 日本語
+    // GitHub ホスト型のジョブは timeout-minutes に関係なく 360 分で打ち切られる。武装した最悪ケースはセルフホストのプールにしか収まらない。
     expect(armFor('on', '11291', 'github-hosted')).toBe('off');
     expect(armFor('ab', '11291', 'github-hosted')).toBe('off');
     expect(armFor('ab', '11291')).toBe('on');
@@ -39923,6 +40617,7 @@ describe('in-round self-review A/B (af-156)', () => {
     expect(armFor('', '11291')).toBe('off');
   });
 
+  // 【補足】テスト: セルフレビューの 3 行を出力し、文章を運び得る値を拒否すること。
   it('prints the three self-review lines and refuses values that could carry prose', () => {
     const prompt = (extra) =>
       execFileSync(
@@ -39971,6 +40666,7 @@ describe('in-round self-review A/B (af-156)', () => {
     );
   });
 
+  // 【補足】テスト: スキルで 1 パスのルールを明記し、CLI の例外をそれだけに限定すること。
   it('spells the one-pass rule in the skill and carves the CLI exception for it alone', () => {
     expect(skill).toContain('### In-round self-review');
     expect(skill).toContain(
@@ -39993,6 +40689,7 @@ describe('in-round self-review A/B (af-156)', () => {
     );
   });
 
+  // 【補足】テスト: ゲートで記録を検証し、push した差分に結び付け、マーカーとして描画すること。
   it('validates the record in the gate, binds it to the pushed delta, and renders it as a marker', () => {
     expect(gateSection).toContain(
       'IN("converged", "findings-fixed", "deadline", "review-failed", "skipped-small", "skipped-deadline")',
@@ -40002,12 +40699,18 @@ describe('in-round self-review A/B (af-156)', () => {
     );
     // Advisory only: no reject_fix on this path, and the record is
     // published on the fixed path beside the other gate outputs.
+    //
+    // 日本語
+    // 助言のみ: この経路に reject_fix はなく、記録は他のゲート出力と並んで fixed の経路で公開される。
     expect(gateSection).not.toContain('reject_fix');
     expect(reviewVerificationRunner).toContain(
       'echo "self_review=${SELF_REVIEW_RECORD}" >> "${GITHUB_OUTPUT}"',
     );
     // Every gate launch carries the arm; Finalize selects the record with
     // the outcome; the report renders the selected record, not the file.
+    //
+    // 日本語
+    // すべてのゲート起動は武装を運ぶ。Finalize は結果とともに記録を選び、報告はファイルではなく選ばれた記録を描画する。
     const launches =
       workflow.match(
         /bash --norc "\$\{RUNNER_TEMP\}\/run-autofix-review-verification\.sh"/g,
@@ -40026,10 +40729,12 @@ describe('in-round self-review A/B (af-156)', () => {
       'echo "<!-- autofix-self-review ${SELF_REVIEW} -->"',
     );
     // Replay the render guard: a forged output cannot close the marker early.
+    // 描画ガードを再実行する: 偽造された出力がマーカーを早く閉じることはできない。
     const renderBlock = pushAndReport.match(
       /local SELF_REVIEW_RE='[^\n]*'\n\s*if \[\[ "\$\{SELF_REVIEW:-\}" =~ \$\{SELF_REVIEW_RE\} \]\]; then\n\s*echo "<!-- autofix-self-review \$\{SELF_REVIEW\} -->"\n\s*fi/,
     )?.[0];
     // Both acted-report shapes render it.
+    // 行動した報告の両方の形がそれを描画する。
     expect(pushAndReport.match(/^\s*emit_self_review_marker$/gm)).toHaveLength(
       2,
     );
@@ -40050,6 +40755,7 @@ describe('in-round self-review A/B (af-156)', () => {
     expect(render('')).toBe('');
   });
 
+  // 【補足】テスト: ゲートの記録セクションを本物のファイルで動かす（欠如、不正、スキップ、未結合）。
   it('runs the gate record section against real files: missing, malformed, skipped, unbound', () => {
     withRunnerDir((dir) => {
       const workdir = join(dir, 'work');
@@ -40062,6 +40768,9 @@ describe('in-round self-review A/B (af-156)', () => {
             '-c',
             // The section tees its log line to stdout; only the record is
             // under test here.
+            //
+            // 日本語
+            // セクションはログ行を stdout にも tee する。ここでテストするのは記録だけ。
             `set -eo pipefail\nGATE_LOG=${JSON.stringify(gateLog)}\n: > "$GATE_LOG"\nBRANCH=nope\n{\n${gateSection}\n} > /dev/null\nprintf '%s' "$SELF_REVIEW_RECORD"`,
           ],
           {
@@ -40092,6 +40801,9 @@ describe('in-round self-review A/B (af-156)', () => {
       );
       // A status that claims a pass needs a tree id; no git repository
       // answers here, so the binding resolves to bound=false, never a crash.
+      //
+      // 日本語
+      // パスを主張するステータスにはツリー id が必要。ここでは git リポジトリが答えないので、結び付けは bound=false に解決し、決してクラッシュしない。
       record(
         JSON.stringify({
           version: 1,
@@ -40107,6 +40819,9 @@ describe('in-round self-review A/B (af-156)', () => {
       );
       // Grammar: a status outside the vocabulary or a field that is not a
       // non-negative integer is invalid — never rendered.
+      //
+      // 日本語
+      // 文法: 語彙外のステータスや、非負整数でないフィールドは無効。決して描画しない。
       record(
         JSON.stringify({
           version: 1,
@@ -40135,12 +40850,14 @@ describe('in-round self-review A/B (af-156)', () => {
     });
   });
 
+  // 【補足】テスト: 武装を設計メモに記述していること。
   it('documents the arm in the design doc', () => {
     expect(designDoc).toContain('<a id="af-156"></a>');
     expect(designDoc).toContain('(#af-156)');
   });
 });
 
+// 【補足】テスト群: 失敗したチェックの証拠（af-161）。
 describe('failed-check evidence (af-161)', () => {
   const prepareStart = workflow.indexOf(
     "      - name: 'Prepare branch and feedback'",
@@ -40154,10 +40871,15 @@ describe('failed-check evidence (af-161)', () => {
   );
   const collectorCall = 'node .github/scripts/autofix-check-evidence.mjs';
 
+  // 【補足】テスト: PR ブランチをチェックアウトする前に、信頼できるベースから収集すること。
   it('collects from the trusted base, before the PR branch is checked out', () => {
     // The collector imports the patrol's log scrubber, so BOTH files must
     // resolve from the trusted checkout. Below the checkout they would be
     // branch-supplied code running with the PAT in env (af-041/af-158).
+    //
+    // 日本語
+    // 収集スクリプトはパトロールのログ無害化処理を import するので、「両方の」ファイルは信頼できる checkout から解決しなければならない。checkout より下だと、
+    // それらは env に PAT がある状態で動くブランチ提供のコードになってしまう（af-041/af-158）。
     expect(prepare).toContain(collectorCall);
     const callAt = prepare.indexOf(collectorCall);
     expect(callAt).toBeGreaterThan(-1);
@@ -40168,9 +40890,13 @@ describe('failed-check evidence (af-161)', () => {
     // A staged RUNNER_TEMP copy would need a digest and would still execute
     // after branch code has run; the working-tree call at this position is
     // what makes staging unnecessary.
+    //
+    // 日本語
+    // 配置した RUNNER_TEMP のコピーだとダイジェストが必要で、しかもブランチのコードが動いた後に実行される。この位置での作業ツリーの呼び出しこそが配置を不要にする。
     expect(prepare).not.toContain('RUNNER_TEMP}/autofix-check-evidence');
   });
 
+  // 【補足】テスト: 証拠が減るだけに劣化し、決してラウンドを失敗させないこと。
   it('degrades to less evidence, never to a failed round', () => {
     expect(prepare).toContain('--json statusCheckRollup,headRefOid');
     expect(prepare).toContain(
@@ -40183,10 +40909,12 @@ describe('failed-check evidence (af-161)', () => {
     expect(call).toContain('--checks "${WORKDIR}/check-evidence-input.json"');
     expect(call).toContain('> "${WORKDIR}/check-evidence.md"');
     // stderr rides the whole-WORKDIR artifact upload instead of the round log.
+    // stderr はラウンドのログではなく、WORKDIR 全体の成果物アップロードに乗る。
     expect(call).toContain('2>> "${WORKDIR}/check-evidence.log"');
     expect(call).toContain('|| true');
   });
 
+  // 【補足】テスト: そのセクションを名前だけの一覧の後、ゲート拒否の前に供給すること。
   it('feeds the section after the name-only lists and before the gate rejection', () => {
     const guard = 'if [[ -s "${WORKDIR}/check-evidence.md" ]]; then';
     expect(prepare).toContain(guard);
@@ -40203,14 +40931,21 @@ describe('failed-check evidence (af-161)', () => {
     expect(prepare).toContain('cat "${WORKDIR}/check-evidence.md"');
     // The excerpt is untrusted log text: it must land in feedback.md BEFORE
     // the echo that defangs both workflow-command syntaxes.
+    //
+    // 日本語
+    // 抜粋は信頼できないログのテキスト: 両方のワークフローコマンド構文を無力化する echo より「前」に feedback.md に入らなければならない。
     expect(prepare.indexOf('cat "${WORKDIR}/check-evidence.md"')).toBeLessThan(
       prepare.indexOf('cat "${WORKDIR}/feedback.md" | sed'),
     );
   });
 
+  // 【補足】テスト: 振る舞いスイートを CI で動かし、配線を文書化していること。
   it('runs the behavioral suite in CI and documents the wire', () => {
     // Deleting either membership entry would silently disable the only
     // coverage of the collector (precedent: autofix-status-heartbeat).
+    //
+    // 日本語
+    // どちらの登録項目を消しても、収集スクリプトの唯一のカバレッジを黙って無効にしてしまう（前例: autofix-status-heartbeat）。
     for (const list of ['HELPER_TESTS_DEP_FREE', 'HELPER_TESTS']) {
       const line = ciWorkflow
         .split('\n')
@@ -40224,6 +40959,9 @@ describe('failed-check evidence (af-161)', () => {
     expect(workflow).toContain('qwen-autofix.md#af-161');
     // The agent is told to use the section; without this the evidence is
     // collected but never read.
+    //
+    // 日本語
+    // エージェントにはそのセクションを使うよう伝える。これがないと証拠は集められても読まれない。
     expect(readAutofixSkill()).toContain('Failed check evidence');
   });
 });

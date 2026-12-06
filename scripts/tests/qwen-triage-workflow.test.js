@@ -62,6 +62,11 @@ const hasGnuRealpath =
   }).status === 0;
 // The deepen step runs in the bookworm container: GNU `date -d` and
 // `timeout -k`, which the macOS scripts lane lacks.
+//
+// 日本語
+// deepen ステップは bookworm（Debian 12）コンテナ内で動くため、GNU 版の `date -d` と
+// `timeout -k` を使う。macOS で動く scripts レーンにはこれらがない。
+// 【補足】そのため、実行環境に GNU 版コマンドがあるかを下で調べ、無ければ該当テストをスキップする。
 const canRunDeepenStep =
   spawnSync('date', ['-u', '-d', '90 days ago'], { stdio: 'ignore' }).status ===
     0 &&
@@ -86,6 +91,13 @@ function step(name) {
 // `verify` have "Install and build PR app"). `step()` returns the FIRST
 // match, so anything asserting on a verify-lane step must scope to the job
 // or it silently tests the tmux copy — which has bitten this suite before.
+//
+// 日本語
+// 同じステップ名が複数のジョブに存在することがある（`tmux-testing` と `verify` の両方に
+// "Install and build PR app" がある）。`step()` は最初に一致したものを返すので、
+// verify レーンのステップを検証するテストはジョブ単位に範囲を絞らないと、
+// 気付かないうちに tmux 側のコピーを検証してしまう。このスイートでは実際にそれで痛い目を見たことがある。
+// 【補足】stepIn() はまず job() でジョブの YAML テキストを切り出し、その中だけでステップを正規表現検索する。
 function stepIn(jobName, stepName) {
   const scope = job(jobName);
   const escaped = escapeRegExp(stepName);
@@ -98,6 +110,9 @@ function stepIn(jobName, stepName) {
 }
 
 // The paths publish-verify checks out at the trusted ref.
+// publish-verify ジョブが信頼済み ref（trusted ref）でチェックアウトするパスの一覧を返す。
+// 【補足】YAML を parse して sparse-checkout の設定を行単位の配列にする。
+// 信頼できないコード（PR 側）を publish ジョブに持ち込まないことを検証するテストで使う。
 function publisherSparseCheckout() {
   const checkout = parse(workflow).jobs['publish-verify'].steps.find(
     (s) => s.name === 'Checkout the evidence publisher scripts',
@@ -134,6 +149,26 @@ function job(name) {
 // PATCH) with GH_STUB_POST_ID (default 7777) like the comments API's
 // created-id payload. The temp `dir` is returned for steps that write under
 // $RUNNER_TEMP.
+//
+// 日本語
+// 実行型テストハーネス（executed harness）を作るファクトリ。claim/finalize のライフサイクルテストと
+// verify ジョブの review snapshot テストで共有する。内容は次のとおり:
+// - PATH 上にスタブ化した `gh`（失敗注入の分岐付き）を置く
+// - 本物のステップスクリプトを GitHub と同じシェルフラグで実行する
+// - スタブが受け取った本文/呼び出し、全呼び出しの argv、ステップが $GITHUB_OUTPUT に追記した内容を記録する
+// GitHub は `shell: bash` を `bash --noprofile --norc -eo pipefail {0}` として実行し、ステップ自身の
+// `set -uo pipefail` では `-e` は解除されない。ここを合わせないと、ガードのない失敗コマンドが本番では
+// ステップを落とすのに、ハーネス上はグリーンのままになる。
+// 共有コピーを 1 つにしているのは、この忠実性の約束を 1 か所で保つため。以前は 2 つの貼り付けコピーが
+// 食い違っていた（finalize 側のスタブにだけ失敗分岐があった）ので、片方だけ直すと 1 つのテストだけが
+// 黙って弱くなる。
+// 失敗分岐は、シナリオが GH_STUB_FAIL_LIST / GH_STUB_FAIL_WRITE を設定したとき、または
+// 終了コード 0 で stdout が空のページング読み取りを再現する GH_STUB_EMPTY_LIST を設定したときだけ働く。
+// それ以外のページング読み取りは `commentsFile` の内容を返し、POST（PATCH 以外の書き込み）は
+// comments API の作成 id ペイロードのように GH_STUB_POST_ID（既定 7777）を返す。
+// 一時ディレクトリ `dir` も返すので、$RUNNER_TEMP 配下に書き込むステップに使える。
+// 【補足】Java でいえば、外部コマンド gh をモックに差し替えた結合テスト用の fixture を返す関数。
+// 戻り値の run() で YAML から抜き出した bash スクリプトを実際に実行し、gh への呼び出しを後から検査する。
 function makeGhHarness(label) {
   const dir = mkdtempSync(join(tmpdir(), `triage-${label}-`));
   const commentsFile = join(dir, 'comments.json');
@@ -146,6 +181,8 @@ function makeGhHarness(label) {
     [
       '#!/usr/bin/env bash',
       // One record per call, NUL between arguments: a body spans lines.
+      // 1 回の呼び出しにつき 1 レコード。本文が複数行にまたがるので、引数の区切りには NUL を使う。
+      // 【補足】レコードの終端には \036（ASCII の Record Separator）を書く。
       `printf '%s\\0' "$@" >> "$GH_STUB_ARGV"; printf '\\036' >> "$GH_STUB_ARGV"`,
       'body=""',
       'for a in "$@"; do case "$a" in body=*) body="${a#body=}";; esac; done',
@@ -220,6 +257,15 @@ function makeGhHarness(label) {
 // it arrives in full only if the watchdog is idle (refreshed per chunk) and
 // not a total cap; and a mid-body stall must CLOSE the downstream response,
 // not strand the client on a silent socket until its own timeout.
+//
+// 日本語
+// 本物のプロキシを 2 種類の上流（upstream）に対して起動する:
+// ストリーミングする上流（20 チャンクを 200 ms 間隔 = 合計 4 秒）と、
+// 途中で止まる上流（ヘッダーと 1 チャンクの後に無応答）。プロキシの 120 秒のウォッチドッグは 1.5 秒に短縮する。
+// 正常なストリームは全体ではアイドル時間枠より長いが、各チャンクの間隔は枠より短い。したがって、
+// ウォッチドッグが「アイドル監視（チャンクごとにリセット）」であって「総時間の上限」でない場合にだけ全量届く。
+// また、本文の途中で止まった場合は下流（downstream）のレスポンスを必ず閉じ、クライアントを
+// 自分のタイムアウトまで無音のソケットに放置してはならない。
 function runProxyWatchdogTest(proxy) {
   const dir = mkdtempSync(join(tmpdir(), 'proxy-watchdog-'));
   try {
@@ -333,6 +379,11 @@ describe('qwen-triage tmux workflow', () => {
     // The escape now writes to a file and the cap is applied afterwards, so
     // the guarantee is "a render failure is caught", not the old inline
     // capture shape. See the tmux-lane-parity suite for the cap itself.
+    //
+    // 日本語
+    // エスケープ結果は今はファイルに書かれ、上限（cap）はその後で適用される。そのため保証内容は
+    // 「レンダリング失敗を捕捉すること」であり、昔のインラインでの捕捉形式ではない。上限自体は
+    // tmux-lane-parity スイートを参照。
     expect(postStep).toContain('html_escape > "$esc_file"');
     expect(postStep).toContain('set -o pipefail');
     expect(postStep).toContain('::warning::emit_block failed');
@@ -362,6 +413,11 @@ describe('qwen-triage tmux workflow', () => {
     expect(cleanStep).toContain('echo "stale agent state cleaned"');
     // The direct launch carries QWEN_HOME in its env -i list; it must stay
     // the same per-run path the clean step resets.
+    //
+    // 日本語
+    // 直接起動するコマンドは `env -i` のリストに QWEN_HOME を含む。これはクリーンアップステップが
+    // リセットするのと同じ、実行ごとのパスでなければならない。
+    // 【補足】env -i は環境変数を空にして起動するので、必要な変数は明示的に渡す必要がある。
     expect(runStep).toContain('"QWEN_HOME=${RUNNER_TEMP:?}/qwen-home"');
   });
 
@@ -372,11 +428,19 @@ describe('qwen-triage tmux workflow', () => {
     );
     // Install from RUNNER_TEMP with an explicit registry: the persistent
     // workspace may hold a previous run's tree whose .npmrc npm would read.
+    //
+    // 日本語
+    // インストールは RUNNER_TEMP から、レジストリを明示して行う。永続ワークスペースには前回の実行の
+    // ツリーが残っていることがあり、その .npmrc を npm が読んでしまうため。
     const ensureStep = step('Ensure qwen CLI');
     expect(ensureStep).toContain('cd "${RUNNER_TEMP:?}"');
     expect(ensureStep).toContain('--registry=https://registry.npmjs.org');
     // The action's reinstall pin is gone with the action; the launch must
     // use the installed CLI, not reinstall one.
+    //
+    // 日本語
+    // アクションの再インストール用バージョン固定（pin）はアクションごと廃止された。起動時は
+    // インストール済みの CLI を使い、再インストールしてはならない。
     expect(workflow).not.toContain('qwen_cli_version');
     expect(step('Run Qwen Triage')).toContain('command -v qwen');
   });
@@ -398,6 +462,12 @@ describe('qwen-triage tmux workflow', () => {
     // The outcome must arrive through env like RESPONSE does — inlining the
     // expression into the script would be the injection shape this step
     // already avoids for RESPONSE.
+    //
+    // 日本語
+    // outcome は RESPONSE と同様に env 経由で渡す必要がある。式（${{ }}）をスクリプトに直接埋め込むと、
+    // このステップが RESPONSE で既に避けているインジェクション（injection）の形になってしまう。
+    // 【補足】GitHub Actions の ${{ }} は実行前に文字列置換されるため、外部由来の値を直接 run: に
+    // 埋め込むとシェルコマンドとして解釈され得る。env 経由ならシェル変数として安全に扱える。
     expect(checkStep).toContain(
       "TRIAGE_OUTCOME: '${{ steps.triage.outcome }}'",
     );
@@ -422,6 +492,11 @@ describe('qwen-triage tmux workflow', () => {
     // A crashed action: no model call happened, so nothing about the PR can
     // explain it and the guidance must say "re-run", not "read the log" —
     // the install runs under `npm --silent`, so there is no log to read.
+    //
+    // 日本語
+    // アクションがクラッシュした場合: モデル呼び出しは起きていないので PR の内容では説明できず、
+    // 案内は「ログを読め」ではなく「再実行せよ」でなければならない。インストールは `npm --silent` で
+    // 動くので、読むべきログもない。
     const crashed = run({ TRIAGE_OUTCOME: 'failure' });
     expect(crashed.status).not.toBe(0);
     expect(crashed.out).toContain('Triage did not start');
@@ -429,6 +504,7 @@ describe('qwen-triage tmux workflow', () => {
     expect(crashed.out).not.toContain('Triage silent failure');
 
     // A completed action with no summary IS worth reading the step output for.
+    // アクションが完了したのに要約が無い場合は、ステップの出力を読む価値がある。
     const silent = run({ TRIAGE_OUTCOME: 'success' });
     expect(silent.status).not.toBe(0);
     expect(silent.out).toContain('Triage silent failure');
@@ -436,6 +512,7 @@ describe('qwen-triage tmux workflow', () => {
     expect(silent.out).not.toContain('Triage did not start');
 
     // A real response still passes, and 'null' still counts as no response.
+    // 本物の応答は引き続き通り、'null' は従来どおり「応答なし」として扱う。
     expect(run({ RESPONSE: 'triaged' }).status).toBe(0);
     expect(run({ RESPONSE: 'null' }).status).not.toBe(0);
   });
@@ -461,6 +538,11 @@ describe('qwen-triage tmux workflow', () => {
     // The verbatim 268-char response of run 33070765162 (triage for #10285):
     // a bare model-layer connection error that the old check classified as a
     // successful triage, so nothing retried or alerted.
+    //
+    // 日本語
+    // run 33070765162（#10285 のトリアージ）の 268 文字の応答をそのまま使う。
+    // モデル層の接続エラーだけの応答だったが、古いチェックはこれをトリアージ成功と判定したため、
+    // 再試行もアラートも起きなかった。
     const apiError =
       '[API Error: Connection error. (cause: connect ETIMEDOUT 47.94.20.201:443; connect ENETUNREACH 2408:400a:3e:effd:6ac1:ae6e:cde9:4efe:443 - Local (:::0); connect ETIMEDOUT 101.201.58.201:443; connect ENETUNREACH 2408:400a:3e:effb:c146:fb04:1e3d:5cc1:443 - Local (:::0))]';
     const bare = run({ RESPONSE: apiError });
@@ -472,6 +554,12 @@ describe('qwen-triage tmux workflow', () => {
     // guidance: an error after partial output and a quota error ending in
     // the guidance suffix must fail too. Same shapes as
     // qwen-code-pr-review.yml's classifier.
+    //
+    // 日本語
+    // stream-json アダプターは整形済みのエラーを最後に追記する（BaseJsonOutputAdapter の appendText）。
+    // その後にレート制限の案内が続くこともある。そのため「部分的な出力の後のエラー」や
+    // 「案内文で終わるクォータエラー」も失敗にしなければならない。形は qwen-code-pr-review.yml の
+    // 分類器（classifier）と同じ。
     expect(
       run({ RESPONSE: `Partial triage notes\n${apiError}` }).status,
     ).not.toBe(0);
@@ -486,6 +574,11 @@ describe('qwen-triage tmux workflow', () => {
     // mid-prose keeps writing afterwards (parity with the pr-review
     // workflow's success_mentions_api_error case), and the normal
     // empty/'null' behavior is untouched.
+    //
+    // 日本語
+    // 本物の要約は引き続き通る。文中で API エラーを引用しているだけの要約は、その後も文章が続く
+    // （pr-review ワークフローの success_mentions_api_error ケースと同等）。また、空や 'null' の場合の
+    // 従来の挙動は変わらない。
     expect(
       run({
         RESPONSE:
@@ -514,6 +607,11 @@ describe('qwen-triage tmux workflow', () => {
     // "Did this re-run post anything?" must stay state-agnostic: a re-posted
     // CHANGES_REQUESTED counts as a review just as much as an approval. The
     // separate head-commit probe below is the one that filters on state.
+    //
+    // 日本語
+    // 「この再実行で何か投稿されたか」の判定は状態に依存してはならない。再投稿された
+    // CHANGES_REQUESTED も承認と同じくレビューとして数える。状態で絞り込むのは下の
+    // head コミット判定のほうだけ。
     const sinceQuery = notifyStep.match(/any\(\.\[\]\[\];[^\n]*\$since\)/)?.[0];
     expect(sinceQuery).toBeTruthy();
     expect(sinceQuery).not.toContain('.state');
@@ -539,6 +637,18 @@ describe('qwen-triage tmux workflow', () => {
   // Execute the real classifier rather than matching its text: the states are
   // the contract, and a jq edit that silently reclassifies one is invisible to
   // a string assertion.
+  //
+  // 日本語
+  // 再実行の要約にはかつて 2 つの結果しかなく、日常的なケースが「壊れた」ケースとして報告されていた。
+  // トリアージスキルの信頼度表では 3/5 は DEFER（判断保留）経路に送られ、COMMENTED レビューを投稿して
+  // 意図的に投票しない。例えば、フォークからの `refactor` が承認のガードレールに当たった場合や、
+  // コア変更をメンテナーに周知するためエスカレーションした場合。#7948 と #8141 で観測された:
+  // どちらも設計どおりに保留したのに、ページ上に COMMENTED レビューが見えているにもかかわらず、
+  // 「bot 自身のレビューがない」と報告された。
+  //
+  // テキスト照合ではなく本物の分類器を実行する。状態こそが契約であり、jq の修正でどれかが
+  // 黙って別分類になっても、文字列のアサーションでは検出できないため。
+  // 【補足】it.skipIf(...) は条件が真ならテストをスキップする vitest の API。jq が無い環境では飛ばす。
   it.skipIf(spawnSync('jq', ['--version']).status !== 0)(
     'classifies a deferring COMMENTED review apart from a missing one',
     () => {
@@ -578,12 +688,17 @@ describe('qwen-triage tmux workflow', () => {
 
       try {
         // A vote of either kind stands.
+        // どちらの種類の投票（承認/変更要求）も有効な投票として扱う。
         expect(classify([rev('APPROVED')])).toBe('own');
         expect(classify([rev('CHANGES_REQUESTED')])).toBe('own');
 
         // The defer path. The second arm is the real #7948/#8141 shape: the bot
         // deferred and a maintainer approved, which must NOT read as the bot's
         // own vote — `main` needs two, so the PR is still one short.
+        //
+        // 日本語
+        // 保留（defer）経路。2 つ目のケースは #7948/#8141 の実際の形: bot が保留し、メンテナーが承認した。
+        // これを bot 自身の投票と読んではならない。`main` ブランチには承認が 2 つ必要なので、PR はまだ 1 つ足りない。
         expect(classify([rev('COMMENTED')])).toBe('deferred');
         expect(classify([rev('COMMENTED'), rev('APPROVED', 'wenshao')])).toBe(
           'deferred',
@@ -594,15 +709,26 @@ describe('qwen-triage tmux workflow', () => {
         // bot's approval on every push, which is exactly when a fresh one is
         // required — reporting that as a routine defer would say the opposite
         // of what the maintainer needs to know. Same for an unsubmitted PENDING.
+        //
+        // 日本語
+        // DISMISSED は保留ではない。この変更の最初の案はここを間違えていた。`dismiss_stale_reviews` は
+        // push のたびに bot の承認を無効化するが、それはまさに新しい承認が必要なタイミング。これを日常的な
+        // 保留と報告すると、メンテナーが知るべきことと逆のことを伝えてしまう。未提出の PENDING も同様。
         expect(classify([rev('DISMISSED')])).toBe('none');
         expect(classify([rev('PENDING')])).toBe('none');
         // ...but a real COMMENTED alongside a DISMISSED one is still a defer.
+        // …ただし DISMISSED と並んで本物の COMMENTED があれば、それは保留として扱う。
         expect(classify([rev('DISMISSED'), rev('COMMENTED')])).toBe('deferred');
 
         // The original incident this whole probe exists for: a human approval
         // with no bot review must stay `none`, not be read as the bot's own.
+        //
+        // 日本語
+        // この判定が存在する理由になった最初の事故: 人間の承認だけがあり bot のレビューが無い場合は
+        // `none` のままでなければならず、bot 自身の承認と読んではならない。
         expect(classify([rev('APPROVED', 'wenshao')])).toBe('none');
         // A vote on an earlier commit does not carry over.
+        // 以前のコミットに対する投票は引き継がれない。
         expect(classify([rev('APPROVED', 'bot', 'OLD')])).toBe('none');
         expect(classify([])).toBe('none');
       } finally {
@@ -615,10 +741,16 @@ describe('qwen-triage tmux workflow', () => {
   // composer in the same step. The re-run summary was the one body in this
   // workflow that shipped English only, so a Chinese reader got the bot's
   // bilingual stage-3 review followed by an English-only summary of it.
+  //
+  // 日本語
+  // どちらの通知も 2 言語（英語と中国語）で投稿する。同じステップのステータスコメント作成処理に合わせている。
+  // 再実行要約はこのワークフローで唯一英語だけの本文だったため、中国語の読者は bot の 2 言語の stage-3
+  // レビューの後に英語だけの要約を受け取っていた。
   it('writes the re-run summary bilingually, and warns on every no-vote state', () => {
     const notifyStep = step('Notify silent triage re-run');
     for (const key of ['NOTE_EN', 'NOTE_ZH']) {
       // own / deferred / none / unreadable
+      // own（自分の投票あり）/ deferred（保留）/ none（なし）/ unreadable（読み取り失敗）
       expect(
         (notifyStep.match(new RegExp(`${key}=`, 'g')) ?? []).length,
         `${key} is missing a branch`,
@@ -631,6 +763,11 @@ describe('qwen-triage tmux workflow', () => {
     // The ::warning is the operator-facing signal. Both no-vote states
     // (deferred and none) fire it — see the note below for why silencing
     // the defer case would be wrong.
+    //
+    // 日本語
+    // ::warning はオペレーター向けのシグナル。投票なしの 2 状態（deferred と none）の両方で出す。
+    // 保留ケースを黙らせるのが誤りである理由は下のメモを参照。
+    // 【補足】::warning は GitHub Actions のワークフローコマンドで、実行画面に警告注釈を出す。
     const noneBranch = notifyStep.slice(
       notifyStep.indexOf('none)'),
       notifyStep.indexOf('*)'),
@@ -645,6 +782,12 @@ describe('qwen-triage tmux workflow', () => {
     // approval short with the bot not supplying it. So the operator signal
     // fires for both and only the wording differs. Silencing the defer case
     // would have muted a warning that exists for a real incident.
+    //
+    // 日本語
+    // 両方とも警告する。reviews API のレベルでは、COMMENTED だけのレビューは意図的な 3/5 の保留と区別できず、
+    // push で DISMISSED された承認からも同じ組み合わせが生じる。いずれにせよ PR は承認が 1 つ足りず、
+    // bot はそれを補っていない。だからオペレーター向けシグナルは両方で出し、文言だけを変える。
+    // 保留ケースを黙らせると、実際の事故のために存在する警告を消してしまうことになる。
     expect(noneBranch).toContain(
       '::warning title=Triage re-run left no bot review',
     );
@@ -652,6 +795,7 @@ describe('qwen-triage tmux workflow', () => {
       '::warning title=Triage re-run left no bot review',
     );
     // ...and each warning describes what was actually measured.
+    // …そして各警告は、実際に測った内容を説明していること。
     expect(noneBranch).toContain('APPROVED, CHANGES_REQUESTED or COMMENTED');
     expect(deferredBranch).toContain('only a COMMENTED review');
   });
@@ -659,6 +803,7 @@ describe('qwen-triage tmux workflow', () => {
   it('posts an early live-progress status comment and finalizes the same one', () => {
     const statusStep = step('Post triage status comment');
     // Announced up front (before the long agent step) with the live run link.
+    // （時間のかかるエージェントステップの前に）ライブ実行リンク付きで最初に告知する。
     expect(statusStep).toContain("MARKER='<!-- qwen-triage lifecycle -->'");
     expect(statusStep).toContain(
       "LEGACY_MARKER='<!-- qwen-triage stage=status -->'",
@@ -668,6 +813,11 @@ describe('qwen-triage tmux workflow', () => {
     // Upsert by marker so a re-run reuses the one comment instead of stacking.
     // startswith (not contains) prevents matching a comment that merely quotes
     // the marker; the bot-author filter prevents matching a human's comment.
+    //
+    // 日本語
+    // マーカーで upsert（あれば更新、無ければ作成）するので、再実行しても同じ 1 つのコメントを再利用し、
+    // コメントが積み重ならない。contains ではなく startswith を使うのは、マーカーを引用しただけの
+    // コメントに一致させないため。bot 作者でのフィルタは人間のコメントに一致させないため。
     expect(statusStep).toContain("gh api user --jq '.login'");
     expect(statusStep).toContain(
       'Cannot resolve bot identity; skipping status comment upsert.',
@@ -677,11 +827,17 @@ describe('qwen-triage tmux workflow', () => {
     expect(statusStep).not.toContain('contains($m)');
     expect(statusStep).toContain('--method PATCH');
     // Best-effort: a failed status post warns and continues, never fails triage.
+    // ベストエフォート: ステータス投稿に失敗しても警告して続行し、トリアージ自体は決して失敗させない。
     expect(statusStep).toContain('set -uo pipefail');
     expect(statusStep).toContain('continuing.');
     // The claim exports the id of the comment it wrote; finalize PATCHes
     // exactly that id, so the two steps cannot disagree about which comment
     // this run owns — no body-URL matching, no second selection to race.
+    //
+    // 日本語
+    // claim ステップは自分が書いたコメントの id を出力する。finalize はまさにその id を PATCH するので、
+    // 2 つのステップがこの実行の所有するコメントについて食い違うことはない。本文 URL での照合も、
+    // 競合（race）し得る 2 回目の選択も不要になる。
     expect(statusStep).toContain("id: 'status'");
     expect(statusStep).toContain(
       'echo "comment_id=$COMMENT_ID" >> "$GITHUB_OUTPUT"',
@@ -689,6 +845,11 @@ describe('qwen-triage tmux workflow', () => {
     // The executed claim harness's stub answers a POST with the already-
     // extracted id, so nothing there exercises the POST arm's `--jq '.id'`
     // (removing the flag keeps the suite green). Pin the flag statically.
+    //
+    // 日本語
+    // 実行型の claim ハーネスのスタブは、POST に対して抽出済みの id を返す。そのため POST 分岐の
+    // `--jq '.id'` はどこでも実行検証されない（フラグを消してもスイートはグリーンのまま）。
+    // そこでこのフラグを静的に固定（pin）する。
     expect(statusStep).toContain("--jq '.id'");
     expect(statusStep).toContain('[watch live progress]($RUN_URL)');
     expect(statusStep).toContain('[查看实时进度]($RUN_URL)');
@@ -699,6 +860,12 @@ describe('qwen-triage tmux workflow', () => {
     // cancellation — cancel-in-progress superseding the run, job timeout, or
     // manual cancel — used to skip the step and leave the early comment
     // claiming the run was still in progress.
+    //
+    // 日本語
+    // すべての終了結果で実行され、claim ステップが出力したコメントだけを PATCH する。
+    // success() || failure() ではなく always() を使う。キャンセル（cancel-in-progress による置き換え、
+    // ジョブのタイムアウト、手動キャンセル）でこのステップがスキップされ、早期のコメントが
+    // 「まだ実行中」と表示されたまま残っていたため。
     expect(finalizeStep).toContain(
       'if: "always() && steps.resolve.outputs.number != \'\'"',
     );
@@ -716,6 +883,10 @@ describe('qwen-triage tmux workflow', () => {
     // The id arrives through env like the other step inputs — and finalize
     // must NOT re-derive it by listing comments: re-running a selection at
     // finalize time is exactly the race this coupling removes.
+    //
+    // 日本語
+    // id は他のステップ入力と同じく env 経由で受け取る。finalize はコメント一覧から id を再導出しては
+    // ならない。finalize 時に選択をやり直すことこそ、この結合で取り除いた競合である。
     expect(finalizeStep).toContain(
       "STATUS_COMMENT_ID: '${{ steps.status.outputs.comment_id }}'",
     );
@@ -729,6 +900,11 @@ describe('qwen-triage tmux workflow', () => {
     // landing before the claim posted, or a transiently failed claim write):
     // no-op, never a fresh post or a lookup that could clobber a previous
     // run's terminal wording.
+    //
+    // 日本語
+    // id が空なら、この実行は結局コメントを所有しなかったことを意味する（claim 投稿前にキャンセルされた、
+    // または claim の書き込みが一時的に失敗した）。その場合は何もしない。新規投稿も、前回実行の最終文言を
+    // 上書きしかねない検索もしない。
     expect(finalizeStep).toContain('if [ -z "${STATUS_COMMENT_ID:-}" ]; then');
     expect(finalizeStep).toContain(
       'This run claimed no status comment; nothing to finalize.',
@@ -742,6 +918,11 @@ describe('qwen-triage tmux workflow', () => {
   // wording (swapping the success and cancelled bodies survives it), nor
   // whether the ZH half is really Chinese. Execute the real composer against
   // a stubbed `gh` and assert the body it sends for each terminal state.
+  //
+  // 日本語
+  // 順序を問わない部分文字列の固定では、どの終了状態がどの文言で PATCH するのかを区別できない
+  // （成功とキャンセルの本文を入れ替えても通ってしまう）し、ZH（中国語）部分が本当に中国語かも分からない。
+  // そこで本物の作成処理をスタブ化した `gh` に対して実行し、終了状態ごとに送られる本文を検証する。
   const finalizeWordings = {
     finished: ['Qwen Triage finished', 'Qwen Triage 已完成'],
     cancelled: ['Qwen Triage was cancelled', 'Qwen Triage 已取消'],
@@ -755,6 +936,9 @@ describe('qwen-triage tmux workflow', () => {
     ],
     // A timeout/manual cancel landing AFTER the triage step already
     // succeeded still reports the success.
+    //
+    // 日本語
+    // トリアージステップが既に成功した後でタイムアウト/手動キャンセルが起きても、成功として報告する。
     [
       'triage success, job cancelled after',
       { TRIAGE_OUTCOME: 'success', JOB_STATUS: 'cancelled' },
@@ -763,6 +947,10 @@ describe('qwen-triage tmux workflow', () => {
     // A red job despite a successful triage step — 'Check triage response'
     // exits 1 on an empty summary — must NOT say "finished" and point at
     // stage comments that were never posted.
+    //
+    // 日本語
+    // トリアージステップが成功したのにジョブが赤い場合（'Check triage response' は要約が空なら exit 1 する）、
+    // 「完了した」と言ったり、投稿されていない stage コメントを案内したりしてはならない。
     [
       'triage success, job failed',
       { TRIAGE_OUTCOME: 'success', JOB_STATUS: 'failure' },
@@ -838,6 +1026,10 @@ describe('qwen-triage tmux workflow', () => {
       // write at all — a fresh post here would clobber a previous run's
       // terminal wording, and a lookup-based finalize would PATCH whatever
       // comment happens to be newest.
+      //
+      // 日本語
+      // claim 投稿前のキャンセルでは id が空になる: 何も書き込まない。ここで新規投稿すると前回実行の
+      // 最終文言を上書きしてしまい、検索ベースの finalize なら最新のコメントをたまたま PATCH してしまう。
       const noop = run(script, {
         TRIAGE_OUTCOME: 'skipped',
         JOB_STATUS: 'cancelled',
@@ -851,6 +1043,10 @@ describe('qwen-triage tmux workflow', () => {
       // A failing PATCH must not fail the step: under GitHub's `-eo
       // pipefail` an unguarded write turns a transient API error into a red
       // job even under if: always(). `run` asserts exit 0.
+      //
+      // 日本語
+      // PATCH の失敗でステップを失敗させてはならない。GitHub の `-eo pipefail` の下では、ガードのない
+      // 書き込みが一時的な API エラーを、if: always() の下でも赤いジョブに変えてしまう。`run` は exit 0 を検証する。
       const patchFailed = run(script, {
         TRIAGE_OUTCOME: 'failure',
         JOB_STATUS: 'cancelled',
@@ -869,6 +1065,11 @@ describe('qwen-triage tmux workflow', () => {
   // marker reuse (the shared slot), with the chosen or created id exported
   // for finalize to PATCH. Execute the real claim script against a stubbed
   // `gh`.
+  //
+  // 日本語
+  // claim ステップはライフサイクルに残った唯一の「選択」処理: マーカーの再利用は最新優先
+  // （共有スロット）で、選んだか作成した id を finalize が PATCH できるよう出力する。
+  // 本物の claim スクリプトをスタブ化した `gh` に対して実行して検証する。
   it.skipIf(spawnSync('jq', ['--version']).status !== 0)(
     'claims the newest marker and exports the comment id for finalize',
     () => {
@@ -893,6 +1094,11 @@ describe('qwen-triage tmux workflow', () => {
         // The body must START with the lifecycle marker — the selector is
         // gated on startswith($m), so a composer that drops the marker posts
         // a claim nothing ever recognizes or flips.
+        //
+        // 日本語
+        // マーカーがまだ無い場合: 実行中の claim を POST し、作成された id を出力する。
+        // 本文はライフサイクルマーカーで始まらなければならない。選択処理は startswith($m) で判定するので、
+        // マーカーを落とす作成処理だと、誰にも認識・更新されない claim が投稿されてしまう。
         writeFileSync(commentsFile, '[]');
         const fresh = run(script, {});
         expect(fresh.call).toContain('issues/7999/comments');
@@ -903,6 +1109,10 @@ describe('qwen-triage tmux workflow', () => {
 
         // Existing markers: reuse the NEWEST one — the marker comment is a
         // shared slot, not a per-run log — and export the reused id.
+        //
+        // 日本語
+        // 既存のマーカーがある場合: 最新のものを再利用する（マーカーコメントは実行ごとのログではなく
+        // 共有スロット）。再利用した id を出力する。
         writeFileSync(
           commentsFile,
           JSON.stringify([
@@ -919,6 +1129,11 @@ describe('qwen-triage tmux workflow', () => {
         // A legacy marker body is still a reusable slot: dropping
         // startswith($legacy) from the claim jq loses single-slot healing
         // for pre-migration threads and survives the suite.
+        //
+        // 日本語
+        // 旧形式（legacy）のマーカー本文も再利用可能なスロットとして扱う。claim の jq から
+        // startswith($legacy) を外すと、移行前のスレッドを 1 スロットにまとめる修復が失われるのに、
+        // スイートは通ってしまう。そのためここで検証する。
         writeFileSync(
           commentsFile,
           JSON.stringify([
@@ -938,6 +1153,12 @@ describe('qwen-triage tmux workflow', () => {
         // step: under GitHub's `-eo pipefail` an unguarded POST/PATCH turns
         // a transient comments-API blip into a red job BEFORE 'Run Qwen
         // Triage' starts. `run` asserts exit 0 for each arm.
+        //
+        // 日本語
+        // 書き込みに失敗したら空の id を出力する。finalize には推測した id ではなく
+        // 「この実行は何も claim しなかった」と見えなければならない。またステップは決して失敗させない:
+        // GitHub の `-eo pipefail` の下では、ガードのない POST/PATCH が comments API の一時的な不調を
+        // 'Run Qwen Triage' 開始前の赤いジョブに変えてしまう。`run` は各分岐で exit 0 を検証する。
         writeFileSync(commentsFile, '[]');
         const postFailed = run(script, { GH_STUB_FAIL_WRITE: '1' });
         expect(postFailed.out).toContain(
@@ -960,6 +1181,10 @@ describe('qwen-triage tmux workflow', () => {
         // An unreadable comment list is best-effort too: `|| EXISTING_ID=''`
         // falls back to a fresh claim post; deleting the guard kills the
         // step on a transient blip.
+        //
+        // 日本語
+        // コメント一覧が読めない場合もベストエフォート: `|| EXISTING_ID=''` で新規の claim 投稿に
+        // フォールバックする。このガードを消すと一時的な不調でステップが落ちる。
         const listFailed = run(script, { GH_STUB_FAIL_LIST: '1' });
         expect(listFailed.call).toContain('issues/7999/comments');
         expect(listFailed.call).not.toContain('--method PATCH');
@@ -1067,6 +1292,12 @@ describe('qwen-triage tmux workflow', () => {
     // sed a separated '' is parsed as the sed script (not the -i suffix), so
     // an unconditional rewrite would break the Linux runs that actually
     // mirror production.
+    //
+    // 日本語
+    // ワークフローのステップは ubuntu ランナー（GNU sed）でしか実行されないが、このスイートは macOS の
+    // merge-queue ジョブでも動き、BSD sed は -i の後に拡張子引数を要求する。darwin のときだけ書き換える
+    // （shim する）。GNU sed では分離した '' が（-i の接尾辞ではなく）sed スクリプトとして解釈されるため、
+    // 無条件に書き換えると、本番を正しく再現している Linux 上の実行が壊れる。
     const portableScript =
       process.platform === 'darwin'
         ? script.replace(/sed -i /g, "sed -i '' ")
@@ -1095,18 +1326,27 @@ describe('qwen-triage tmux workflow', () => {
 
     // A model name carrying every sed replacement metacharacter (/ & \) must
     // land verbatim — the old unescaped sed corrupted the skill text on these.
+    //
+    // 日本語
+    // sed の置換で特別な意味を持つ文字（/ & \）をすべて含むモデル名でも、そのまま反映されなければならない。
+    // 古いエスケープなしの sed では、これらでスキルのテキストが壊れていた。
     const meta = run('m1/pre&post\\x', 'sig: qwen3.7-max end');
     expect(meta.status).toBe(0);
     expect(meta.out).toBe('sig: m1/pre&post\\x end');
 
     // The signature literal disappearing from the skill must fail the step —
     // the old silent no-op shipped the wrong model name in every comment.
+    //
+    // 日本語
+    // スキルから署名のリテラルが消えていたらステップを失敗させる。古い「黙って何もしない」挙動では、
+    // すべてのコメントに誤ったモデル名が載っていた。
     const missing = run('m2', 'sig: some-other-model end');
     expect(missing.status).not.toBe(0);
     expect(missing.log).toContain('Signature literal');
     expect(missing.out).toBe('sig: some-other-model end');
 
     // No model configured → file untouched, step succeeds.
+    // モデルが設定されていなければファイルは変更せず、ステップは成功する。
     const empty = run('', 'sig: qwen3.7-max end');
     expect(empty.status).toBe(0);
     expect(empty.out).toBe('sig: qwen3.7-max end');
@@ -1119,6 +1359,12 @@ describe('qwen-triage tmux workflow', () => {
     // would also hit a comment that merely quotes a marker) and the
     // bot-author filter (markers are public text; the PAT may be able to
     // edit other users' comments).
+    //
+    // 日本語
+    // スキルの stage_comment_id() は、再実行が stage=3 のコメントを stage=1 の内容で PATCH した事故（#7693）を
+    // 受けて作られた。その 2 つの重要な制約が黙って退行してはならない: `startswith`（`contains` だと
+    // マーカーを引用しただけのコメントにも一致する）と、bot 作者でのフィルタ（マーカーは公開テキストであり、
+    // PAT は他ユーザーのコメントを編集できる可能性がある）。
     const section = prSkill.slice(
       prSkill.indexOf('**Re-runs:**'),
       prSkill.indexOf('Never create duplicates'),
@@ -1129,6 +1375,10 @@ describe('qwen-triage tmux workflow', () => {
     expect(section).not.toContain('contains($m)');
     // Writes are drafts now: the publisher resolves the id at publish time,
     // so the agent never patches by a remembered id.
+    //
+    // 日本語
+    // 書き込みは今は下書き（draft）になった。publisher（公開処理）が公開時に id を解決するので、
+    // エージェントが記憶した id でパッチすることはない。
     expect(section).toContain('PUBLISH TIME');
   });
 
@@ -1143,6 +1393,15 @@ describe('qwen-triage tmux workflow', () => {
     // The fix is positional, so the test has to be positional too:
     // asserting merely that the file mentions `/verify` would have passed
     // throughout the entire period the recommendation was dead.
+    //
+    // 日本語
+    // 2026-07-28 の計測: 作者が書き込み権限を持ち、既にトリアージコメントがある open PR 16 件のうち、
+    // `/verify` に言及していたのはちょうど 1 件。指示はずっと存在していたが、"local invocation ONLY" という
+    // 見出しのセクション内の条件節に埋もれており、そのセクションは "Never in unattended CI." で始まっていた。
+    // CI で動くエージェントがセクション全体を読み飛ばしたのは当然で、指示は一度も発動しなかった。
+    //
+    // 修正は「位置」に関するものなので、テストも位置を検証する必要がある。ファイルが `/verify` に
+    // 言及していることだけを検証すると、推奨が死んでいた期間中もずっと通ってしまっていた。
     const localOnly = prSkill.indexOf('local invocation ONLY');
     const recommendation = prSkill.indexOf(
       '#### 2b-bis. Name the sandboxed lane when CI cannot settle the claim',
@@ -1154,20 +1413,31 @@ describe('qwen-triage tmux workflow', () => {
     // Whitespace-normalised: these are prose assertions, and prettier
     // reflows this file. A test that goes red on a re-wrap teaches people to
     // ignore it.
+    //
+    // 日本語
+    // 空白を正規化する。これらは文章に対するアサーションで、prettier がこのファイル（Markdown）を
+    // 折り返し直すため。再折り返しで赤くなるテストは、人に無視することを覚えさせてしまう。
     const section = prSkill
       .slice(recommendation, localOnly)
       .replace(/\s+/g, ' ');
     // It must be reachable on the CI path...
+    // CI の経路から到達できること…
     expect(section).toContain('required element of the Stage 2 comment');
     expect(section).toContain('applies on an unattended run');
     expect(section).not.toContain('Never in unattended CI');
     // ...name the trigger and what it settles, not just the trigger...
+    // …トリガーだけでなく、トリガー名とそれで何が決着するかを書いていること…
     expect(section).toContain('@qwen-code /verify');
     expect(section).toContain('the specific claim it would settle');
     // ...and keep the author-permission case, which since the sponsored
     // lane shipped must offer the sponsored /verify (ephemeral runner +
     // risk screen) rather than declaring the lanes unavailable — while
     // still warning that an external author's report is adversarial input.
+    //
+    // 日本語
+    // …そして作者の権限に関するケースを残していること。sponsored レーン導入以降は、レーンが使えないと
+    // 宣言するのではなく sponsored の /verify（使い捨てランナー＋リスク審査）を案内しなければならない。
+    // 同時に、外部作者のレポートは敵対的な入力であるという警告も維持する。
     expect(section).toContain('The author lacks write access');
     expect(section).toContain('sponsored run');
     // The controls, not a machine: external runs share the persistent pool

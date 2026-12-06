@@ -5,6 +5,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: config.ts の loadCliConfig() が MCP サーバー一覧を組み立てる処理のテスト。
+// MCP サーバーの定義元は複数あり、優先順位とフィルタリングを検証する:
+//   - 設定ファイル（user / project / local）の mcpServers、プロジェクト直下の .mcp.json
+//   - 環境変数 ENV_MCP_CONFIG（JSON 文字列またはファイルパス）
+//   - CLI 引数 --mcp-config（複数指定可。後のものが優先）、--strict-mcp-config（明示指定以外を無視）、
+//     --allow-plugin-mcp（strict でもプラグイン提供の MCP は許可）
+//   - ACP クライアント（エディタ連携）や外部ホストが実行時に追加する dynamic サーバー
+// 加えて、プロジェクト MCP の承認ポリシー（モード別）と refreshMcpServersFromDisk()（`/mcp refresh` 相当）を確認する。
+// fs / os をモックし、実ファイルを読まずに readFileSyncMock の戻り値でファイル内容を与える。
 import { createLoadedSettings as createCliLoadedSettings } from './settings.js';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type * as os from 'node:os';
@@ -23,6 +32,8 @@ import type { LoadedSettings} from './settings.js';
 import { SettingScope, type Settings } from './settings.js';
 import { clearProjectMcpJsonCache } from './mcp/projectMcpJson.js';
 
+// 【補足】本物の loadCliConfig をラップし、権限マネージャー（permissionManager）を省略可能にしたテスト用版。
+// Omit<T, K> は T から K を除いた型、`&` は型の合成（交差型）。Parameters<typeof f>[0] は f の第 1 引数の型。
 const loadCliConfig = (
   settings: Parameters<typeof baseLoadCliConfig>[0],
   sessionId: string,
@@ -36,6 +47,8 @@ const loadCliConfig = (
     ...options,
   });
 
+// 【補足】user / project / local の設定内容から LoadedSettings を作るヘルパー。最後の true は「フォルダー信頼済み」。
+// settings（実行時の値）と originalSettings（ディスク上の値）に同じオブジェクトを使う簡略版。
 function createLoadedSettings(
   user: Settings = {},
   project: Settings = {},
@@ -60,6 +73,9 @@ const { readFileSyncMock } = vi.hoisted(() => ({
   readFileSyncMock: vi.fn(),
 }));
 
+// 【補足】fs モジュールの差し替え。readFileSync はテストごとに内容を決めるモック、existsSync / statSync は
+// mockPaths に登録したパスだけを「存在するディレクトリ」と答える。writeFileSync は何もしない（ディスクを汚さない）。
+// realpathSync は渡されたパスをそのまま返す（シンボリックリンク解決を無効化）。
 vi.mock('fs', async (importOriginal) => {
   const actualFs = await importOriginal<typeof import('fs')>();
   const pathMod = await import('node:path');
@@ -95,6 +111,7 @@ vi.mock('fs', async (importOriginal) => {
   };
 });
 
+// 【補足】ホームディレクトリを /mock/home/user に固定し、実ユーザーの ~/.qwen を読まないようにする。
 vi.mock('os', async (importOriginal) => {
   const actualOs = await importOriginal<typeof os>();
   return {
@@ -109,6 +126,7 @@ vi.mock('read-package-up', () => ({
   ),
 }));
 
+// 【補足】フォルダー信頼の判定を常に「信頼済み」にする（プロジェクト設定が隠されないように）。
 vi.mock('./trustedFolders.js', () => ({
   isWorkspaceTrusted: vi.fn(() => ({ isTrusted: true, source: 'file' })),
 }));
@@ -119,6 +137,8 @@ vi.mock('../utils/exitCli.js', () => ({
   exitCli: vi.fn(),
 }));
 
+// 【補足】core の実体を使いつつ、.env 読み込み（loadEnvironment）を無効化し、ファイルフィルタリングの既定値を固定する。
+// isHeadlessMode を true にして、既定ではヘッドレス（非対話）モードとして動かす。
 vi.mock('@qwen-code/core', async () => {
   const actualServer = await vi.importActual<typeof ServerConfig>(
     '@qwen-code/core',
@@ -143,11 +163,14 @@ vi.mock('@qwen-code/core', async () => {
   };
 });
 
+// 【補足】テストで書き換えるグローバル状態（argv、TTY 判定、環境変数）の元の値を退避しておく。
 const originalArgv = process.argv;
 const originalStdoutIsTTY = process.stdout.isTTY;
 const originalStdinIsTTY = process.stdin.isTTY;
 const originalMcpConfig = process.env[ENV_MCP_CONFIG];
 
+// 【補足】各テスト前に環境変数・fs モック・.mcp.json キャッシュを初期化し、stdin/stdout を TTY（端末）扱いにする。
+// Object.defineProperty は読み取り専用に近いプロパティ（isTTY）を強制的に書き換えるための手段。
 beforeEach(() => {
   delete process.env[ENV_MCP_CONFIG];
   readFileSyncMock.mockReset();
@@ -185,9 +208,11 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+// 【補足】MCP の定義元を CLI 引数・環境変数で制御するテスト群。
 describe('--mcp-config and --strict-mcp-config', () => {
   const cwd = process.cwd();
 
+  // 【補足】CliArgs（CLI 引数の解析結果）の既定値を作り、テストごとに必要な項目だけ上書きするヘルパー。
   function makeArgv(overrides: Partial<CliArgs> = {}): CliArgs {
     return {
       query: undefined,
@@ -217,6 +242,8 @@ describe('--mcp-config and --strict-mcp-config', () => {
     };
   }
 
+  // 【補足】--mcp-config の相対パスは cwd を基準に解決して読み込まれること。strict でなければ設定ファイル由来や
+  // プラグイン由来の MCP も有効のまま（getMcpSettingsSourcesEnabled / getPluginMcpServersEnabled が true）。
   it('should load MCP servers from a single --mcp-config file', async () => {
     const externalServers: Record<string, ServerConfig.MCPServerConfig> = {
       externalServer: {
@@ -246,6 +273,7 @@ describe('--mcp-config and --strict-mcp-config', () => {
     expect(config.getPluginMcpServersEnabled()).toBe(true);
   });
 
+  // 【補足】複数ファイル指定では同名サーバーを後のファイルの定義で丸ごと置き換え、他は合成する。
   it('should merge servers from multiple --mcp-config files (later overrides earlier)', async () => {
     const file1Servers: Record<string, ServerConfig.MCPServerConfig> = {
       serverA: { command: 'cmd-a-v1', trust: false },
@@ -281,7 +309,8 @@ describe('--mcp-config and --strict-mcp-config', () => {
     expect(servers['serverC']?.command).toBe('cmd-c');
   });
 
-  // skip: 现存失败
+  // skip: 现存失败 （訳: skip の理由 = 現時点で失敗しているため）
+  // 【補足】（現在スキップ中）通常モードでは設定ファイルの mcpServers の上に --mcp-config を重ねる、という想定の仕様。
   it.skip('should merge --mcp-config on top of settings mcpServers in normal mode', async () => {
     const settingsServers: Record<string, ServerConfig.MCPServerConfig> = {
       settingsServer: { command: 'from-settings', trust: false },
@@ -318,7 +347,8 @@ describe('--mcp-config and --strict-mcp-config', () => {
     expect(servers['externalOnly']?.command).toBe('ext-only');
   });
 
-  // skip: 现存失败
+  // skip: 现存失败 （訳: skip の理由 = 現時点で失敗しているため）
+  // 【補足】（現在スキップ中）環境変数 ENV_MCP_CONFIG の JSON 文字列を設定ファイルの定義の上に重ねる、という想定の仕様。
   it.skip('should merge ENV_MCP_CONFIG on top of settings mcpServers', async () => {
     const settingsServers: Record<string, ServerConfig.MCPServerConfig> = {
       settingsServer: { command: 'from-settings', trust: false },
@@ -347,6 +377,7 @@ describe('--mcp-config and --strict-mcp-config', () => {
     expect(servers['envOnly']?.command).toBe('env-only');
   });
 
+  // 【補足】ENV_MCP_CONFIG が JSON 文字列でなくファイルパスなら、cwd 基準で解決してそのファイルを読む。
   it('should load ENV_MCP_CONFIG from a JSON file path', async () => {
     const envServers: Record<string, ServerConfig.MCPServerConfig> = {
       envFileServer: { command: 'from-env-file', trust: false },
@@ -366,6 +397,7 @@ describe('--mcp-config and --strict-mcp-config', () => {
     expect(servers['envFileServer']?.command).toBe('from-env-file');
   });
 
+  // 【補足】優先順位: --mcp-config（CLI 引数）＞ ENV_MCP_CONFIG（環境変数）。同名は CLI 側で置き換え、他は合成する。
   it('should let --mcp-config override ENV_MCP_CONFIG', async () => {
     process.env[ENV_MCP_CONFIG] = JSON.stringify({
       mcpServers: {
@@ -395,6 +427,8 @@ describe('--mcp-config and --strict-mcp-config', () => {
     expect(servers['cliOnly']?.command).toBe('cli-only');
   });
 
+  // 【補足】--strict-mcp-config では明示指定（--mcp-config）のサーバーだけを使い、設定ファイル由来・プラグイン由来を無効にする。
+  // 「このファイルに書いたサーバーだけで動かしたい」（CI などの再現性重視）用途を想定。
   it('should ignore settings mcpServers when --strict-mcp-config is used', async () => {
     const settingsServers: Record<string, ServerConfig.MCPServerConfig> = {
       settingsServer: { command: 'from-settings', trust: false },
@@ -430,6 +464,7 @@ describe('--mcp-config and --strict-mcp-config', () => {
     expect(config.getPluginMcpServersEnabled()).toBe(false);
   });
 
+  // 【補足】strict では .mcp.json も読まない。明示指定のサーバーには scope: 'flag'（CLI 引数由来）が付く。
   it('should ignore .mcp.json when --strict-mcp-config is used', async () => {
     const externalServers: Record<string, ServerConfig.MCPServerConfig> = {
       externalServer: { command: 'from-external', trust: false },
@@ -466,6 +501,11 @@ describe('--mcp-config and --strict-mcp-config', () => {
     expect(servers['externalServer']?.scope).toBe('flag');
   });
 
+  // 【補足】strict / allow-plugin の 4 通りの組み合わせで、どの定義元が残るかを表形式で検証する:
+  //   - strict=false: user / project / local / .mcp.json（projectJson）/ 明示指定（external）すべてが残り、各 scope が付く
+  //   - strict=true : 明示指定だけが残る。プラグイン MCP は --allow-plugin-mcp を付けたときだけ有効
+  // '$strictMcpConfig' のような $ 付きの名前は、テスト名にケースの値を埋め込む vitest の書式。
+  // mcpConfig にはファイルパスではなく JSON 文字列を直接渡しており、その形式も受け付けることを兼ねて確認している。
   it.each([
     {
       strictMcpConfig: false,
@@ -552,6 +592,12 @@ describe('--mcp-config and --strict-mcp-config', () => {
     },
   );
 
+  // 【補足】実行モード別のプロジェクト MCP 承認ポリシー（user 設定に承認/拒否リストがある状態）:
+  //   - acp（エディタ連携）: 承認・未承認・拒否を問わずすべて読み込む（承認 UI はクライアント側の責務）【推測】
+  //   - interactive（対話 TUI）: 承認済み（approved）と user 由来だけ。未承認は TUI で確認を求めるため保留
+  //   - headless（非対話）: 拒否（rejected）以外を読み込む（確認できないため、明示拒否のみ除外）
+  // 後半では、ACP クライアントが setDynamicMcpServers() で追加したサーバーが、拒否済みのディスク定義と
+  // 同名でも優先され、scope: 'dynamic' になることを確認する。
   it.each([
     {
       mode: 'acp',
@@ -633,6 +679,9 @@ describe('--mcp-config and --strict-mcp-config', () => {
     },
   );
 
+  // 【補足】製品ごとの McpManager.validateServerConfig() で不正と判定された .mcp.json のサーバーは、
+  // 起動時の読み込み（getDiskMcpServers）・承認待ち一覧（getPendingProjectMcpServers）・
+  // 再読み込み（refreshMcpServersFromDisk）のどの経路でも除外されること。経路ごとに検証漏れがないかの確認。
   it('uses the MCP manager rules for project loading, approval, and refresh', async () => {
     const manager = {
       validateServerConfig: vi.fn((server: { description?: string }) => {
@@ -667,6 +716,11 @@ describe('--mcp-config and --strict-mcp-config', () => {
     expect(manager.validateServerConfig).toHaveBeenCalled();
   });
 
+  // 【補足】refreshMcpServersFromDisk() は Config に紐づいた既存の LoadedSettings を reload() して使い、
+  // 新しい設定オブジェクトを作らないこと（getLoadedSettings() が同じ参照）。結果は:
+  //   - pending: 未承認の .mcp.json サーバー（diskServer）
+  //   - approved: reload 後に user 設定へ追加されたサーバーと、--settings（flag 層）由来のサーバー
+  // flag 層の設定は reload 後も失われないことを確認する。
   it('refreshes MCP using the attached settings and preserves flags', async () => {
     const settings = createLoadedSettings();
     const flag = { mcpServers: { flagServer: { command: 'from-flag' } } };
@@ -702,6 +756,7 @@ describe('--mcp-config and --strict-mcp-config', () => {
     );
   });
 
+  // 【補足】strict + allow-plugin なら、--mcp-config が無くてもエラーにならず、プラグイン MCP だけが有効になる。
   it('allows plugin MCP in strict mode without requiring --mcp-config', async () => {
     const config = await loadCliConfig(
       createLoadedSettings(),
@@ -715,6 +770,8 @@ describe('--mcp-config and --strict-mcp-config', () => {
     expect(config.getPluginMcpServersEnabled()).toBe(true);
   });
 
+  // 【補足】strict モードで再読み込みしても、設定ファイルや .mcp.json などの周辺の定義元（ambient sources）を
+  // 一切読まない（readFileSync が呼ばれない）こと。明示指定のサーバーとホストが追加した dynamic サーバーは保持される。
   it.each([false, true])(
     'should preserve explicit servers and skip ambient sources when strict mode reloads (allow-plugin=%s)',
     async (allowPluginMcp) => {
@@ -772,7 +829,8 @@ describe('--mcp-config and --strict-mcp-config', () => {
     },
   );
 
-  // skip: 现存失败
+  // skip: 现存失败 （訳: skip の理由 = 現時点で失敗しているため）
+  // 【補足】（現在スキップ中）.mcp.json はプロジェクト層として扱い、同名なら local ＞ project ＞ user の優先順位になる想定。
   it.skip('should treat .mcp.json as project-level and keep local settings precedence', async () => {
     const projectMcpJson = {
       mcpServers: {
@@ -820,6 +878,8 @@ describe('--mcp-config and --strict-mcp-config', () => {
     expect(servers['shared']?.command).toBe('from-local-shared');
   });
 
+  // 【補足】--mcp-config のファイルが見つからない・JSON として不正な場合は、loadCliConfig が例外で失敗する
+  // （テスト名の exit は、CLI としては起動を中止するという意味）。
   it('should exit when --mcp-config file is not found', async () => {
     readFileSyncMock.mockImplementation(() => {
       throw new Error('ENOENT: no such file or directory');

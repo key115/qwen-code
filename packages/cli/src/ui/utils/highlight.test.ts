@@ -4,10 +4,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 入力欄（components/InputPrompt.tsx）の色付け表示に使う
+// parseInputForHighlighting()（./highlight.ts）のテスト。入力テキストを
+// default（通常）/ command（/help などのスラッシュコマンド）/ file（@path や @URL 参照）の
+// トークン列に分割する。色付けの範囲は、実際に送信時に解釈するパーサー
+// （hooks/atCommandProcessor.ts の parseAllAtCommands）と一致していなければならず、
+// ずれるとユーザーは「色が付いていない部分は無視される」と誤解してしまう。
+// 第 2 引数は論理行の番号（0 = 先頭行）で、行頭コマンドは先頭行でのみ有効。
 import { describe, it, expect } from 'vitest';
 import { CommandKind, type SlashCommand } from '../commands/types.js';
 import { parseInputForHighlighting } from './highlight.js';
 
+// 【補足】コマンドのメタデータ。最後のテストで「実在し、その位置で使えるコマンドだけ色付けする」
+// ことを確かめるために使う。review はモデルからも呼べる（modelInvocable）スキル、
+// clear は modelInvocable: false の組み込みコマンド。
 const slashCommands: SlashCommand[] = [
   {
     name: 'help',
@@ -70,6 +80,11 @@ describe('parseInputForHighlighting', () => {
   // Must stay in sync with parseAllAtCommands: the parser consumes the whole
   // presigned URL (query string included), so the input box has to paint the
   // same span — a half-highlighted URL reads as "the rest will be dropped".
+  //
+  // 日本語
+  // parseAllAtCommands と同期を保つ必要がある: パーサーは署名付き URL 全体（クエリ文字列含む）を
+  // 読み取るので、入力欄も同じ範囲を色付けしなければならない。URL が途中までしか色付けされないと
+  // 「残りは捨てられる」ように見えてしまう。
   it('should highlight a URL ref through its full query string', () => {
     const url =
       'https://bucket.oss-cn-wulanchabu.aliyuncs.com/dir/%E8%BE%93%E5%87%BA.mp4' +
@@ -81,6 +96,7 @@ describe('parseInputForHighlighting', () => {
     ]);
   });
 
+  // 【補足】URL 末尾の「.」は文の句点であって URL の一部ではない（パーサーも同様に除去する）。
   it('should not paint trailing sentence punctuation of a URL ref', () => {
     const text = '@https://example.com/a.mp4. Explain it';
     expect(parseInputForHighlighting(text, 0)).toEqual([
@@ -92,6 +108,8 @@ describe('parseInputForHighlighting', () => {
   it('should match the URL scheme case-insensitively, like the parser', () => {
     // parseAllAtCommands matches /^https?:\/\//i — an uppercase scheme must
     // not fall back to the narrower filesystem charset and half-paint.
+    // parseAllAtCommands は /^https?:\/\//i（大文字小文字を区別しない）で判定する。大文字のスキームでも
+    // 狭いファイルシステム用の文字集合へフォールバックして途中までしか色付けしない、ということがあってはならない。
     const url = 'HTTPS://example.com/a.mp4?sig=abc%2Fdef';
     expect(parseInputForHighlighting(`@${url} check`, 0)).toEqual([
       { text: `@${url}`, type: 'file' },
@@ -172,6 +190,7 @@ describe('parseInputForHighlighting', () => {
     ]);
   });
 
+  // 【補足】@ ファイル参照は行番号に関係なく、どの行でも色付けされる。
   it('should still highlight a file path on a non-zero line', () => {
     const text = 'some text @path/to/file.txt';
     expect(parseInputForHighlighting(text, 1)).toEqual([
@@ -209,6 +228,8 @@ describe('parseInputForHighlighting', () => {
   it('should paint a URL ref with a backslash-escaped span in full', () => {
     // The parser's escape branch runs for URL refs too, so the highlighter
     // must not split the token at the backslash.
+    // パーサーのエスケープ分岐は URL 参照でも実行されるので、ハイライト側もバックスラッシュの位置で
+    // トークンを分割してはならない（`\ ` はエスケープされた空白として URL の一部になる）。
     const text = 'play @https://host/my\\ video.mp4 now';
     expect(parseInputForHighlighting(text, 0)).toEqual([
       { text: 'play ', type: 'default' },
@@ -217,6 +238,11 @@ describe('parseInputForHighlighting', () => {
     ]);
   });
 
+  // 【補足】メタデータを渡した場合は、実在し、かつその位置で使えるコマンドだけを色付けする。
+  // - /help: 行頭にある登録済みコマンド → command
+  // - /review: 入力途中だが modelInvocable なスキル → command
+  // - /clear: modelInvocable: false のため入力途中では無効 → default
+  // - /missing: 未登録 → default / /usr/bin: パスであってコマンドではない → default
   it('should only highlight valid slash commands when command metadata is provided', () => {
     const text = '/help please /review this /clear and /missing plus /usr/bin';
     expect(parseInputForHighlighting(text, 0, slashCommands)).toEqual([

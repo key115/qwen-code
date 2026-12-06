@@ -8,8 +8,16 @@
 import { describe, expect, it } from 'vitest';
 import { jsonToMarkdown, safeJsonToMarkdown } from './markdownUtils.js';
 
+// 【補足】このファイルの役割: markdownUtils.ts の JSON → Markdown 変換関数のテスト。
+//   - jsonToMarkdown: 任意の JSON 値を、人や LLM が読みやすい Markdown（箇条書き・表）に変換する。
+//     キーの camelCase は「Space Case」（userName → User Name）に整形する。
+//   - safeJsonToMarkdown: 文字列を JSON として解析し、失敗したら元の文字列をそのまま返す安全版。
+// 【推測】ツール結果などの JSON を見やすく表示する用途の汎用ユーティリティ
+// （このパッケージ内では他から直接呼ばれていない）。
+
 describe('markdownUtils', () => {
   describe('jsonToMarkdown', () => {
+    // 【補足】プリミティブ（文字列・数値・真偽値・null・undefined）は文字列化するだけ。
     it('should handle primitives', () => {
       expect(jsonToMarkdown('hello')).toBe('hello');
       expect(jsonToMarkdown(123)).toBe('123');
@@ -35,6 +43,7 @@ describe('markdownUtils', () => {
       expect(jsonToMarkdown({})).toBe('{}');
     });
 
+    // 【補足】入れ子のオブジェクト・配列は 1 段ごとに 2 スペースずつ字下げした箇条書きになる。
     it('should handle nested structures with proper indentation', () => {
       const data = {
         userInfo: {
@@ -54,6 +63,7 @@ describe('markdownUtils', () => {
       );
     });
 
+    // 【補足】同じキー構成のオブジェクトが並ぶ配列は、箇条書きではなく Markdown の表にする。
     it('should render tables for arrays of similar objects with Space Case keys', () => {
       const data = [
         { userId: 1, userName: 'Item 1' },
@@ -65,6 +75,8 @@ describe('markdownUtils', () => {
       );
     });
 
+    // 【補足】表のセル内の特殊文字のエスケープ: '|' は '\|'、'\' は '\\'、改行は空白に置き換え、
+    // 表の列が崩れないようにする（テストコード上は JS 文字列のエスケープも重なるので '\\\\' と見える）。
     it('should handle pipe characters, backslashes, and newlines in table data', () => {
       const data = [
         { colInfo: 'val|ue', otherInfo: 'line\nbreak', pathInfo: 'C:\\test' },
@@ -75,6 +87,7 @@ describe('markdownUtils', () => {
       );
     });
 
+    // 【補足】キー構成が揃っていない配列は表にできないので箇条書きにフォールバックする。
     it('should fallback to lists for arrays with mixed objects', () => {
       const data = [
         { userId: 1, userName: 'Item 1' },
@@ -101,6 +114,7 @@ describe('markdownUtils', () => {
       expect(lines[4]).toBe('  | 2 | B |');
     });
 
+    // 【補足】複数行の文字列は 2 行目以降を字下げし、同じ箇条書き項目の続きとして表示されるようにする。
     it('should indent subsequent lines of multiline strings', () => {
       const data = {
         description: 'Line 1\nLine 2\nLine 3',
@@ -121,6 +135,7 @@ describe('markdownUtils', () => {
       expect(safeJsonToMarkdown(notJson)).toBe(notJson);
     });
 
+    // 【補足】'123' や 'true' は JSON としても正しいので解析されるが、結果の文字列は元と同じになる。
     it('should handle plain strings that look like numbers or booleans but are valid JSON', () => {
       expect(safeJsonToMarkdown('123')).toBe('123');
       expect(safeJsonToMarkdown('true')).toBe('true');

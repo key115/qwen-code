@@ -10,6 +10,12 @@
  *
  * A workflow orchestrates subagents, so the default is to ask; the prompt
  * offers to remember this workflow.
+ *
+ * 日本語
+ * ワークフロー実行の権限チェック。
+ *
+ * ワークフローは複数のサブエージェントを統括するので、既定は ask。プロンプトではこのワークフローを
+ * 記憶する（常に許可する）選択肢を提案する。
  */
 
 import type { ToolCheckContext } from '../../../permissions/manager/decision/index.js';
@@ -21,6 +27,12 @@ import {
 } from '../rule-precedence.js';
 import { workflowPermissionContent } from '../content-checkers.js';
 
+// 【補足】このファイルの役割: Workflow ツールのチェッカーを作る。checker-registry.ts で登録される。
+// 判定手順:
+// 1. 入力からワークフローのキー（name、なければ scriptPath）を取り出す（workflowPermissionContent）
+// 2. キーがあれば `Workflow(<キー>)` 形式のコンテンツルールと完全一致で照合し、一致すればその結果
+// 3. それ以外は ask。キーがあれば「このワークフローを常に許可」の提案を付ける
+//    （キーがなければ記憶すべき対象がないので提案なし）
 export function createWorkflowToolChecker(toolName: string): HostToolChecker {
   return {
     check(

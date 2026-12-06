@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+
+// 【補足】このファイルの役割: ツール結果が「製品として本当の失敗（hard failure）」かを分類する。
+// - LLM には is_error=true として伝えてモデルに自己修正させるエラー（例: パラメータ間違い）でも、
+//   製品のレポート・表示上は「想定内の失敗」なので hard failure ではない、という区別をつける。
+// - 呼び出し元: packages/harness/core/src/tool-executor/streaming/tool-call-runner.ts、
+//   tool-result-conversion.ts、streaming-tool-executor.ts、tool-execution-summary.ts。
 import { ToolErrorType } from './tool-error.js';
 
 /**
@@ -13,6 +19,19 @@ import { ToolErrorType } from './tool-error.js';
  * This intentionally does not change tool execution semantics. A tool result
  * may still be `is_error=true` for model recovery while not being a product
  * hard failure for reporting/display.
+ *
+ * 日本語
+ * Qhub 向けの、ツール結果の hard failure（深刻な失敗）分類。
+ *
+ * これは意図的にツール実行の意味（挙動）を変えない。ツール結果は、モデルが回復できるよう
+ * `is_error=true` のままでありながら、報告・表示の上では製品の hard failure ではない、ということがありうる。
+ *
+ * 【補足】判定ルール:
+ * - false（hard failure ではない）: パラメータ不正・ファイルが見つからない・編集対象なし・権限/ポリシー拒否など、
+ *   モデルの入力やユーザーの判断に起因する「想定内」のエラー。
+ * - READ_CONTENT_FAILURE: 既知の環境要因（pdftoppm 未インストール、バイナリファイル等）なら false、それ以外は true。
+ * - true: 未処理例外・未登録ツール・書き込み失敗・シェル/MCP エラーなど。未知の種別（default）や
+ *   errorType 未指定も安全側に倒して true とする。
  */
 export function isHardToolFailure(
   errorType: ToolErrorType | undefined,
@@ -60,6 +79,11 @@ export function isHardToolFailure(
   }
 }
 
+// 【補足】ツール結果（toolUseResult）に isHardFailure フラグを付けた新しい値を返す。
+// 元の値は書き換えない（スプレッド構文でコピー）。
+// - オブジェクトなら { ...元の値, isHardFailure }
+// - undefined なら { isHardFailure }
+// - それ以外（配列・文字列など）なら { value: 元の値, isHardFailure } に包む
 export function attachIsHardFailure(
   toolUseResult: unknown,
   isHardFailure: boolean,
@@ -85,6 +109,8 @@ export function attachIsHardFailure(
   };
 }
 
+// 【補足】READ_CONTENT_FAILURE のうち、環境やファイル種別に起因する既知の失敗かをメッセージ文言で判定する。
+// 例: PDF 変換ツール（pdftoppm / poppler）が無い、バイナリファイルは読めない、など。
 function isKnownNonHardReadFailure(message: string): boolean {
   const lower = message.toLowerCase();
   return (

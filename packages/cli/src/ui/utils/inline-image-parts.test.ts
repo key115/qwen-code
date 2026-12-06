@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ./inline-image-parts.ts のテスト。モデルの応答やツール結果の
+// Part 配列（@google/genai 形式。text / inlineData / functionResponse などを持つ）から、端末に
+// インライン表示する画像（base64 の inlineData）を取り出す処理を検証する。
+// 1 項目あたりの枚数上限（MAX_INLINE_IMAGES_PER_ITEM）とサイズ上限（MAX_INLINE_IMAGE_ENCODED_LENGTH）を
+// 超えたら表示せず、省略枚数だけを伝えること（巨大画像で端末描画が固まるのを防ぐ）が重要な点。
+// 呼び出し元: hooks/useReactToolScheduler.ts、components/messages/ToolMessage.tsx など。
 import { describe, expect, it } from 'vitest';
 import {
   collectInlineImages,
@@ -14,6 +20,7 @@ import {
 } from './inline-image-parts.js';
 
 describe('collectInlineImages', () => {
+  // 【補足】直下の inlineData から画像を取り出す。表示に不要な displayName は結果に含めない。
   it('extracts an image from a top-level tool response part', () => {
     const image = {
       data: 'aW1hZ2U=',
@@ -27,6 +34,7 @@ describe('collectInlineImages', () => {
     });
   });
 
+  // 【補足】ツール結果（functionResponse）の中にネストした parts の画像も拾う。
   it('extracts an image from nested function response parts', () => {
     const image = {
       data: 'bmVzdGVkLWltYWdl',
@@ -47,6 +55,7 @@ describe('collectInlineImages', () => {
     ).toEqual({ images: [image], omittedImageCount: 0 });
   });
 
+  // 【補足】MIME タイプが image/ でないデータ（text/plain 等）は画像として扱わない。
   it('ignores non-image inline data', () => {
     expect(
       collectInlineImages([
@@ -60,6 +69,7 @@ describe('collectInlineImages', () => {
     ).toEqual({ images: [], omittedImageCount: 0 });
   });
 
+  // 【補足】上限枚数を超えた分は捨て、何枚省略したか（omittedImageCount）を返す。
   it('caps images and reports how many were omitted', () => {
     const images = Array.from(
       { length: MAX_INLINE_IMAGES_PER_ITEM + 2 },
@@ -79,6 +89,7 @@ describe('collectInlineImages', () => {
 });
 
 describe('getInlineImageData', () => {
+  // 【補足】base64 文字列が上限長を 1 文字でも超えたら null（表示しない）。
   it('rejects payloads above the renderer encoded-length limit', () => {
     expect(
       getInlineImageData({
@@ -92,6 +103,8 @@ describe('getInlineImageData', () => {
 });
 
 describe('extractInlineContentRuns', () => {
+  // 【補足】extractInlineContentRuns: テキストと画像を表示順のまま区間（run）に分ける。
+  // 思考（thought: true）のテキストは本文ではないので含めない。
   it('preserves text-image-text order and skips thought parts', () => {
     const image = {
       data: 'aW1hZ2U=',
@@ -112,6 +125,8 @@ describe('extractInlineContentRuns', () => {
     ]);
   });
 
+  // 【補足】上限を超えた画像は、最初に省略が起きた位置に omitted_images（枚数）の印を 1 つ置く。
+  // 後続のテキストの位置関係は保たれる。
   it('caps images and preserves an overflow marker at the first omission', () => {
     const images = Array.from(
       { length: MAX_INLINE_IMAGES_PER_ITEM + 2 },

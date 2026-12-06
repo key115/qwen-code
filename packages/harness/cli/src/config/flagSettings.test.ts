@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: flagSettings.ts のテスト。設定に関わる CLI フラグを、本格的な引数解析
+// （yargs/Commander）より前に argv から直接読み取る「先行解析（eager parse）」関数群を検証する:
+//   - eagerParseSettingSourcesFlag(): `--setting-sources user,project`（読み込む設定層の選択）
+//   - eagerParseSettingsFlag(): `--settings <パス or インライン JSON>`
+//   - loadSettingsFromFlag(): --settings の値を検証して settings.ts の setFlagSettingsInput() に登録する
+// 呼び出し元は qwen.tsx の起動処理（設定を読む前にフラグ設定を確定させる必要があるため先行解析する）。
+// 下の `/// <reference ...>` は TypeScript の三重スラッシュ指令（vitest のグローバル型を読み込む）。
 /// <reference types="vitest/globals" />
 
 import * as fs from 'node:fs';
@@ -20,6 +27,9 @@ vi.mock('./settings.js', () => ({
   setFlagSettingsInput: vi.fn(),
 }));
 
+// 【補足】vi.mock のファクトリーは import より先に実行されるため、そこで使うモック関数は
+// vi.hoisted で同じく先に作っておく必要がある（通常の const だと未初期化エラーになる）。
+// writeToStderr を差し替えて、エラーメッセージの内容をテストで検査できるようにする。
 const { writeToStderrMock } = vi.hoisted(() => ({
   writeToStderrMock: vi.fn(() => true),
 }));
@@ -40,6 +50,9 @@ import {
   loadSettingsFromFlag,
 } from './flagSettings.js';
 
+// 【補足】--setting-sources の解析。複数回指定やカンマ区切りを出現順に連結し、
+// 未指定なら undefined（= 全層を読む）、`--setting-sources=`（空指定）なら [] を返して区別すること、
+// `--` 以降は位置引数なので無視することを確認する。undefined と [] の区別は「何も読まない」指定を可能にするため重要。
 describe('eagerParseSettingSourcesFlag', () => {
   it('collects repeated and comma-separated values in command-line order', () => {
     expect(
@@ -82,6 +95,8 @@ describe('eagerParseSettingSourcesFlag', () => {
   });
 });
 
+// 【補足】--settings の値を、別引数形式・`=` 形式・インライン JSON 文字列のいずれでもそのまま返すこと、
+// 他のフラグが前にあっても見つけられることを確認する。この段階では値の中身は検証しない。
 describe('eagerParseSettingsFlag', () => {
   it('returns the value after --settings', () => {
     expect(
@@ -122,6 +137,8 @@ describe('eagerParseSettingsFlag', () => {
   });
 });
 
+// 【補足】--settings の値を検証・登録する処理のテスト。process.exit を「例外を投げる」モックに差し替え、
+// 不正な入力でプロセスを終了させる経路を、テストランナーを止めずに検出する。
 describe('loadSettingsFromFlag', () => {
   const setFlagInputMock = vi.mocked(setFlagSettingsInput);
   let tmpDir: string;
@@ -144,6 +161,7 @@ describe('loadSettingsFromFlag', () => {
     exitSpy.mockRestore();
   });
 
+  // 【補足】存在するファイルのパスは、絶対パスとして setFlagSettingsInput に登録される（内容はこの時点で読まない）。
   it('accepts a valid file path and registers the resolved absolute path', () => {
     const filePath = path.join(tmpDir, 'settings.json');
     fs.writeFileSync(filePath, JSON.stringify({ ui: { theme: 'dark' } }));
@@ -153,6 +171,7 @@ describe('loadSettingsFromFlag', () => {
     expect(setFlagInputMock).toHaveBeenCalledExactlyOnceWith(filePath);
   });
 
+  // 【補足】ファイルが存在しなければ「Settings file not found」を stderr に出して exit(1)。
   it('exits with error when file does not exist', () => {
     const missing = path.join(tmpDir, 'nope.json');
     expect(() => loadSettingsFromFlag(missing)).toThrow('process.exit called');
@@ -164,6 +183,9 @@ describe('loadSettingsFromFlag', () => {
     expect(stderrOutput).toContain('Settings file not found');
   });
 
+  // 【補足】インライン JSON（コメント付きの JSONC も可）は、パース済みオブジェクトとして登録されること。
+  // 以前の実装では一時ファイルに書き出していた【推測】ため、一時ディレクトリに何も作られないことも確認する。
+  // TMPDIR / TEMP / TMP をすべて差し替えるのは、OS ごとに一時ディレクトリの決め方が違うため。
   it('registers inline JSONC without writing to the temp directory', () => {
     vi.stubEnv('TMPDIR', tmpDir);
     vi.stubEnv('TEMP', tmpDir);
@@ -180,6 +202,7 @@ describe('loadSettingsFromFlag', () => {
     }
   });
 
+  // 【補足】`{` で始まり `}` で終わるのに JSON として不正なら「Invalid JSON」を出して exit(1)。
   it('exits on invalid JSON literal', () => {
     const bad = '{not: "json"}';
     expect(() => loadSettingsFromFlag(bad)).toThrow('process.exit called');
@@ -190,6 +213,9 @@ describe('loadSettingsFromFlag', () => {
     expect(stderrOutput).toContain('Invalid JSON');
   });
 
+  // 【補足】【注意: 実装との差異】テスト名と下のコメントは「中身が配列」のケースを述べているが、
+  // 実際に検証しているのは不正な JSON（'{"foo"}'）で exit すること、および空オブジェクト '{}' が
+  // 受け付けられることの 2 点。配列などの非オブジェクトを拒否する分岐（flagSettings.ts）はここでは通らない。
   it('exits when inline JSON is not an object literal', () => {
     // Starts with { and ends with } but the content is an array
     // (NB: [] wouldn't trigger the json branch so we keep the detection on braces)

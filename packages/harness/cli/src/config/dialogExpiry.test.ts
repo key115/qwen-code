@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: dialogExpiry.ts のテスト。確認ダイアログの自動失効時間を決める
+// resolveDialogTimeoutMs() と、他セッションからのメッセージ承認用の resolvePeerApprovalTimeoutMs() を検証する。
+// 設定 `general.dialogExpiry`（'60s' | '5m' | '10m' | 'never'）と環境変数 ENV_USER_DIALOG_TIMEOUT_MS
+// （ミリ秒での上書き）の優先順位、不正値の無視、'never' の扱いを確認する。
+// テスト名の [AC9] / [AC10] は設計書の受け入れ基準（Acceptance Criteria）番号【推測】。
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ENV_USER_DIALOG_TIMEOUT_MS } from '@qwen-code/core';
 import {
@@ -30,6 +35,7 @@ function makeSettings(values: Record<string, string | undefined> = {}) {
   } as unknown as LoadedSettings;
 }
 
+// 【補足】環境変数を書き換えるテストがあるため、各テスト前に元の値を退避・削除し、後で必ず復元する。
 describe('dialogExpiry', () => {
   let previous: string | undefined;
 
@@ -44,12 +50,14 @@ describe('dialogExpiry', () => {
   });
 
   describe('resolveDialogTimeoutMs', () => {
+    // 【補足】何も設定しなければ既定値（DEFAULT_DIALOG_TIMEOUT_MS = 5 分）。
     it('[AC9] defaults to five minutes', () => {
       expect(resolveDialogTimeoutMs(makeSettings())).toBe(
         DEFAULT_DIALOG_TIMEOUT_MS,
       );
     });
 
+    // 【補足】設定値の文字列がミリ秒に変換されること。60_000 の `_` は数値の桁区切り（Java と同じ書き方）。
     it('[AC9] maps each configured value', () => {
       expect(resolveDialogTimeoutMs(makeSettings({ user: '60s' }))).toBe(60_000);
       expect(resolveDialogTimeoutMs(makeSettings({ user: '5m' }))).toBe(300_000);
@@ -83,16 +91,19 @@ describe('dialogExpiry', () => {
       ).toBe(DEFAULT_DIALOG_TIMEOUT_MS);
     });
 
+    // 【補足】環境変数の上書きは設定ファイルより優先される。
     it('[AC9] lets the env override beat a configured value', () => {
       process.env[ENV_USER_DIALOG_TIMEOUT_MS] = '1234';
       expect(resolveDialogTimeoutMs(makeSettings({ user: '10m' }))).toBe(1234);
     });
 
+    // 【補足】数値として解釈できない環境変数は無視して、設定ファイルの値を使う。
     it('[AC9] ignores a malformed env override', () => {
       process.env[ENV_USER_DIALOG_TIMEOUT_MS] = 'soon';
       expect(resolveDialogTimeoutMs(makeSettings({ user: '60s' }))).toBe(60_000);
     });
 
+    // 【補足】'3h' のような未対応の値は既定値にフォールバックする。
     it('ignores an unrecognized setting value', () => {
       expect(resolveDialogTimeoutMs(makeSettings({ user: '3h' }))).toBe(
         DEFAULT_DIALOG_TIMEOUT_MS,
@@ -100,6 +111,8 @@ describe('dialogExpiry', () => {
     });
   });
 
+  // 【補足】他セッションからの保留メッセージの承認プロンプト用（ui/hooks/usePeerInboundApproval.ts から呼ばれる）。
+  // こちらは「無期限（never / 0）」を許さず既定値に引き戻す（clamp）点が resolveDialogTimeoutMs と異なる。
   describe('resolvePeerApprovalTimeoutMs', () => {
     it('[AC10] clamps never back to the default', () => {
       expect(resolvePeerApprovalTimeoutMs(makeSettings({ user: 'never' }))).toBe(

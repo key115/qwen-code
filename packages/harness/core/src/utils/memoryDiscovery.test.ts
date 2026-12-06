@@ -31,6 +31,19 @@ import {
   _resetConfigHomeDirCache,
 } from './paths.js';
 
+// 【補足】このファイルの役割: memoryDiscovery.ts の総合テスト。
+// memoryDiscovery.ts は LLM のシステムプロンプトに入れる「メモリ（コンテキスト）ファイル」を探す:
+//   - グローバル: ~/<CONFIG_DIR>/AGENTS.md と ~/<CONFIG_DIR>/rules/**/*.md(c)（getGlobalMemoryPaths）
+//   - プロジェクト: 信頼済みルート（trusted root）から Git ルートまで上方向に AGENTS.md を探し、
+//     <CONFIG_DIR>/rules のルールも集める（getEnvironmentMemoryPaths）
+//   - JIT（Just-In-Time）: ツールがサブディレクトリのファイルに触れたとき、その場所の AGENTS.md や
+//     条件付きルール（paths/glob 指定）を後から読み込む（loadJitSubdirectoryMemory）
+// ルールファイルは先頭の frontmatter（--- で囲んだ YAML）で読み込み方を指定できる:
+//   always_on（常時）/ manual（手動）/ model_decision（説明文の索引だけ渡し、LLM が必要時に読む）/ glob（条件付き）。
+// 呼び出し元は context/memoryContextManager.ts、attachments/generators/memory-generators.ts など。
+// ホームディレクトリは一時ディレクトリ配下に差し替え、実ユーザーの設定に触れないようにしている。
+
+// 【補足】os.homedir をモック関数にする（beforeEach で一時ディレクトリを返すよう設定）。
 vi.mock('os', async (importOriginal) => {
   const actualOs = await importOriginal<typeof os>();
   return {
@@ -39,6 +52,8 @@ vi.mock('os', async (importOriginal) => {
   };
 });
 
+// 【補足】paths.js のうち、パス正規化（Windows では小文字化）・ホームディレクトリ・設定ディレクトリの
+// 取得をテスト用に差し替える。その他のエクスポートは本物を使う。
 vi.mock('../utils/paths.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../utils/paths.js')>();
   const pathModule = await import('node:path');
@@ -56,6 +71,7 @@ vi.mock('../utils/paths.js', async (importOriginal) => {
   };
 });
 
+// 【補足】stripFrontmatter: プロンプトに入れる前にファイル先頭の frontmatter だけを取り除く。
 describe('stripFrontmatter', () => {
   it('removes only the leading frontmatter block, preserving the body', () => {
     const input = '---\npaths:\n  - src/x/**\n---\n# Rule\nBody\n';
@@ -69,6 +85,7 @@ describe('stripFrontmatter', () => {
 
   it('does not strip a "---" that is not a leading frontmatter block', () => {
     // A horizontal rule / code-block fence further down must survive.
+    // 本文の途中にある水平線やコードブロックの区切りは残らなければならない。
     const input = '# Rule\n\nSome text\n\n---\n\nMore text\n';
     expect(stripFrontmatter(input)).toBe(input);
   });
@@ -79,13 +96,17 @@ describe('stripFrontmatter', () => {
   });
 });
 
+// 【補足】ルールの frontmatter の解釈（いつ読み込むか＝trigger）を検証する。
 describe('rule frontmatter metadata', () => {
+  // 【補足】frontmatter が無いルールは常時読み込み（always_on）。
   it('treats missing routing frontmatter as always-on', () => {
     expect(extractRuleFrontmatterMetadata('# Rule\nBody\n')).toEqual({
       trigger: 'always_on',
     });
   });
 
+  // 【補足】デスクトップ版との互換フィールド: 'trigger: always_on/manual' と、
+  // 他ツール由来の 'alwaysApply: true/false' の両方の書き方を受け付ける。
   it('supports desktop always-on and manual compatibility fields', () => {
     expect(
       extractRuleFrontmatterMetadata('---\ntrigger: always_on\n---\nBody\n'),
@@ -101,6 +122,8 @@ describe('rule frontmatter metadata', () => {
     ).toEqual({ trigger: 'manual' });
   });
 
+  // 【補足】model_decision は LLM が説明文を見て読むか判断する方式なので、description が必須。
+  // description が無ければ判断材料がないため manual（自動では読まない）に格下げされる。
   it('requires trigger and description for model-decision rules', () => {
     expect(
       extractRuleFrontmatterMetadata(
@@ -118,6 +141,8 @@ describe('rule frontmatter metadata', () => {
     ).toEqual({ trigger: 'manual' });
   });
 
+  // 【補足】条件付きルールの対象パス指定: 新形式 'trigger: glob' + 'glob:' と旧形式 'paths:' の両方。
+  // 'docs/**' が 'docs' に正規化されている点に注意（末尾の '/**' はディレクトリ指定として扱われる）。
   it('supports desktop glob rules and legacy paths rules', () => {
     expect(
       extractFrontmatterGlobs(
@@ -134,6 +159,7 @@ describe('memoryDiscovery', () => {
   let testRootDir: string;
   let homedir: string;
 
+  // 【補足】ディレクトリ・ファイルを作り、比較しやすいよう正規化済みのパスを返す補助関数。
   async function createEmptyDir(fullPath: string) {
     await fsPromises.mkdir(fullPath, { recursive: true });
     return normalizePath(fullPath);
@@ -154,9 +180,12 @@ describe('memoryDiscovery', () => {
 
     vi.resetAllMocks();
     // Set environment variables to indicate test environment
+    // テスト環境であることを示す環境変数を設定する
     vi.stubEnv('NODE_ENV', 'test');
     vi.stubEnv('VITEST', 'true');
 
+    // 【補足】一時ディレクトリ配下の userhome を「ホームディレクトリ」として、os.homedir・
+    // paths.homedir・getConfigHomeDir（~/<CONFIG_DIR>）がすべてそこを指すようにする。
     homedir = await createEmptyDir(path.join(testRootDir, 'userhome'));
     vi.mocked(os.homedir).mockReturnValue(homedir);
     vi.mocked(pathsHomedir).mockReturnValue(homedir);
@@ -169,6 +198,10 @@ describe('memoryDiscovery', () => {
     vi.unstubAllEnvs();
     // Clean up the temporary directory to prevent resource leaks.
     // Use maxRetries option for robust cleanup without race conditions
+    //
+    // 日本語
+    // リソースリークを防ぐため一時ディレクトリを削除する。
+    // 競合状態（race condition）に強い後片付けのため maxRetries オプションを使う。
     await fsPromises.rm(testRootDir, {
       recursive: true,
       force: true,
@@ -177,6 +210,7 @@ describe('memoryDiscovery', () => {
     });
   });
 
+  // 【補足】ユーザー全体（グローバル）のメモリファイルとルールの探索。
   describe('getGlobalMemoryPaths', () => {
     it('should find global memory file if it exists', async () => {
       const globalMemoryFile = await createTestFile(
@@ -207,6 +241,8 @@ describe('memoryDiscovery', () => {
       expect(result).toContain(ruleFile);
     });
 
+    // 【補足】ルールとして扱うのは拡張子 .md と .mdc のみ（サブディレクトリも再帰的に探索）。
+    // .bak のようなバックアップや、紛らわしい .mdcx、.txt は除外する。
     it('should discover .md and .mdc rules but exclude backups and other file types', async () => {
       const rulesDir = path.join(homedir, CONFIG_DIR, 'rules');
       const markdownRule = await createTestFile(
@@ -250,6 +286,7 @@ describe('memoryDiscovery', () => {
       },
     );
 
+    // 【補足】manual のルールは起動時に先読み（eager load）しない。
     it.each(['md', 'mdc'])(
       'should not eagerly load manual user-scope rules (.%s)',
       async (extension) => {
@@ -278,9 +315,13 @@ describe('memoryDiscovery', () => {
       const result = await getGlobalMemoryPaths();
 
       // Conditional rules load on demand via JIT, not at startup.
+      // 条件付きルールは起動時ではなく、JIT で必要になったときに読み込まれる。
       expect(result).not.toContain(condRule);
     });
 
+    // 【補足】model_decision ルールは本文をプロンプトに入れず、「ファイルパス＋説明文」の索引だけを
+    // renderModelDecisionRuleEntries で文字列化して渡す。LLM は必要と判断したら Read ツールで本文を読む。
+    // 本文（'Prefer narrow handlers.'）が索引に含まれないことで、トークンの節約を確認している。
     it.each(['md', 'mdc'])(
       'should expose model-decision user rules via an index only (.%s)',
       async (extension) => {
@@ -314,9 +355,13 @@ describe('memoryDiscovery', () => {
     );
   });
 
+  // 【補足】プロジェクト（作業ディレクトリ周辺）のメモリファイル探索。
   describe('getEnvironmentMemoryPaths', () => {
+    // 【補足】信頼済みルート（srcDir）から上へ向かって探索し、Git ルート（repo）で止まる。
+    // Git ルートより上（parent）の AGENTS.md は別プロジェクトの可能性があるので読まない。
     it('should traverse upward from trusted root to git root', async () => {
       // Setup: /temp/parent/repo/.git
+      // 準備: /temp/parent/repo/.git の構造を作る
       const parentDir = await createEmptyDir(path.join(testRootDir, 'parent'));
       const repoDir = await createEmptyDir(path.join(parentDir, 'repo'));
       await createEmptyDir(path.join(repoDir, '.git'));
@@ -337,6 +382,8 @@ describe('memoryDiscovery', () => {
 
       // Trust srcDir. Should load srcFile AND repoFile (git root),
       // but NOT parentFile (above git root).
+      // srcDir を信頼する。srcFile と repoFile（Git ルート）は読み込むが、
+      // parentFile（Git ルートより上）は読み込まないはず。
       const result = await getEnvironmentMemoryPaths([srcDir]);
 
       expect(result.project).toHaveLength(2);
@@ -344,8 +391,11 @@ describe('memoryDiscovery', () => {
       expect(result.project).toContain(srcFile);
     });
 
+    // 【補足】.git がどこにも無い場合は、信頼済みルート自身が探索の上限（ceiling）になる。
+    // ホームディレクトリまで遡って無関係な AGENTS.md を拾うのを防ぐ。
     it('should fall back to trusted root as ceiling when no .git exists', async () => {
       // Setup: /homedir/docs/notes (no .git anywhere)
+      // 準備: /homedir/docs/notes（どこにも .git が無い）
       const docsDir = await createEmptyDir(path.join(homedir, 'docs'));
       const notesDir = await createEmptyDir(path.join(docsDir, 'notes'));
 
@@ -360,10 +410,14 @@ describe('memoryDiscovery', () => {
 
       // No .git, so ceiling falls back to the trusted root itself.
       // notesDir has no GEMINI.md and won't traverse up to docsDir.
+      // .git が無いので、上限は信頼済みルート自身にフォールバックする。
+      // notesDir には GEMINI.md が無く、docsDir までは遡らない。
+      // 【補足】コメント中の GEMINI.md は移植元の名残で、ここでは DEFAULT_CONTEXT_FILENAME（AGENTS.md 等）を指す。
       const resultNotes = await getEnvironmentMemoryPaths([notesDir]);
       expect(resultNotes.project).toHaveLength(0);
 
       // docsDir has a GEMINI.md at the trusted root itself, so it's found.
+      // docsDir は信頼済みルート自身に GEMINI.md があるので見つかる。
       const resultDocs = await getEnvironmentMemoryPaths([docsDir]);
       expect(resultDocs.project).toHaveLength(1);
       expect(resultDocs.project[0]).toBe(docsFile);
@@ -379,6 +433,7 @@ describe('memoryDiscovery', () => {
       );
 
       // Trust repoDir twice.
+      // repoDir を 2 回信頼する（同じファイルを二重にプロンプトへ入れないことの確認）。
       const result = await getEnvironmentMemoryPaths([repoDir, repoDir]);
 
       expect(result.project).toHaveLength(1);
@@ -390,6 +445,7 @@ describe('memoryDiscovery', () => {
         path.join(testRootDir, 'worktree_repo'),
       );
       // .git as a file, like in submodules and worktrees
+      // サブモジュールやワークツリーのように、.git をファイルとして作る
       await createTestFile(
         path.join(repoDir, '.git'),
         'gitdir: /some/other/path/.git/worktrees/worktree_repo',
@@ -406,6 +462,7 @@ describe('memoryDiscovery', () => {
       );
 
       // Trust srcDir. Should traverse up to repoDir (git root via .git file).
+      // srcDir を信頼する。.git ファイルで判定された Git ルート（repoDir）まで遡るはず。
       const result = await getEnvironmentMemoryPaths([srcDir]);
 
       expect(result.project).toHaveLength(2);
@@ -437,10 +494,15 @@ describe('memoryDiscovery', () => {
       // Verify order: PRIMARY should come before SECONDARY because they are
       // sorted by path and PRIMARY.md comes before SECONDARY.md alphabetically
       // if in same dir.
+      // 順序の確認: パスでソートされるため、同じディレクトリなら PRIMARY.md が
+      // アルファベット順で SECONDARY.md より先に来るはず。
+      // 【補足】第 2 引数でコンテキストファイル名を複数指定できる（設定 context.fileName が配列の場合）。
       expect(result.project[0]).toBe(primaryFile);
       expect(result.project[1]).toBe(secondaryFile);
     });
 
+    // 【補足】<repo>/<CONFIG_DIR>/rules 配下の無条件ルール（サブディレクトリや .mdc を含む）を読み込む。
+    // ルールは project 側に入り、local（AGENTS.local.md 等の個人用）には入らない。
     it('should load unconditional project rules from config rules directories', async () => {
       const repoDir = await createEmptyDir(path.join(testRootDir, 'rules_repo'));
       await createEmptyDir(path.join(repoDir, '.git'));
@@ -473,6 +535,7 @@ describe('memoryDiscovery', () => {
       expect(result.local).toHaveLength(0);
     });
 
+    // 【補足】paths 指定の条件付きルールは起動時には読まず、対象ファイルに触れたときに JIT で読む。
     it('should not eagerly load project rules with paths frontmatter', async () => {
       const repoDir = await createEmptyDir(
         path.join(testRootDir, 'conditional_rules_repo'),
@@ -495,6 +558,7 @@ describe('memoryDiscovery', () => {
       expect(result.project).not.toContain(conditionalRule);
     });
 
+    // 【補足】グローバルと同じ trigger の解釈がプロジェクトのルールにも適用されること。
     it('should apply desktop always-on and manual triggers to project rules', async () => {
       const repoDir = await createEmptyDir(
         path.join(testRootDir, 'desktop_rules_repo'),
@@ -527,6 +591,8 @@ describe('memoryDiscovery', () => {
       expect(result.project).not.toContain(alwaysApplyFalseRule);
     });
 
+    // 【補足】プロジェクトの model_decision ルールも本文は読み込まず、
+    // getEnvironmentModelDecisionRuleEntries で索引（パス＋説明）だけを返す。
     it('should expose model-decision project rules via an index only', async () => {
       const repoDir = await createEmptyDir(
         path.join(testRootDir, 'model_decision_rules_repo'),
@@ -559,7 +625,13 @@ describe('memoryDiscovery', () => {
     });
   });
 
+  // 【補足】loadJitSubdirectoryMemory(targetFile, trustedRoots, alreadyLoaded):
+  // ツールがファイル（targetFile）にアクセスしたときに、そのファイルに関係するメモリ
+  // （サブディレクトリの AGENTS.md、paths/glob が一致する条件付きルール）を後から読み込む。
+  // alreadyLoaded は既に読み込み済みのパスの Set で、重複読み込みを防ぐ。
+  // 戻り値の files は { path, content } の配列で、内容はプロンプトに追加される。
   describe('loadJitSubdirectoryMemory', () => {
+    // 【補足】信頼済みルート内のファイルに触れると、そのサブディレクトリの AGENTS.md が読み込まれる。
     it('should load JIT memory when target is inside a trusted root', async () => {
       const rootDir = await createEmptyDir(path.join(testRootDir, 'jit_root'));
       await createEmptyDir(path.join(rootDir, '.git'));
@@ -589,11 +661,15 @@ describe('memoryDiscovery', () => {
       const targetFile = path.join(subDir, 'target.ts');
 
       // Glob base for user rules is the trusted root, so `subdir/**` matches.
+      // ユーザールールの glob の基準は信頼済みルートなので、`subdir/**` が一致する。
+      // 【補足】ユーザー（グローバル）ルールはホームディレクトリにあるが、パターンは
+      // 「現在のプロジェクトのルートからの相対パス」として評価される。
       const userRule = await createTestFile(
         path.join(homedir, CONFIG_DIR, 'rules', 'subdir-rule.md'),
         '---\npaths:\n  - subdir/**\n---\n# Subdir Rule\n',
       );
       // A non-matching user rule must NOT load.
+      // 一致しないユーザールールは読み込んではならない。
       const otherRule = await createTestFile(
         path.join(homedir, CONFIG_DIR, 'rules', 'other-rule.md'),
         '---\npaths:\n  - nope/**\n---\n# Other\n',
@@ -610,6 +686,11 @@ describe('memoryDiscovery', () => {
       expect(paths).not.toContain(otherRule);
     });
 
+    // 【補足】新形式 'trigger: glob' のユーザールールについて次を確認する:
+    //   1. .ts ファイルに触れると読み込まれ、内容は frontmatter を除いた本文になる
+    //   2. manual ルールは JIT でも読み込まれない
+    //   3. 起動時（getGlobalMemoryPaths）には読み込まれない
+    //   4. 一致しない .js ファイルでは読み込まれない
     it.each(['md', 'mdc'])(
       'should load a matching desktop glob user-scope rule on demand (.%s)',
       async (extension) => {
@@ -659,6 +740,7 @@ describe('memoryDiscovery', () => {
       },
     );
 
+    // 【補足】'trigger: glob' なのに glob: が無い不完全なルールは、どのファイルにも一致させない。
     it('should ignore incomplete desktop glob user rules', async () => {
       const rootDir = await createEmptyDir(
         path.join(testRootDir, 'jit_incomplete_desktop_user_root'),
@@ -680,6 +762,8 @@ describe('memoryDiscovery', () => {
       expect(result.files.map((f) => f.path)).not.toContain(incompleteRule);
     });
 
+    // 【補足】信頼済みルート外のファイルに触れても、その場所の AGENTS.md は読まない。
+    // 信頼していないディレクトリの指示がプロンプトに混入する（プロンプトインジェクション）のを防ぐ。
     it('should skip JIT memory when target is outside trusted roots', async () => {
       const trustedRoot = await createEmptyDir(
         path.join(testRootDir, 'trusted'),
@@ -719,6 +803,7 @@ describe('memoryDiscovery', () => {
       );
 
       // Simulate root memory already loaded (e.g., by loadEnvironmentMemory)
+      // ルートのメモリが既に読み込み済み（例: loadEnvironmentMemory による）である状況を模擬する
       const alreadyLoaded = new Set([rootMemory]);
 
       const result = await loadJitSubdirectoryMemory(

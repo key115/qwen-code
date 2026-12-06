@@ -11,6 +11,12 @@
  * The input carries `file_path`. The judgement itself is the read-shaped flow
  * shared with Glob and Grep (`file-check-flow.ts`); each tool keeps its own
  * entry so every checker is a standalone file.
+ *
+ * 日本語
+ * Read ツールの権限チェック。
+ *
+ * 入力は `file_path` を持つ。判定そのものは Glob・Grep と共通の読み取り型の流れ
+ * （`file-check-flow.ts`）を使う。各ツールは独立したファイルとして自分のエントリーを持つ。
  */
 
 import { checkReadToolInput, logCheckedPaths } from '../file-check-flow.js';
@@ -21,6 +27,9 @@ import {
   type InternalPathDeps,
 } from '../../filesystem-permissions/internal-path-deps.js';
 
+// 【補足】このファイルの役割: Read ツールのチェッカーを作る。checker-registry.ts で登録されるほか、
+// fork-restrictions.ts（フォーク用の制限付き表）でも再利用される。内部パス情報（internalPaths）が
+// コンテキストになければ deps から補い、判定根拠をログに出してから checkReadToolInput() に委ねる。
 export function createReadToolChecker(
   deps: InternalPathDeps = qwenInternalPathDeps,
 ): HostToolChecker {
@@ -42,4 +51,5 @@ export function createReadToolChecker(
     },
   };
 }
+// 【補足】既定の依存で作った共有インスタンス。
 export const readToolChecker = createReadToolChecker();

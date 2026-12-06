@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: commands/plugins/uninstall.ts の handleUninstall() / createUninstallCommand()
+// （`qwen plugins uninstall <プラグイン>`、別名 remove/rm）を検証するユニットテスト。
+// 実際の削除は core の uninstallPluginForCommand に委ねており、それをモックして CLI 層の
+// 出力形式（--json / 通常）、オプションの受け渡し（keepData・scope）、エラー時の終了処理を確認する。
+// 結果の reverseDependents は「このプラグインに依存している他プラグイン」、fullyRemoved は
+// 完全に削除できたか（依存されているため一部残った場合は false）を表す【推測】。
 import {
   afterEach,
   beforeEach,
@@ -15,6 +21,7 @@ import {
   vi,
 } from 'vitest';
 
+// 【補足】vi.hoisted で作るモックを vi.mock ファクトリーとテスト本体で共有する（install.test.ts と同じ構成）。
 const coreMocks = vi.hoisted(() => ({
   getErrorMessage: (err: unknown) =>
     err instanceof Error ? err.message : String(err),
@@ -26,6 +33,8 @@ vi.mock('@qwen-code/core', () => ({
   sessionLogger: coreMocks.sessionLogger,
 }));
 
+// 【補足】プラグイン管理 API のモック。`[] as string[]` は空配列に型を付ける書き方
+// （何も書かないと never[] と推論され、後で文字列を入れられないため）。
 const sharedMocks = vi.hoisted(() => ({
   uninstallPluginForCommand: vi.fn(async () => ({
     message: 'Plugin uninstalled successfully.',
@@ -59,6 +68,7 @@ describe('plugins uninstall command', () => {
   let stderrWriteSpy: MockInstance<typeof process.stderr.write>;
   let exitSpy: MockInstance<typeof process.exit>;
 
+  // 【補足】既定の成功結果を再設定し、stdout / stderr / process.exit をスパイで捕捉する。
   beforeEach(() => {
     vi.clearAllMocks();
     sharedMocks.uninstallPluginForCommand.mockResolvedValue({
@@ -90,7 +100,9 @@ describe('plugins uninstall command', () => {
     expect(cmd.name()).toBe('uninstall');
   });
 
+  // 【補足】--json 指定時の機械可読な出力の契約を検証する。
   describe('--json flag', () => {
+    // 【補足】成功時は { ok, pluginId, fullyRemoved, reverseDependents } を出す（message は含めない）。
     it('outputs structured JSON on success', async () => {
       await handleUninstall({ plugin: 'test-plugin', scope: 'user', json: true });
 
@@ -107,6 +119,7 @@ describe('plugins uninstall command', () => {
       });
     });
 
+    // 【補足】JSON モードでは進捗文言を出さず、stdout を純粋な JSON に保つ。
     it('suppresses progress message', async () => {
       await handleUninstall({ plugin: 'test-plugin', scope: 'user', json: true });
 
@@ -116,6 +129,7 @@ describe('plugins uninstall command', () => {
       );
     });
 
+    // 【補足】--keep-data（プラグインのデータを残す）オプションが core にそのまま渡ること。
     it('passes keepData to shared function', async () => {
       await handleUninstall({
         plugin: 'test-plugin',
@@ -129,6 +143,7 @@ describe('plugins uninstall command', () => {
       );
     });
 
+    // 【補足】失敗時は { error: true, code, message } を出して終了コード 1 にすること。
     it('outputs structured JSON error on failure', async () => {
       sharedMocks.uninstallPluginForCommand.mockRejectedValueOnce(
         new Error('Plugin is not installed'),
@@ -152,6 +167,7 @@ describe('plugins uninstall command', () => {
       expect(exitSpy).toHaveBeenCalledWith(1);
     });
 
+    // 【補足】依存しているプラグインがある場合、その一覧と fullyRemoved: false が JSON に反映されること。
     it('includes reverse dependents when present', async () => {
       sharedMocks.uninstallPluginForCommand.mockResolvedValueOnce({
         message: 'Uninstalled.',
@@ -171,6 +187,7 @@ describe('plugins uninstall command', () => {
       expect(parsed.fullyRemoved).toBe(false);
     });
 
+    // 【補足】失敗理由を発生元 'plugins.uninstall' 付きでセッションログに記録すること。
     it('sets exit context on error', async () => {
       sharedMocks.uninstallPluginForCommand.mockRejectedValueOnce(
         new Error('fail'),
@@ -188,6 +205,7 @@ describe('plugins uninstall command', () => {
     });
   });
 
+  // 【補足】local など user 以外のスコープも core にそのまま渡されること。
   it('accepts non-user scope', async () => {
     await handleUninstall({ plugin: 'test-plugin', scope: 'local', json: true });
 
@@ -196,6 +214,7 @@ describe('plugins uninstall command', () => {
     );
   });
 
+  // 【補足】人が読む通常モードの出力（進捗はプラグイン名とスコープを含む、成功は stdout、失敗は stderr）。
   describe('non-json mode (default)', () => {
     it('shows progress message', async () => {
       await handleUninstall({ plugin: 'test-plugin', scope: 'user' });

@@ -10,6 +10,15 @@
  *
  * Reaches outside the session and has no finer key than its own name: asks
  * once, and the prompt offers to allow the tool from then on.
+ *
+ * 日本語
+ * Web 検索の権限チェック。
+ *
+ * セッションの外に作用し、ツール名より細かいキーを持たない: 一度確認を求め、プロンプトでは
+ * 以後このツールを許可する選択肢を提案する。
+ *
+ * 【補足】このファイルの役割: WebSearch ツール用のチェッカーを askWithSelfAllowChecker()
+ * （rule-precedence.ts）で作る。checker-registry.ts で登録される。
  */
 
 import {

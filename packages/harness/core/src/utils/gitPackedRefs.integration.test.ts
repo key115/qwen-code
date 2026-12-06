@@ -14,6 +14,28 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
+// 【補足】このファイルの役割: gitUtils.ts の readGitHead()（git コマンドを起動せずに .git/HEAD・loose refs・
+// packed-refs ファイルを直接読んで現在のブランチ名とコミットを得る関数。agents/run-agent.ts や
+// services/worktreeService.ts から使われる）の、ファイルディスクリプタ（fd）管理の結合テスト。
+// packed-refs はストリームで読み、目的の ref が見つかった時点で読み取りを打ち切る。このとき
+//   - 途中で打ち切っても、中断（AbortSignal）されても、タイムアウトしても fd が必ず 1 回だけ閉じられること
+//   - 二重 close による Node.js の警告や、ネイティブ層のクラッシュが起きないこと
+// を 6 つのモードで確認する:
+//   early-match（先頭で一致）/ end-match（末尾で一致）/ missing-ref（見つからない）/
+//   abort（読み取り中に中断）/ preabort（ストリーム開始前に中断）/ timeout（ストリーム開始前にタイムアウト）
+// 仕組み:
+//   1. beforeAll で、readGitHead を呼ぶ Worker スクリプトを esbuild でバンドルし一時ディレクトリに出力する。
+//      下の文字列（stdin.contents）がその Worker のソースで、ReadStream.emit や FileHandle.stat を差し替えて
+//      中断・タイムアウトを「正確なタイミング」で起こす（タイマー任せの競合を避けるため）
+//   2. 各テストで別の Node プロセスを起動し、その中の Worker スレッドで実行する（二重 close がプロセスを
+//      落としてもテストランナーを巻き込まないよう隔離するため）
+//   3. Worker から結果（heads、警告、開いたままのハンドル数など）を JSON で受け取り、期待値と比較する
+// ※ 文字列内の英語コメントは実行されるコードの一部（テンプレートリテラル）なので、ここでは訳を付けない。
+// 主な英文の意味: 「最初のチャンク到着時に中断（ディスク I/O とタイマーを競わせない）」
+// 「この fixture で 1 チャンクを超えるのは packed-refs だけなので HEAD の読み取りには影響させない」
+// 「タイムアウト検出後に stat を完了させる（固定のディスク遅延を仮定しない）」
+// 「probe のタイマーは unref 済みなので、差し替えた stat が保留中も Worker を生かしておく」
+
 const execFileAsync = promisify(execFile);
 
 describe('packed-refs descriptor lifecycle in a Node Worker', () => {
@@ -119,6 +141,8 @@ describe('packed-refs descriptor lifecycle in a Node Worker', () => {
     async (mode) => {
       const worktreeRoot = path.join(root, mode);
       const gitDir = path.join(worktreeRoot, '.git');
+      // 【補足】テスト用の .git を手作りする。HEAD は refs/heads/main を指し、packed-refs には無関係な ref を
+      // 100 行（1 チャンク＝1024 バイト超になる量）並べ、モードに応じて main の行を先頭／末尾に置くか、置かない。
       const commit = 'b'.repeat(40);
       const otherRefs = Array.from(
         { length: 100 },
@@ -134,6 +158,9 @@ describe('packed-refs descriptor lifecycle in a Node Worker', () => {
       );
 
       // A native double close can terminate the process; isolate it from the test runner.
+      // ネイティブ層での二重 close はプロセスごと落とすことがあるので、テストランナーから隔離して実行する。
+      // 【補足】`node -e <スクリプト> <worker.cjs> <workerData の JSON>` で子プロセスを起動し、
+      // その中で Worker を作って結果を標準出力に JSON で書き出させる。
       const { stdout, stderr } = await execFileAsync(
         process.execPath,
         [
@@ -175,6 +202,10 @@ describe('packed-refs descriptor lifecycle in a Node Worker', () => {
         ],
         { timeout: 10_000 },
       );
+      // 【補足】期待値: timeout / 中断系はエラーメッセージ、それ以外は ref とブランチ名（missing-ref ならコミットなし）。
+      // 通常モードでは readGitHead を 2 回並行に呼んで同じ結果になること、preabort / timeout は 1 回だけ呼ぶ。
+      // どのモードでも 警告 0 件・開いたままのハンドル 0 件・終了コード 0 で、stderr に二重 close の
+      // エラー（'closed but not opened in unmanaged mode'）が出ないことを確認する。
       const head =
         mode === 'timeout'
           ? { error: 'Git metadata probe exceeded 1000ms' }

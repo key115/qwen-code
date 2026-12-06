@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Hosted Harness セッションで、チャネル（メール等の外部メッセージ）や
+// PR 監視（pr_event）といった「ウェイクポンプ所有」の入力のターンが、ツール実行途中で中断（パーク）した後の
+// 回復動作を検証する結合テスト。
+// ウェイクポンプ（HostedMonitorWakeScheduler, hosted-monitor-wake.ts）は、ユーザー以外の契機の入力を
+// ターンとして順番に実行する仕組みで、ターン実行は createMonitorWakeRunTurn（hosted-monitor-wake-turn.ts）、
+// クラッシュ後の回復は hosted-harness-session/wake-recovery.ts が担う。
+// 主な観点:
+//   1. パークしたチャネルターンを、Broker（外部ワークスペース）で実行停止を確認したうえで cancelled に決着させること
+//   2. 一時障害では「ブロック状態に固定（latch）」せず再試行すること、検証できないものを決着済みと偽らないこと
+//   3. Runtime の後片付け義務（cleanup debt）を、元の所有者への解放が成功するまで保持すること
+//   4. チャネル操作ルート（/channels/operations）のエラー分類（503 と 400 の区別）
 import {
   BOOT_ID,
   SESSION_ID,
@@ -48,6 +59,7 @@ import * as stdio from '../utils/stdioHelpers.js';
 import { HostedMonitorWakeScheduler } from './hosted-monitor-wake.js';
 import { createMonitorWakeRunTurn } from './hosted-monitor-wake-turn.js';
 
+// 【補足】describe 名は他の分割テストファイルと共通。useHostedTextSession() が共通の前後処理を登録する。
 describe('Hosted Harness no-tool session', () => {
   useHostedTextSession();
 
@@ -57,6 +69,19 @@ describe('Hosted Harness no-tool session', () => {
    * and the transient-retry witnesses. `inputSource` selects which wake
    * source owns the parked turn — channel by default, pr_event for the
    * PR-watch load-gate witness.
+   *
+   * 日本語
+   * ポンプ所有のターンが write_file の途中で死に、await_runtime チェックポイントと
+   * file_history.pendingTurn が残った状態を事前に書き込む。アタッチ時の回復と、一時障害時の再試行の
+   * 両方の検証（witness）で共有する。`inputSource` はパークしたターンを所有するウェイクソースを選ぶ —
+   * 既定はチャネル、PR 監視のロードゲート検証では pr_event。
+   *
+   * 【補足】その他の引数:
+   *   - cleanupDebt: Runtime の後片付け義務（hosted.cleanup）も記録しておく
+   *   - previousPromptId: 先行する完了済みユーザーターンを 1 つ書いておく（別の後片付け所有者を作るため）
+   *   - interruption: 'runtime' = ツール実行中に中断 / 'queued' = 入力を投入しただけで未実行 /
+   *     'approval' = ツール承認待ち（permission）で停止
+   * 戻り値はパークしたターンの ID。サーバー起動前に Session Store（ローカル JSONL）へ直接書き込む。
    */
   async function prewriteChannelWriteInterruption(
     cleanupDebt = false,
@@ -110,6 +135,7 @@ describe('Hosted Harness no-tool session', () => {
         createdBy: 'hosted-harness',
       },
     });
+    // 【補足】チャネル入力を一意に識別する情報。channelInputId() がこれから決定的な入力 ID を作る。
     const channelIdentity = {
       tenantId: 'tenant',
       channelInstanceId: 'mail-1',
@@ -131,6 +157,7 @@ describe('Hosted Harness no-tool session', () => {
         key,
       );
 
+      // 【補足】previousPromptId 指定時: 完了済みのユーザーターン（入力受理 + completed の turn_result 記録）を先に書く。
       if (previousPromptId) {
         const content = Buffer.from(
           JSON.stringify([{ type: 'text', text: 'prior completed turn' }]),
@@ -174,6 +201,7 @@ describe('Hosted Harness no-tool session', () => {
           },
         } as ChatRecord);
       }
+      // 【補足】入力ソースに応じて、PR 監視イベント（CI 失敗）か、メールチャネルの受信メッセージを投入する。
       if (inputSource === 'pr_event') {
         await submitPrEventInput(managed, key, {
           inputId: channelTurn,
@@ -215,9 +243,11 @@ describe('Hosted Harness no-tool session', () => {
           replyContext: { parent: '<a@example.com>', references: [] },
         });
       }
+      // 【補足】'queued' は入力をキューに積んだだけで終了（ターンは開始していない）。
       if (interruption === 'queued') return channelTurn;
       // The wake turn began — its user record is minted — and died inside
       // write_file before the tool result arrived.
+      // ウェイクターンは始まり（user 記録が作られ）、ツール結果が届く前に write_file の中で死んだ。
       await managed.sink.write({
         uuid: `${channelTurn}:user`,
         parentUuid: null,
@@ -229,8 +259,10 @@ describe('Hosted Harness no-tool session', () => {
         daemonPromptId: channelTurn,
         message: { role: 'user', parts: [{ text: 'write deploy.txt' }] },
       } as ChatRecord);
+      // 【補足】ハーネスの実行権（activation）を確保し、以降のハーネス記録を書けるようにする。
       const harness = createManagedHarnessHandle(managed);
       await harness.ensureRunnable();
+      // 【補足】'approval': write_file のツール承認要求（allow / deny の選択肢）を永続待機として記録して終了する。
       if (interruption === 'approval') {
         const requestId = 'channel-recovery-approval';
         const invocationRef = await resources.publish(
@@ -273,6 +305,7 @@ describe('Hosted Harness no-tool session', () => {
         );
         return channelTurn;
       }
+      // 【補足】cleanupDebt: このターンの Runtime を後で解放する義務をジャーナルに記録する。
       if (cleanupDebt) {
         const broker = new HostedWorkspaceBroker(
           { baseUrl: 'http://127.0.0.1:1', token: 'test' },
@@ -286,6 +319,8 @@ describe('Hosted Harness no-tool session', () => {
         };
         await oweHostedTurnCleanup(managed, channelTurn, broker);
       }
+      // 【補足】'runtime': write_file の tool.intent（実行意図）と await_runtime チェックポイント（Runtime の結果待ち）を記録する。
+      // これがハーネスのクラッシュ時点で永続化されて残るものと同じ状態になる。
       const activation = managed.activation;
       const executionId = 'exec-channel-write';
       const toolDefinitionRef = await resources.publish(
@@ -356,6 +391,7 @@ describe('Hosted Harness no-tool session', () => {
         ],
         { turnId: channelTurn, promptId: channelTurn },
       );
+      // 【補足】ファイル履歴に pendingTurn（変更途中のターン）を記録する。回復後はこれが null に戻るべき。
       await commitHostedFileHistory(managed, {
         schemaVersion: 1,
         state: { ownerSessionId: SESSION_ID, snapshots: [], files: {} },
@@ -368,6 +404,9 @@ describe('Hosted Harness no-tool session', () => {
     return channelTurn;
   }
 
+  // 【補足】事前書き込みしたセッションを load し、テストが内部状態を直接操作できるように返すヘルパー。
+  // Broker の status は「実行は settled」と答え、ポンプの kick は無効化する（自動で回復を走らせず、
+  // テスト側から scheduler.deps.failed / recoverBlocked を呼んで手順を制御するため）。
   async function loadChannelWakePark(
     interruption: 'runtime' | 'queued' | 'approval' = 'runtime',
   ) {
@@ -400,11 +439,16 @@ describe('Hosted Harness no-tool session', () => {
     };
   }
 
+  // 【補足】ウェイクポンプが失敗してブロックした後、recoverBlocked（中断ファネル: interruption funnel）で
+  // パークしたチャネルターンが harness_interruption として cancelled に決着し、ファイル履歴・返信計画が片付き、
+  // その後のユーザープロンプトの履歴には元のメッセージが残っていることを検証する。
   it('recovers a blocked channel wake through its interruption funnel', async () => {
     const { turnId, server, clientId, resident } = await loadChannelWakePark();
+    // 【補足】private な deps をテストから呼ぶため、unknown 経由で必要な形の型にキャストしている。
     const scheduler = resident.monitorWake as unknown as {
       deps: { failed(cause: unknown): void; recoverBlocked(): Promise<void> };
     };
+    // 【補足】ポンプ失敗を通知 → ブロック状態から回復を実行。
     scheduler.deps.failed(new Error('wake pump failure'));
     await scheduler.deps.recoverBlocked();
     expect(resident.blocked).toBe(false);
@@ -423,11 +467,14 @@ describe('Hosted Harness no-tool session', () => {
       (await hostedHistory.readHostedFileHistory(resident.managed))
         ?.pendingTurn ?? null,
     ).toBeNull();
+    // 【補足】中断されたチャネルターンには返信（reply）を計画しない。
     const channels = (resident as unknown as { channels: HostedChannelSession })
       .channels;
     expect(await channels.planReply(turnId)).toBeUndefined();
+    // 【補足】回復を再実行しても何も起きない（冪等）。モデルはまだ一度も呼ばれていない。
     await scheduler.deps.recoverBlocked();
     expect(state.model).not.toHaveBeenCalled();
+    // 【補足】新しいユーザープロンプトを送り、モデルに渡る履歴に中断ターンの user 記録が含まれることを確認する。
     const prompt = [{ type: 'text', text: 'what happened to the deployment?' }];
     await headers(supertest(server).post(`/session/${SESSION_ID}/prompt`))
       .set('X-Qwen-Client-Id', clientId)
@@ -463,6 +510,8 @@ describe('Hosted Harness no-tool session', () => {
     );
   });
 
+  // 【補足】キュー中（未実行）のチャネル入力しか無いときにポンプ回復を行っても、その入力を取り消さないこと。
+  // まだ何も実行していない入力は、後でポンプが普通に配送すべきだから。ブロックは維持される。
   it('never cancels a queued channel input while repairing a blocked wake pump', async () => {
     const { turnId, server, clientId, resident } =
       await loadChannelWakePark('queued');
@@ -487,6 +536,8 @@ describe('Hosted Harness no-tool session', () => {
     );
   });
 
+  // 【補足】ツール承認待ちで止まったチャネルターンは、ポンプ失敗後の回復でも決着させず、
+  // 承認要求（requested）を残して後から解決（resolve → decided）できること。
   it('keeps channel approval resolvable after a wake pump failure', async () => {
     const { turnId, server, clientId, resident } =
       await loadChannelWakePark('approval');
@@ -531,6 +582,8 @@ describe('Hosted Harness no-tool session', () => {
     );
   });
 
+  // 【補足】回復中に Broker 状態取得の失敗（broker）や、チェックポイント認可の拒否（checkpoint）が起きたら
+  // ブロックを維持し、障害が解消した後の再実行で正しく決着することを検証する。
   it.each(['broker', 'checkpoint'] as const)(
     'retries blocked channel recovery after a %s refusal',
     async (fault) => {
@@ -581,6 +634,8 @@ describe('Hosted Harness no-tool session', () => {
     },
   );
 
+  // 【補足】チャネルのウェイクターンが Runtime をパークして保持している間は、新しいユーザープロンプトを
+  // 409 hosted_turn_recovery_in_progress で拒否し、入力として受理（input.accepted）しないこと。
   it('refuses a fresh prompt while a channel wake holds a Runtime park', async () => {
     const { server, clientId, resident } = await loadChannelWakePark();
     const promptId = randomUUID();
@@ -617,6 +672,9 @@ describe('Hosted Harness no-tool session', () => {
     // input is pump-owned, so no takeover can match the marker) and the
     // pump that would settle the turn never started. The gate now lets the
     // pump's own recovery load.
+    // R4 P1 の検証（レビュー第 4 ラウンドの指摘）: ロードゲートがあらゆるアタッチ形態を拒否しており（入力はポンプ所有なので、
+    // どの引き継ぎもマーカーと一致し得ない）、ターンを決着させるはずのポンプが起動しなかった。
+    // 現在のゲートは、ポンプ自身の回復のための load を通す。
     const channelTurn = await prewriteChannelWriteInterruption();
     mockBrokerBroker();
     vi.spyOn(HostedWorkspaceBroker.prototype, 'status').mockResolvedValue({
@@ -624,6 +682,7 @@ describe('Hosted Harness no-tool session', () => {
     });
     const server = await app(true);
     // Refused 409 hosted_turn_recovery_required before the gate exception.
+    // ゲートの例外が入る前は 409 hosted_turn_recovery_required で拒否されていた。
     const loaded = await headers(
       supertest(server).post(`/session/${SESSION_ID}/load`),
     ).send({
@@ -634,6 +693,7 @@ describe('Hosted Harness no-tool session', () => {
     const clientId = loaded.body.clientId as string;
     // …and the pump settles right after attachment, with the stop proven
     // through the Broker rather than assumed.
+    // …そしてアタッチ直後にポンプが決着させる。停止は推測ではなく Broker を通して証明される。
     await vi.waitFor(
       async () => {
         const journal = await LocalJsonlManagedSessionJournalStore.read({
@@ -674,6 +734,8 @@ describe('Hosted Harness no-tool session', () => {
     ).toHaveBeenCalled();
     // The handback lands after the durable markers the waitFor blocks on
     // above; asserting it synchronously races them (round 6's flaky probe).
+    // Runtime の返却（handback）は、上の waitFor が待っている永続マーカーより後に届く。
+    // 同期的にアサートするとそれらと競合する（第 6 ラウンドで不安定だった検査）。
     await vi.waitFor(
       async () => {
         expect(
@@ -698,6 +760,10 @@ describe('Hosted Harness no-tool session', () => {
     // narrowing isPumpOwnedToolTurn back to channel-only refuses this load
     // 409 hosted_turn_recovery_required and kills the pump that would
     // settle the turn.
+    // R2-1: ロードゲートのポンプ所有の例外は pr_event もカバーしなければならない。
+    // 入力はポンプ所有なので、どの引き継ぎもその pendingTurn と一致しない。isPumpOwnedToolTurn を
+    // チャネル専用に戻すと、この load は 409 hosted_turn_recovery_required で拒否され、ターンを決着させる
+    // はずのポンプが止まってしまう。
     const prEventTurn = await prewriteChannelWriteInterruption(
       false,
       undefined,
@@ -728,6 +794,7 @@ describe('Hosted Harness no-tool session', () => {
         },
       });
     // The park really is a pr_event turn's, not a channel one.
+    // このパークは本当に pr_event ターンのものであり、チャネルのものではない。
     const accepted = (await readJournal()).events.filter(
       (event) =>
         event.kind === 'input.accepted' &&
@@ -741,6 +808,10 @@ describe('Hosted Harness no-tool session', () => {
     // genuinely owing a file-history recovery. pr_event rides the generic
     // wake-crash aftermath, whose terminal label differs from the
     // channel-specific one, so the label itself is not pinned here.
+    // …そしてポンプはアタッチ直後にパークされた試行を回復する（入力を新規ターンとして配送するのではない）:
+    // モデル呼び出しは無く、ターンは決着する。これが「load が本当にファイル履歴の回復を必要とするターンを
+    // 通した」ことの証明になる。pr_event は汎用のウェイククラッシュ後処理に乗るので、その終端ラベルは
+    // チャネル専用のものと異なる。そのためここではラベル自体は固定しない。
     await vi.waitFor(
       async () => {
         const settled = (await readJournal()).events.filter(
@@ -767,6 +838,8 @@ describe('Hosted Harness no-tool session', () => {
     // The R6 P1 witness: one Broker-status fault, healthy afterwards. The
     // pump must not latch session.blocked on the first attempt — it
     // retries and the settlement still lands.
+    // R6 P1 の検証: Broker の status が 1 回だけ失敗し、その後は正常。ポンプは最初の試行で
+    // session.blocked を固定してはならない — 再試行し、決着は最終的に記録される。
     const channelTurn = await prewriteChannelWriteInterruption();
     mockBrokerBroker();
     const status = vi.spyOn(HostedWorkspaceBroker.prototype, 'status');
@@ -804,6 +877,7 @@ describe('Hosted Harness no-tool session', () => {
     );
     // The first attempt died at the fault; the busy retry proved the stop
     // on the second pass — never a terminal block.
+    // 最初の試行は障害で死に、ビジー時の再試行が 2 回目で停止を証明した — 終端ブロックにはならない。
     expect(status.mock.calls.length).toBeGreaterThanOrEqual(2);
     await vi.waitFor(
       async () => {
@@ -833,12 +907,18 @@ describe('Hosted Harness no-tool session', () => {
     // reclaimed record as a definitive not-found, so only the unobserved id
     // carried across the attempts keeps the settle from journaling a
     // cancellation nobody witnessed.
+    // R8-1 をウェイクファネル経由で: 試行 1 はパークされた実行を取り消し、取り消し後のポーリングで
+    // 「まだ調停可能な unknown」を読む — これは停止ループの例外による脱出。ビジー周期の再試行では、
+    // 回収済みのレコードを確定的な not-found として読む。したがって、試行をまたいで引き継がれた
+    // 「未観測の ID」だけが、誰も目撃していない取り消しを決着としてジャーナルに書くことを防いでいる。
+    // 【補足】status の応答: 1 回目 executing → 2 回目 unknown → 以降 undefined（Broker がレコードを回収済み）。
     const channelTurn = await prewriteChannelWriteInterruption();
     mockBrokerBroker();
     vi.spyOn(HostedWorkspaceBroker.prototype, 'status')
       .mockResolvedValueOnce({ state: 'executing' })
       .mockResolvedValueOnce({ state: 'unknown' })
       // The retry: the Broker reclaimed the record.
+      // 再試行: Broker はレコードを回収済み。
       .mockResolvedValue(undefined);
     vi.spyOn(HostedWorkspaceBroker.prototype, 'cancel').mockResolvedValue();
     const server = await app(true);
@@ -873,6 +953,9 @@ describe('Hosted Harness no-tool session', () => {
     );
     // The parked execution's journaled outcome is the honest unobservable
     // one — never the cancelled a witnessed stop would have earned.
+    // パークされた実行のジャーナル上の結果は、正直な「観測不能（unknown）」— 停止を目撃した場合に
+    // 得られる cancelled では決してない。
+    // 【補足】トランスクリプトの tool_result 記録の executionStatus を見て確認する。
     const transcript = await headers(
       supertest(server).get(`/session/${SESSION_ID}/transcript`),
     ).set('X-Qwen-Client-Id', clientId);
@@ -908,11 +991,16 @@ describe('Hosted Harness no-tool session', () => {
     // retry-inviting refusal the funnel must answer busy with, never a
     // terminal record over a turn whose parked executions the settle
     // could not see.
+    // R9-2 をウェイクファネル経由で: 停止はきれいに証明されるが、決着処理自身の認可の再読み込みが
+    // 一時的に失敗する — これは再試行を促す拒否であり、ファネルは busy で応じなければならない。
+    // 決着処理がパーク中の実行を確認できなかったターンの上に、終端レコードを書いてはならない。
     const channelTurn = await prewriteChannelWriteInterruption();
     mockBrokerBroker();
     // Hold the stop's first Broker read until the load answered, so the
     // settle block arms deterministically behind it; the block then
     // catches the settle's own re-read and the funnel's retryable check.
+    // load が応答するまで停止処理の最初の Broker 読み取りを保留し、決着のブロックがその後ろで
+    // 確実に有効になるようにする。そのブロックが、決着自身の再読み込みとファネルの再試行判定を捕まえる。
     let releaseStatus!: () => void;
     const statusGate = new Promise<void>((resolve) => {
       releaseStatus = resolve;
@@ -923,6 +1011,7 @@ describe('Hosted Harness no-tool session', () => {
         await statusGate;
         return { state: 'settled' };
       });
+    // 【補足】blockSettleReads が true の間だけ harnessRunAuthorization を「blocked / missing_state（ストア 503）」にする。
     let blockSettleReads = false;
     const original =
       LocalManagedSessionAuthority.prototype.harnessRunAuthorization;
@@ -938,6 +1027,7 @@ describe('Hosted Harness no-tool session', () => {
         } as never;
       return original.call(this);
     });
+    // 【補足】stderr へのログ出力を捕捉し、「次のウェイク試行へ回復を延期する」旨のログを検出する。
     const stderr = vi
       .spyOn(stdio, 'writeStderrLineSafe')
       .mockImplementation(() => undefined);
@@ -952,6 +1042,7 @@ describe('Hosted Harness no-tool session', () => {
     const clientId = loaded.body.clientId as string;
     // The pump is parked in the stop's gated Broker read now; arm the
     // settle block behind it and let the stop through.
+    // ポンプは今、停止処理のゲート付き Broker 読み取りで止まっている。その後ろで決着のブロックを有効にし、停止を通す。
     await vi.waitFor(
       () => {
         expect(status.mock.calls.length).toBeGreaterThan(0);
@@ -961,6 +1052,7 @@ describe('Hosted Harness no-tool session', () => {
     blockSettleReads = true;
     releaseStatus();
     // The settle's refusal surfaces as the retry-inviting busy answer.
+    // 決着処理の拒否は、再試行を促す busy の応答として表に出る。
     await vi.waitFor(
       () => {
         expect(
@@ -991,8 +1083,10 @@ describe('Hosted Harness no-tool session', () => {
       );
     // While the block holds, no terminal record lands over the park the
     // settle could not verify.
+    // ブロックが続く間は、決着処理が確認できなかったパークの上に終端レコードは書かれない。
     expect(await readSettled()).toHaveLength(0);
     // The block lifts; the busy-cadence retry settles the turn for real.
+    // ブロックが解除される。ビジー周期の再試行が本当にターンを決着させる。
     blockSettleReads = false;
     await vi.waitFor(
       async () => {
@@ -1010,6 +1104,10 @@ describe('Hosted Harness no-tool session', () => {
     ).toBe(204);
   });
 
+  // 【補足】中断されたチャネルターンを決着させた後も、Runtime の後片付け義務（cleanup debt）は
+  // 元の所有者（同じ bindingId / generation）への release が成功するまで保持し、その間は回復ブロックで
+  // 新しいプロンプトを拒否すること。retryRefused=true では自動再試行の release も失敗し、
+  // その後の load 側の再試行で解消する。
   it.each([false, true])(
     'retains cleanup debt after interrupted channel settlement until original-owner release succeeds (retry refused: %s)',
     async (retryRefused) => {
@@ -1018,6 +1116,7 @@ describe('Hosted Harness no-tool session', () => {
       vi.spyOn(HostedWorkspaceBroker.prototype, 'status').mockResolvedValue({
         state: 'settled',
       });
+      // 【補足】release: 1 回目は失敗、2 回目（自動再試行）は automaticRetry が解決されるまで保留。
       const release = vi.mocked(HostedWorkspaceBroker.prototype.release);
       let finishAutomaticRetry!: () => void;
       const automaticRetry = new Promise<void>((resolve) => {
@@ -1031,6 +1130,8 @@ describe('Hosted Harness no-tool session', () => {
       const kick = HostedMonitorWakeScheduler.prototype.kick;
       // Drive the retry at a barrier so the load overlaps it without racing
       // the scheduler's clock.
+      // 再試行をバリア（明示的な合図）で駆動し、load がスケジューラの時計と競合せずにそれと重なるようにする。
+      // 【補足】kick は最初の 1 回だけ本物を呼び、以降は無効化する（2 回目以降はテストから明示的に呼ぶ）。
       const kicks = vi
         .spyOn(HostedMonitorWakeScheduler.prototype, 'kick')
         .mockImplementation(() => undefined)
@@ -1070,8 +1171,11 @@ describe('Hosted Harness no-tool session', () => {
         },
         // #14101: the debt settle crosses fsync-backed journal commits; the
         // default 1s waitFor window flaked on a loaded ubuntu-latest runner.
+        // #14101: 後片付け義務の決着は fsync 付きのジャーナルコミットをまたぐ。既定の 1 秒の waitFor では、
+        // 負荷の高い ubuntu-latest ランナーで不安定だった。
         { timeout: settleTimeoutMs() },
       );
+      // 【補足】この時点: ターン決着は 1 件、hosted.cleanup（義務の記録）も 1 件、release は元の所有者宛て。
       const parked = await readJournal();
       const terminals = parked.events.filter(
         (event) => event.kind === 'turn.settled',
@@ -1086,6 +1190,7 @@ describe('Hosted Harness no-tool session', () => {
         generation: '1',
       });
       expect(state.model).not.toHaveBeenCalled();
+      // 【補足】後片付け義務が残っている間、新しいプロンプトは 409 で拒否され、ジャーナルは増えない。
       const nextPrompt = [{ type: 'text', text: 'must remain blocked' }];
       await authorize(supertest(server).post(`/session/${SESSION_ID}/prompt`))
         .send({
@@ -1096,6 +1201,11 @@ describe('Hosted Harness no-tool session', () => {
         .expect(409);
       expect((await readJournal()).events).toHaveLength(parked.events.length);
       expect(state.model).not.toHaveBeenCalled();
+      // 【補足】再駆動の手順:
+      //   1. 最初のポンプ処理が終わるのを exclusive で待つ
+      //   2. kick を本物で呼んで自動再試行（release 2 回目）を開始させる
+      //   3. その保留中に passiveManagedRuntimeRecovery 付き load を送り、load が後片付け義務を確認（hasHostedCleanupDebt）するまで待つ
+      //   4. 自動再試行を完了させ、load の応答を得る
       const redriven = await (async () => {
         const wake = kicks.mock.contexts[0] as HostedMonitorWakeScheduler;
         let initialPassFinished = false;
@@ -1134,6 +1244,8 @@ describe('Hosted Harness no-tool session', () => {
           debt.mockRestore();
         }
       })();
+      // 【補足】load は同じクライアントで成功。release は全て元の所有者・元の Runtime セッション ID 宛てで、
+      // 最終的に hosted.cleanup が confirmed（ターン決着より後）になり、回復ブロックが解ける。
       expect(redriven.status).toBe(200);
       expect(redriven.body.clientId).toBe(loaded.body.clientId);
       expect(release).toHaveBeenCalledTimes(retryRefused ? 3 : 2);
@@ -1170,6 +1282,8 @@ describe('Hosted Harness no-tool session', () => {
     },
   );
 
+  // 【補足】チャネル操作ルートで、Session Store の一時的な通信障害は 503（再試行可能）、
+  // レコード検証での拒否は 400（確定的）と区別して返すこと（F10 の指摘）。
   it('crosses a durable store fault to 503 instead of mislabelling it as 400 (F10)', async () => {
     const server = await app(true);
     const created = await headers(supertest(server).post('/session')).send({
@@ -1179,6 +1293,7 @@ describe('Hosted Harness no-tool session', () => {
     });
     expect(created.status).toBe(200);
     const clientId = created.body.clientId as string;
+    // 【補足】submit_input 操作の本文を作るヘルパー（メールで受信したメッセージを模した入力）。
     const body = (operationId: string, id: string, text: string) => ({
       operationId,
       kind: 'submit_input',
@@ -1216,6 +1331,7 @@ describe('Hosted Harness no-tool session', () => {
     });
     // The store's own transient fault must never answer as a deterministic
     // verdict: its message class falls to the retryable envelope.
+    // ストア自身の一時障害は、決して確定的な判定として答えてはならない: そのエラーの種類は再試行可能な応答形式に落とす。
     const failed = vi
       .spyOn(LocalManagedSessionResourceStore.prototype, 'publish')
       .mockImplementationOnce(async () => {
@@ -1230,6 +1346,8 @@ describe('Hosted Harness no-tool session', () => {
     expect(first.body).toMatchObject({ code: 'channel_operation_failed' });
     failed.mockRestore();
     // A record-validation refusal stays the deterministic 400.
+    // レコード検証による拒否は、確定的な 400 のまま。
+    // 【補足】'€' は UTF-8 で 3 バイト。30,000 文字（約 90KB）で本文がレコードの上限を超える。
     const second = await headers(
       supertest(server).post(`/session/${SESSION_ID}/channels/operations`),
     )
@@ -1246,6 +1364,7 @@ describe('Hosted Harness no-tool session', () => {
       code: 'invalid_channel_operation',
     });
     // And the healthy path admits the same work afterwards.
+    // そして正常な経路では、その後に同じ仕事が受理される。
     const third = await headers(
       supertest(server).post(`/session/${SESSION_ID}/channels/operations`),
     )
@@ -1254,6 +1373,8 @@ describe('Hosted Harness no-tool session', () => {
     expect(third.status).toBe(202);
     // The admitted turn must reach its terminal record before the close —
     // a delete that lands mid-turn answers 409 (hosted_session_busy).
+    // 受理されたターンは close の前に終端レコードに到達しなければならない —
+    // ターンの途中で届いた delete は 409（hosted_session_busy）を返す。
     await vi.waitFor(
       async () => {
         const journal = await LocalJsonlManagedSessionJournalStore.read({
@@ -1278,6 +1399,8 @@ describe('Hosted Harness no-tool session', () => {
     // The terminal record lands while the pump's own busy epoch is still
     // closing out, so the close can answer 409 for one more tick — a
     // refused close is a no-op, and the retry converges (F10's gate).
+    // 終端レコードは、ポンプ自身のビジー期間がまだ閉じ終わっていないうちに書かれるので、close はもう 1 tick
+    // 409 を返すことがある — 拒否された close は何もしない（no-op）ので、再試行すれば収束する（F10 のゲート）。
     await vi.waitFor(
       async () => {
         expect(
@@ -1292,6 +1415,10 @@ describe('Hosted Harness no-tool session', () => {
     );
   });
 
+  // 【補足】claim で保護された（operationId が 'channel-reconcile:' + 64 桁）チャネル調停は、
+  // settle_delivery かつ outcome: 'unknown' のときだけ受け付けること。形式違いは 400 で settle を呼ばない。
+  // 正しい形式では settle に operationId が渡され、通常の UUID の operationId では undefined が渡される
+  // （配送 ID 'missing' は存在しないので、どちらも 409 になる）。
   it('accepts claim-fenced channel reconciliation only for an unknown settlement', async () => {
     const server = await app(true);
     const created = await headers(supertest(server).post('/session'))
@@ -1328,6 +1455,8 @@ describe('Hosted Harness no-tool session', () => {
       .expect(204);
   });
 
+  // 【補足】チャネルターンの後片付けを消化する際、別の（先行ターンの）後片付け義務の release が一時失敗しても
+  // 再試行で解消し、それまでは新しいターンをブロックし続けること。
   it('retries consumed channel cleanup while keeping new turns blocked', async () => {
     const previous = 'previous-prompt';
     const channelTurn = await prewriteChannelWriteInterruption(false, previous);
@@ -1338,6 +1467,7 @@ describe('Hosted Harness no-tool session', () => {
     vi.spyOn(HostedWorkspaceBroker.prototype, 'status').mockResolvedValue({
       state: 'settled',
     });
+    // 【補足】release のモック: チャネルターンの Runtime は既に無い（404）、先行ターンの Runtime は faults 回だけ 503 で失敗する。
     const owners: string[] = [];
     let faults = 0;
     vi.mocked(HostedWorkspaceBroker.prototype.release).mockImplementation(
@@ -1361,6 +1491,7 @@ describe('Hosted Harness no-tool session', () => {
         toolProfile: 'hosted-workspace-files/1',
       })
       .expect(200);
+    // 【補足】先行ターン（previous）の Runtime について後片付け義務を記録する。
     const resident = capturedWakeSession();
     const broker = new HostedWorkspaceBroker(
       { baseUrl: 'http://127.0.0.1:1', token: 'test' },
@@ -1373,7 +1504,10 @@ describe('Hosted Harness no-tool session', () => {
       workspaceGeneration: '1',
     };
     await oweHostedTurnCleanup(resident.managed, previous, broker);
+    // 【補足】ここから先行ターンの release を 2 回失敗させる。
     faults = 2;
+    // 【補足】テスト用依存注入で捕捉したウェイクターン実行のパラメータから、ターン実行関数を直接作って呼ぶ。
+    // 後片付けが失敗したので結果は 'busy'（後で再試行）。
     const params = wakeDeps.last as Parameters<
       typeof createMonitorWakeRunTurn
     >[0];
@@ -1394,6 +1528,8 @@ describe('Hosted Harness no-tool session', () => {
         };
       }
     ).monitorWake;
+    // 【補足】次の入力は無く、セッションはブロック（cleanupBlocked も）。recoverBlocked を 2 回目に呼んだときに
+    // release が成功してブロックが解ける。
     expect(await scheduler.deps.next()).toBeUndefined();
     expect(resident.blocked).toBe(true);
     expect(resident.cleanupBlocked).toBe(true);
@@ -1426,6 +1562,8 @@ describe('Hosted Harness no-tool session', () => {
       .expect(204);
   });
 
+  // 【補足】チャネルウェイクの Runtime が既に消えており（404）、別のプロンプト（previous）が後片付けの
+  // 所有者になっている場合でも、ターンは settled で決着し、後片付けは confirmed になること（R2-63 の指摘）。
   it('settles a channel wake whose missing Runtime has another prompt cleanup owner (R2-63)', async () => {
     const previous = 'previous-prompt';
     const channelTurn = await prewriteChannelWriteInterruption(false, previous);

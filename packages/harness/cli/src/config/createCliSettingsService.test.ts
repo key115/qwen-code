@@ -4,6 +4,13 @@
  * Copyright 2026 Qwen Team
  * SPDX-License-Identifier: Apache-2.0
  */
+// 【補足】このファイルの役割: createCliSettingsService()（createCliSettingsService.ts）のテスト。
+// この関数は @qwen-code/resource の SettingsService に CLI 固有の既定値・検証スキーマ・フック
+// （信頼判定、マージ、.env 読み込み、致命的エラー生成など）を設定して返す。
+// environmentPolicy には 2 種類あり、違いを検証するのが主目的:
+//   - 'command'（既定）: 単発コマンド用。.env は読まず、信頼状態は毎回再計算する
+//   - 'session': 対話セッション用。.env を process.env に注入し、--settings の壊れた JSON は致命的エラー
+// 外部から注入した既存サービス（ホスト側が用意したもの）を再構成する場合の互換性も確認する。
 import { mkdirSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,12 +20,16 @@ import { LoadedSettings, SettingsService } from '@qwen-code/resource';
 import { createCliSettingsService } from './createCliSettingsService.js';
 import { restoreLoadedEnvironment } from './settings.js';
 
+// 【補足】core の実装は本物を使い、ヘッドレス判定だけ false（対話モード扱い）に固定する。
+// ヘッドレス（非対話）だとフォルダーを信頼済みとみなす挙動があるため、それを避ける目的。
 vi.mock('@qwen-code/core', async (original) => ({
   ...(await original<typeof import('@qwen-code/core')>()),
   isHeadlessMode: () => false,
 }));
 let root: string;
 let project: string;
+// 【補足】一時ディレクトリに user 設定ディレクトリと project/.qwen/settings.json（model.name = 'project'）を用意する。
+// Storage.getGlobalConfigDir をスパイして、実際のホームディレクトリ（~/.qwen）に触れないようにする。
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'settings-factory-中文 空格-'));
   project = join(root, 'project');
@@ -30,12 +41,17 @@ beforeEach(() => {
     JSON.stringify({ model: { name: 'project' } }),
   );
 });
+// 【補足】restoreLoadedEnvironment() で .env から注入した環境変数を取り除き、テスト間の汚染を防ぐ。
 afterEach(() => {
   restoreLoadedEnvironment();
   vi.restoreAllMocks();
   rmSync(root, { recursive: true, force: true });
 });
 
+// 【補足】command / session どちらの方針でも、resolve() が LoadedSettings の新しいインスタンスを返すこと、
+// flagSettings（--settings 相当）が最優先でマージされること、sources: []（読み込み元なし）では
+// user スコープが読み取り専用になること、reload() 後もフラグの値が保たれることを確認する。
+// `as const` は配列を読み取り専用のリテラル型にする TypeScript の指定（'command' | 'session' として扱われる）。
 it('creates initialized standalone and session services returning the same concrete class', async () => {
   for (const environmentPolicy of ['command', 'session'] as const) {
     const service = createCliSettingsService({ environmentPolicy });
@@ -63,6 +79,10 @@ it('creates initialized standalone and session services returning the same concr
   }
 });
 
+// 【補足】未信頼プロジェクトの .qwen/.env の扱いが方針で異なることを確認する:
+//   - command: .env を読まない（process.env に値が入らない）
+//   - session: 未信頼でも .env を読み込む（旧来のセッション挙動との互換性）
+// テスト後は環境変数を元の値に戻す（他テストへの影響防止）。
 it('preserves the different command and session policies for an untrusted project env', async () => {
   const key = 'CLI_SETTINGS_FACTORY_TEST';
   const previous = process.env[key];
@@ -84,6 +104,9 @@ it('preserves the different command and session policies for an untrusted projec
   }
 });
 
+// 【補足】通常の設定ファイルが壊れていても errors に 1 件記録されるだけで続行するが、
+// ユーザーが明示的に指定した --settings ファイル（flagSettings にパスを渡す）が壊れていると
+// FatalConfigError で起動を止める。明示した指定の誤りは見逃さない、という方針。
 it('keeps malformed explicit session flags fatal while ordinary files remain warnings', async () => {
   const flag = join(root, 'flag.json');
   writeFileSync(flag, '{broken');
@@ -100,6 +123,11 @@ it('keeps malformed explicit session flags fatal while ordinary files remain war
 });
 
 
+// 【補足】ホスト側が用意した「素の」SettingsService（初期化済み/未初期化の両方）を渡したとき:
+//   1. 同じインスタンスを返し、事前に取得した user 設定ソース（独自パスのファイル）を差し替えないこと
+//   2. 既定値（model / tools / general）が補われること
+//   3. 旧テーマ名 'VS2015' が normalizeLegacyThemeNames により新しい名前へ正規化されること
+//   4. 未信頼時は project 設定が隠れ、setTrusted(true) で表示され、reload() 後も信頼状態が保たれること
 it.each([false, true])('configures a bare injected service with session rules and its exact host-bound user file (initialized=%s)', async (initialized) => {
   const file = join(root, 'user', 'host-settings.custom.json');
   writeFileSync(file, JSON.stringify({ ui: { theme: 'VS2015' } }));
@@ -127,6 +155,8 @@ it.each([false, true])('configures a bare injected service with session rules an
   }
 });
 
+// 【補足】ホストが初期化済み（projectConfigDirName: '.host'、headless: true）のサービスなら、
+// CLI 側の設定で上書きしない（プロジェクト設定パスは .host のまま、ヘッドレスなので信頼済み）。
 it('does not replace an initialized host service configuration', async () => {
   const service = new SettingsService(undefined, { headless: true });
   service.initialize({ userConfigDir: join(root, 'user'), projectConfigDirName: '.host' });
@@ -141,6 +171,10 @@ it('does not replace an initialized host service configuration', async () => {
 });
 
 
+// 【補足】command 方針で作ったサービスを session 方針で再構成しようとすると例外になること。
+// 例外は設定変更の前に投げられるため、サービスは command の挙動（project 設定は見える、
+// 信頼状態は毎回再計算されるので setTrusted(true) しても false のまま）を保つ。
+// 同じ方針での再構成は許される。
 it('rejects command-to-session reuse before changing command behavior', async () => {
   const service = createCliSettingsService();
   try {
@@ -154,6 +188,7 @@ it('rejects command-to-session reuse before changing command behavior', async ()
   } finally { await service.dispose(); }
 });
 
+// 【補足】session 方針の再構成は何度行っても良く、setTrusted(true) で明示的に信頼した状態は reload() 後も維持される。
 it('allows repeated session setup and preserves explicit trust adoption', async () => {
   const service = createCliSettingsService({ environmentPolicy: 'session' });
   try {
@@ -166,6 +201,9 @@ it('allows repeated session setup and preserves explicit trust adoption', async 
   } finally { await service.dispose(); }
 });
 
+// 【補足】ディスク上の設定に、修復の上限を超える数の不正値（additionalDirectories に数値 25 個）が
+// 外部から書き込まれた状況でも、setValue で変更した model.name は保存・反映されること。
+// 無関係な不正フィールドはそのまま残し（勝手に消さない）、警告ログ（runLogger.warn）を出す。
 it('keeps a committed touched value when unrelated invalid fields exceed recovery limits', async () => {
   const file = join(root, 'user', 'settings.json');
   writeFileSync(file, JSON.stringify({ model: { name: 'before' } }));
@@ -187,6 +225,7 @@ it('keeps a committed touched value when unrelated invalid fields exceed recover
 });
 
 
+// 【補足】ホストが headless: false を明示したサービスでは、プロセス側の判定で信頼を強制しない（未信頼のまま）。
 it('honors an explicit non-headless host without forcing trust from the process', async () => {
   const service = new SettingsService(undefined, { headless: false });
   try {
@@ -195,6 +234,8 @@ it('honors an explicit non-headless host without forcing trust from the process'
   } finally { await service.dispose(); }
 });
 
+// 【補足】resolve() に headless: true を渡したときだけ信頼済みとなり .env（ENV_GIT_BASH_PATH）が読み込まれる。
+// その後に通常の resolve() をしても対話モードの信頼状態（未信頼）は変わらないこと。
 it('uses session trust for project environment files without changing interactive trust', async () => {
   const key = ENV_GIT_BASH_PATH;
   const original = process.env[key];
@@ -216,6 +257,9 @@ it('uses session trust for project environment files without changing interactiv
   }
 });
 
+// 【補足】--settings で folderTrust.enabled: false（フォルダー信頼機能を無効化）を指定した場合、
+// isTrusted は false と報告されるが、信頼機能そのものがオフなので .env は通常どおり読み込まれること
+// （旧 CLI と同じ挙動の維持）。headless が未指定/false の両方で確認する。
 it.each([undefined, false])(
   'preserves ordinary CLI env trust from merged flag settings (headless=%s)',
   async (headless) => {

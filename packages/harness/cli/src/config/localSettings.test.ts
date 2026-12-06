@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: localSettings.ts の MCP サーバー設定の書き込み関数
+// （upsertMcpServer = 追加/更新、removeMcpServer = 削除、persistentEnable/DisableMcpServer = 永続的な有効化/無効化）
+// のテスト。`qwen mcp add/remove` などのサブコマンドから使われる。主な観点:
+//   1. 設定ファイルにある未知のフィールド（プロバイダー固有のメタデータ等）を書き換え時に失わないこと
+//   2. 実行時の値（settings = 環境変数展開後）ではなく、ディスク上の元の値（originalSettings）を基準に書くこと
+//   3. project スコープでは .mcp.json（mcp/projectMcpJson.ts）と旧 settings.json の両方を扱うこと
+// 設定サービスは本物を使わず、メモリ上の偽物（configureSettingsScope）で置き換えている。
 import type { CommandSettings } from './createCliSettingsService.js';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -15,11 +22,13 @@ import {
   type McpScope,
 } from './localSettings.js';
 
+// 【補足】.mcp.json の読み書き関数のモック。vi.mock のファクトリーから参照するため vi.hoisted で先に作る。
 const mocks = vi.hoisted(() => ({
   loadProjectMcpJson: vi.fn(),
   writeProjectMcpJson: vi.fn(),
 }));
 
+// 【補足】ホームディレクトリを固定し、sessionLogger をダミーにして、実環境に依存しないようにする。
 vi.mock('@qwen-code/core', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('@qwen-code/core')>();
@@ -30,6 +39,7 @@ vi.mock('@qwen-code/core', async (importOriginal) => {
   };
 });
 
+// 【補足】settings.js は重い依存を多く持つため、localSettings.ts が使う SettingScope の列挙値だけを持つ偽物に差し替える。
 vi.mock('./settings.js', () => ({
   SettingScope: {
     User: 'User',
@@ -38,6 +48,7 @@ vi.mock('./settings.js', () => ({
   },
 }));
 
+// 【補足】.mcp.json の読み書きをモック関数経由にし、テストごとに戻り値や書き込み内容を検査できるようにする。
 vi.mock('./mcp/projectMcpJson.js', () => ({
   loadProjectMcpJson: (...args: unknown[]) =>
     mocks.loadProjectMcpJson(...args),
@@ -46,10 +57,16 @@ vi.mock('./mcp/projectMcpJson.js', () => ({
   getProjectMcpJsonPath: () => '/workspace/.mcp.json',
 }));
 
+// 【補足】configureSettingsScope() が作る偽の設定オブジェクト。各テストが関数に渡して使う。
 let settings: CommandSettings;
 
 type ScopeName = 'User' | 'Project' | 'Local';
 
+// 【補足】指定スコープ（User / Project / Local）だけに MCP サーバー定義を持つ偽の CommandSettings を作るヘルパー。
+//   - runtimeServers: 実行時に見える値（settings。環境変数の展開などが済んだもの）
+//   - persistedServers: ディスク上の元の値（originalSettings）。書き込みはこちらに対して行われる
+// mutateScope / updateValue は本物と同じく「editor（get/set/delete）を受け取るコールバック」形式で、
+// ドット区切り文字列またはパス配列でネストした値を読み書きする。戻り値の files で書き込み結果を検査する。
 function configureSettingsScope(
   scope: ScopeName,
   runtimeServers: Record<string, unknown>,
@@ -129,6 +146,8 @@ function configureSettingsScope(
   return files;
 }
 
+// 【補足】スキーマに無い未知のフィールド（hostEndpoint、oauth.providerSpecificOption）を含むサーバー定義。
+// 書き込み処理がこれらを落とさずに保持するかを確認するために使う。
 const providerMetadata = {
   hostEndpoint: 'https://mcp.example.com/server',
   type: 'http',
@@ -142,6 +161,10 @@ describe('settings-backed MCP writes', () => {
     mocks.loadProjectMcpJson.mockReturnValue({});
   });
 
+  // 【補足】永続的な有効化/無効化は、cwd に指定した元プロジェクト（/original）の .mcp.json だけを更新し、
+  // 同じサーバー名を持つ別の作業ツリー（git worktree を想定した /worktree）には影響しないこと。
+  // 有効化すると disabled フィールドは削除され、無効化すると disabled: true が付く。
+  // `...(!enabled && { disabled: true })` は条件が偽のとき false を展開（= 何も追加しない）する書き方。
   it.each([true, false])(
     'updates only the original project when enabled=%s',
     async (enabled) => {
@@ -180,6 +203,8 @@ describe('settings-backed MCP writes', () => {
   it.each([
     ['user', 'User'],
     ['local', 'Local'],
+  // 【補足】user / local スコープで新しいサーバーを追加しても、既存サーバーの未知フィールドが残ること
+  // （実行時の値ではなくディスク上の値を基準に書き込むため）。
   ] as const)('preserves unknown fields when adding in %s scope', (scope, settingScope) => {
     const files = configureSettingsScope(
       settingScope,
@@ -205,6 +230,7 @@ describe('settings-backed MCP writes', () => {
   it.each([
     ['user', 'User'],
     ['local', 'Local'],
+  // 【補足】削除時も、残すサーバーの未知フィールドが失われないこと。
   ] as const)('preserves unknown fields when removing in %s scope', (scope, settingScope) => {
     const files = configureSettingsScope(
       settingScope,
@@ -225,6 +251,8 @@ describe('settings-backed MCP writes', () => {
     });
   });
 
+  // 【補足】removeMcpServer は削除したエントリーを返すが、それは実行時の展開済みの値（'a'）ではなく
+  // ファイルに書かれていたままの値（'$TENANT'）であること。呼び出し元が表示や復元に使っても秘密値が漏れない。
   it('returns a removed settings entry as written', () => {
     configureSettingsScope(
       'User',
@@ -237,6 +265,8 @@ describe('settings-backed MCP writes', () => {
     ]);
   });
 
+  // 【補足】読み込み後に別プロセスがファイルを書き換えた（競合 = race condition）場合でも、
+  // 返り値はトランザクション内で実際に削除した値（B）になること。古いキャッシュ（A）を返さない。
   it('returns the entry the transaction actually deleted after a concurrent rewrite', () => {
     // Loaded as A; another process has since rewritten it to B, which is
     // what the delete transaction reads and removes.
@@ -271,6 +301,9 @@ describe('settings-backed MCP writes', () => {
     expect(onDisk).toEqual({});
   });
 
+  // 【補足】project スコープの追加:
+  //   1. rejectExisting（第 5 引数）= true で既存名なら、書き込まずに true（既存あり）を返す
+  //   2. 新規名なら旧 settings.json の定義（legacy）と既存の .mcp.json を合わせたものに追加し、.mcp.json に書き出す
   it('keeps the baseline project map write and duplicate check', () => {
     configureSettingsScope('Project', { legacy: { command: 'legacy' } }, {});
     mocks.loadProjectMcpJson.mockReturnValue({
@@ -291,6 +324,8 @@ describe('settings-backed MCP writes', () => {
     });
   });
 
+  // 【補足】project スコープの削除は .mcp.json と旧 settings.json の両方から同名エントリーを消し、
+  // 削除した値を両方とも返す（.mcp.json 側が先）。settings.json 側の他のエントリー（keep）は残る。
   it('removes project and legacy settings entries without reverting the settings transaction', () => {
     const files = configureSettingsScope('Project', {}, {
       remove: { command: 'legacy' },
@@ -307,6 +342,7 @@ describe('settings-backed MCP writes', () => {
     });
   });
 
+  // 【補足】永続的な無効化は disabled: true を足すだけで、他の未知フィールドは保持すること。
   it('preserves unknown fields when persistently disabling', async () => {
     const files = configureSettingsScope(
       'User',
@@ -321,6 +357,7 @@ describe('settings-backed MCP writes', () => {
     });
   });
 
+  // 【補足】永続的な有効化は disabled を取り除くだけで、他の未知フィールドは保持すること。
   it('preserves unknown fields when persistently enabling', async () => {
     const files = configureSettingsScope(
       'User',

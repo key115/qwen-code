@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: UI 履歴（HistoryItem[]）を調べるユーティリティ（./historyUtils.ts）のテスト。
+// 主な用途は「キャンセル時の自動復元」: 送信直後に ESC で中断し、モデルがまだ意味のある出力
+// （本文・ツール実行）を出していなければ、そのプロンプトを履歴から消して入力欄に戻す
+// （AppContainer.tsx / hooks/use-llm-stream.ts）。そのための「意味のない（synthetic: 合成）項目」の判定や、
+// ↑キーでの履歴呼び出し用テキスト収集、思考表示のグループ化、<system-reminder> の除去も検証する。
 import { describe, it, expect } from 'vitest';
 import type { HistoryItem } from '../types.js';
 import { ToolCallStatus } from '../types.js';
@@ -16,11 +21,15 @@ import {
   stripLeadingSystemReminders,
 } from './historyUtils.js';
 
+// 【補足】HistoryItem を手短に作るヘルパー。テストに必要なフィールドだけ指定し、型チェックは
+// `as HistoryItem` で緩めている（ユニオン型の全フィールドを毎回書かずに済ませるため）。
 const mk = (
   overrides: Partial<HistoryItem> & { type: HistoryItem['type'] },
   id = 1,
 ): HistoryItem => ({ id, ...(overrides as object) }) as HistoryItem;
 
+// 【補足】isSyntheticHistoryItem: 情報・エラー・リトライ表示・思考などは「意味のない」項目（true）、
+// アシスタントの本文・ツール実行・通常のユーザー発言・Goal の状態カードは意味のある項目（false）。
 describe('isSyntheticHistoryItem', () => {
   it('treats info/error/warning/success/retry/vision_notice/notification/summary/thought as synthetic', () => {
     for (const type of [
@@ -78,6 +87,8 @@ describe('isSyntheticHistoryItem', () => {
     ).toBe(false);
   });
 
+  // 【補足】ステア（steer: 応答中に追加で送る誘導メッセージ。sentToModel: false で記録される）は
+  // 独立した発言ではないので synthetic 扱い。
   it('treats steer items (sentToModel === false) as synthetic', () => {
     expect(
       isSyntheticHistoryItem(
@@ -102,6 +113,8 @@ describe('isSyntheticHistoryItem', () => {
   });
 });
 
+// 【補足】itemsAfterAreOnlySynthetic(history, i): i より後ろが synthetic だけなら true。
+// true のときだけプロンプトを巻き戻して入力欄に戻してよい（既に本文やツール結果を見せた後なら残す）。
 describe('itemsAfterAreOnlySynthetic', () => {
   it('returns true on an empty trailing slice', () => {
     const h: HistoryItem[] = [mk({ type: 'user', text: 'foo' })];
@@ -125,6 +138,7 @@ describe('itemsAfterAreOnlySynthetic', () => {
     expect(itemsAfterAreOnlySynthetic(h, 0)).toBe(false);
   });
 
+  // 【補足】思考だけが出た段階での中断は「まだ何も答えていない」とみなす（claude-code と同じ挙動）。
   it('treats gemini_thought / gemini_thought_content trailing items as synthetic (matches claude-code)', () => {
     const h: HistoryItem[] = [
       mk({ type: 'user', text: 'foo' }, 1),
@@ -168,6 +182,8 @@ describe('itemsAfterAreOnlySynthetic', () => {
   });
 });
 
+// 【補足】buildThoughtHeadIdMap: 思考の先頭（gemini_thought）とその続き（gemini_thought_content）を
+// すべて先頭の id に対応付ける。画面で先頭をクリックしたときにグループ全体を開閉するために使う。
 describe('buildThoughtHeadIdMap', () => {
   it('returns empty map when no gemini_thought items exist', () => {
     const h: HistoryItem[] = [
@@ -204,6 +220,7 @@ describe('buildThoughtHeadIdMap', () => {
     expect(map.get(c2)).toBe(1);
   });
 
+  // 【補足】続きの連続が途切れたら（間に回答が挟まったら）グループは終わり、次の先頭から新グループになる。
   it('stops grouping at the first non-continuation item', () => {
     const head1 = mk({ type: 'gemini_thought', text: 't1' }, 1);
     const c1 = mk({ type: 'gemini_thought_content', text: 'c1' }, 2);
@@ -224,6 +241,7 @@ describe('buildThoughtHeadIdMap', () => {
   });
 });
 
+// 【補足】findLastUserItemIndex: 最後の本物のユーザー発言の位置。ステア（sentToModel: false）は飛ばす。
 describe('findLastUserItemIndex', () => {
   it('returns -1 when no user item exists', () => {
     expect(
@@ -250,6 +268,7 @@ describe('findLastUserItemIndex', () => {
   });
 });
 
+// 【補足】realUserPromptTexts: ↑キーで呼び出す過去プロンプトの一覧（古い順）。ステアや空文字は除外。
 describe('realUserPromptTexts', () => {
   it('returns texts of real user prompts oldest-first', () => {
     const h: HistoryItem[] = [
@@ -277,6 +296,9 @@ describe('realUserPromptTexts', () => {
     expect(realUserPromptTexts(h)).toEqual(['valid']);
   });
 
+  // 【補足】長い貼り付けは画面上 '[Pasted Content 1200 chars]' のような置き換え表示になるが、
+  // 呼び出し時は recallText に保存された全文を返す。recallText の無い古い記録はプレースホルダーのまま。
+  // また元の履歴配列（text）を書き換えないことも確認する。
   it('recalls full paste text while preserving literal legacy placeholders', () => {
     const placeholder = '[Pasted Content 1200 chars]';
     const first = 'PASTE_ALPHA '.padEnd(1200, 'a');
@@ -295,6 +317,9 @@ describe('realUserPromptTexts', () => {
   });
 });
 
+// 【補足】stripLeadingSystemReminders: TUI がプロンプト先頭に付ける <system-reminder>…</system-reminder>
+// （エージェント復旧などのお知らせ）を、表示・呼び出し用に取り除く。モデルにはそのまま送られる。
+// 先頭に連続する「完全な」囲みだけを除き、ユーザーが打った文章は一切変えないのが要点。
 describe('stripLeadingSystemReminders', () => {
   const envelope = (body: string) =>
     `<system-reminder>\n${body}\n</system-reminder>`;
@@ -324,12 +349,14 @@ describe('stripLeadingSystemReminders', () => {
     ).toBe(`keep this ${envelope('mid')} as typed`);
   });
 
+  // 【補足】ユーザー自身がタグ名を含む文章を書いた場合（改行で囲まれた正式な形でない）は除去しない。
   it('does not swallow text that only looks like an envelope', () => {
     const typed =
       '<system-reminder> please fix the parser that handles </system-reminder> tags';
     expect(stripLeadingSystemReminders(typed)).toBe(typed);
   });
 
+  // 【補足】囲みしか無いプロンプトは、空文字にすると表示が消えてしまうので元の文字列を返す。
   it('keeps the raw text when the prompt is only envelopes', () => {
     const only = envelope('nothing else');
     expect(stripLeadingSystemReminders(only)).toBe(only);
